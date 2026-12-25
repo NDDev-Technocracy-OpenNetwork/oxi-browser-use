@@ -36,17 +36,44 @@ registries until verified fleet rollout completes:
 - **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256:**
   `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a`
 
+## Minimal Extension-Only OU Scope
+
+Keep the Chrome Enterprise Core Organizational Unit strictly scoped to `oxi-browser-use` extension
+delivery and managed storage so enrollment remains non-disruptive and easy to audit:
+
+- [ ] **Configure ONLY `ExtensionSettings`:** force-install `ncglmljpkcjkpdcbhnhdajcbagigoble`
+  (`"installation_mode": "force_installed"`) from the GitHub Releases Omaha v2 `update.xml` URL
+  (`https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml`),
+  plus optional `"installation_mode": "removed"` entries for any superseded legacy extension IDs.
+- [ ] **Configure ONLY the extension's managed policy JSON:** set `enabled`, `telemetryMode`,
+  `enterpriseConsent`, `consentRevision`, `protectedDomains`, and optional
+  `allowTaskScopedOwnerTabs` (defaulting to `false` when omitted) matching
+  `packages/extension/managed_schema.json`.
+- [ ] **Zero broad browser or OS policies:** leave unrelated Chrome browser, sync, bookmark,
+  network, certificate, and macOS settings unconfigured in this OU.
+- [ ] **Zero forced relaunch policies:** never configure `RelaunchNotification` (especially forced
+  `2`) or any policy that forces Chrome to restart active user sessions.
+- [ ] **Zero Apple MDM:** enroll only via `/Library/Google/Chrome/CloudManagementEnrollmentToken`
+  with zero DEP, `.mobileconfig` profiles, or MDM servers.
+- [ ] **Zero local Chrome plists:** do not install local `ExtensionSettings` or
+  `ExtensionInstallForcelist` plists under `/Library/Managed Preferences/` or
+  `/Library/Preferences/com.google.Chrome*.plist`.
+- [ ] **Stage the enrollment token from a private secret store:** fetch or render the token directly
+  onto each target macOS host from a private secret store (for example, an encrypted SOPS vault or
+  secret manager). Never copy tokens between hosts or share them in chat, email, logs, or Git.
+
 ## Step 1: Obtain an Enrollment Token
 
 1. In Google Admin Console, navigate to **Chrome browser -> Managed browsers** (or **Devices ->
    Chrome -> Managed browsers**).
 2. Select the target Organizational Unit (for example, a `canary` OU first, then the `fleet` OU).
-3. Click **Enroll** and copy the UUID enrollment token. Never commit enrollment tokens to Git or
-   include them in logs.
+3. Click **Enroll** and store the UUID enrollment token directly in your private secret store. Never
+   copy enrollment tokens between hosts, commit them to Git, or share them in chat, email, or logs.
 
 ## Step 2: Configure Extension Policy in Google Admin Console
 
-Configure the Organizational Unit with two policies matching `packages/extension/managed_schema.json`:
+Configure the Organizational Unit with **only** the two extension policies matching
+`packages/extension/managed_schema.json`:
 
 1. **Force-install extension from HTTPS GitHub Releases Omaha v2 manifest**
    (`Apps & extensions -> Users & browsers -> Add by URL` or `ExtensionSettings`):
@@ -55,8 +82,10 @@ Configure the Organizational Unit with two policies matching `packages/extension
    - **Installation policy:** `Force install` (`installation_mode: "force_installed"`).
    - **Update URL:**
      `https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml`
+   - **Superseded legacy extension IDs (optional):** add `"installation_mode": "removed"` entries in
+     `ExtensionSettings` for any legacy extension IDs being retired without restarting Chrome.
 2. **Managed extension policy JSON**
-   (`Policy for extensions` -> `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble.policy`):
+   (`Policy for extensions` targeting `ncglmljpkcjkpdcbhnhdajcbagigoble`):
 
 ```json
 {
@@ -83,16 +112,19 @@ Configure the Organizational Unit with two policies matching `packages/extension
 
 > Note: Google Admin Console wraps each managed extension setting in a `{ "Value": ... }` object
 > inside the cloud policy editor, which Chrome delivers to `chrome.storage.managed` as flat keys
-> matching `packages/extension/managed_schema.json`.
+> matching `packages/extension/managed_schema.json`. Optional `"allowTaskScopedOwnerTabs"` defaults
+> to `false` when omitted; set `"allowTaskScopedOwnerTabs": { "Value": true }` only when
+> task-scoped owner-tab access is explicitly approved for that OU.
 
 ## Step 3: Enroll the macOS Host (Zero Chrome Restarts)
 
-Write the enrollment token file as `root` with `0755` directory and `0644` file permissions so
-Chrome can read it as the invoking user:
+Stage the enrollment token from your private secret store and write it as `root` with `0755`
+directory and `0644` file permissions so Chrome can read it as the invoking user:
 
 ```sh
 sudo install -d -m 0755 /Library/Google/Chrome
-# Replace <ENROLLMENT_TOKEN> from a secure secret store (never commit tokens to disk/git)
+# Render <ENROLLMENT_TOKEN> directly from a private secret store on this host
+# (never copy tokens between hosts or share them in chat, email, logs, or Git)
 sudo sh -c 'umask 022 && printf "%s\n" "$1" > /Library/Google/Chrome/CloudManagementEnrollmentToken' _ "<ENROLLMENT_TOKEN>"
 sudo chmod 0644 /Library/Google/Chrome/CloudManagementEnrollmentToken
 ```
