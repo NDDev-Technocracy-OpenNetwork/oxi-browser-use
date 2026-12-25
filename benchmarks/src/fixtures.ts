@@ -23,6 +23,29 @@ export interface MarkdownFidelityEvaluation {
   readonly latencyMs: number;
 }
 
+export type MarkdownFixtureId = "docs-complex" | "dashboard-heavy-bloat" | "product-shadow-iframe";
+
+export interface MarkdownFixtureSpec {
+  readonly id: MarkdownFixtureId;
+  readonly title: string;
+  readonly route: string;
+  readonly requiredPhrases: readonly string[];
+  readonly shadowPhrases: readonly string[];
+  readonly iframePhrases: readonly string[];
+  readonly forbiddenBloat: readonly string[];
+  readonly buildHtml: () => string;
+}
+
+export interface MarkdownSpecEvaluation extends MarkdownFidelityEvaluation {
+  readonly fixtureId: MarkdownFixtureId;
+  readonly shadowHits: number;
+  readonly shadowTotal: number;
+  readonly shadowCoveragePct: number;
+  readonly iframeHits: number;
+  readonly iframeTotal: number;
+  readonly iframeCoveragePct: number;
+}
+
 export const DOCS_MARKDOWN_REQUIRED_PHRASES = [
   "# Oxi Browser Use Architecture Reference",
   "## Transport & Security Model",
@@ -49,6 +72,82 @@ export const DOCS_MARKDOWN_FORBIDDEN_BLOAT = [
   "ANALYTICS_BOOT_SENTINEL",
   "SIDEBAR_NAV_ITEM_37",
   "FOOTER_COPYRIGHT_NOISE_TOKEN",
+] as const;
+
+export const DOCS_MARKDOWN_SHADOW_PHRASES = [
+  "#### Shadow Architecture Callout",
+  "Shadow Internal Policy: Never send HTTP Origin headers on cdp.sock upgrades.",
+  "Shadow Migration Note: Zero-TCP Unix socket transport is mandatory for local daemons.",
+] as const;
+
+export const DASHBOARD_MARKDOWN_REQUIRED_PHRASES = [
+  "# Platform Operations Dashboard",
+  "## Cluster Health Summary",
+  "## Active Incident Timeline",
+  "## Escalation Runbook",
+  "| Service | Region | Latency p95 | Status |",
+  "| edge-gateway | us-east-1 | 18ms | Healthy |",
+  "| session-broker | eu-central-1 | 42ms | Degraded |",
+  "| artifact-store | ap-northeast-1 | 27ms | Healthy |",
+  "[x] Alert routing active for tier-1 incidents",
+  "[ ] Maintenance window freeze enabled",
+  "```bash",
+  "oxi-browser-use doctor --offline --json",
+  "SLA Policy: Investigate p95 latency spikes above 40ms within 15 minutes.",
+] as const;
+
+export const DASHBOARD_MARKDOWN_FORBIDDEN_BLOAT = [
+  "DASH_TOP_NAV_LINK_48",
+  "DASH_SIDEBAR_ITEM_29",
+  "DASH_COOKIE_TRACKING_MODAL_TOKEN",
+  "DASH_HIDDEN_PROMO_CSS_DISPLAY_NONE",
+  "DASH_HIDDEN_VISIBILITY_STALE_BANNER",
+  "DASH_ARIA_HIDDEN_SPARKLINE_NOISE",
+  "DASH_INLINE_SCRIPT_TELEMETRY_TOKEN",
+  "DASH_MAIN_CSS_HIDDEN_MODAL_LEAK",
+  "DASH_FOOTER_LEGAL_BOILERPLATE_99",
+] as const;
+
+export const PRODUCT_MARKDOWN_REQUIRED_PHRASES = [
+  "# Edge Compute Appliance Pro",
+  "## Hardware Specifications",
+  "## Enterprise Support Plan",
+  "| Component | Specification | Tier |",
+  "| Processor | 16-core ARM64 | Standard |",
+  "| Memory | 64 GiB ECC LPDDR5X | Standard |",
+  "| Storage | 2 TB NVMe Raid-1 | Redundant |",
+  "Shadow Spec Note: Hardware attestation keys are provisioned at boot.",
+  "Projected Tier Guarantee: Zero-downtime rolling firmware updates.",
+  "#### Nested Shadow Security Review",
+  "Verified isolated execution sandbox with hardware-backed integrity checks.",
+  "[x] Include 24x7 hardware replacement SLA",
+  "[ ] Add air-gapped offline update mirror",
+] as const;
+
+export const PRODUCT_MARKDOWN_SHADOW_PHRASES = [
+  "| Component | Specification | Tier |",
+  "| Processor | 16-core ARM64 | Standard |",
+  "| Memory | 64 GiB ECC LPDDR5X | Standard |",
+  "| Storage | 2 TB NVMe Raid-1 | Redundant |",
+  "Shadow Spec Note: Hardware attestation keys are provisioned at boot.",
+  "Projected Tier Guarantee: Zero-downtime rolling firmware updates.",
+  "#### Nested Shadow Security Review",
+  "Verified isolated execution sandbox with hardware-backed integrity checks.",
+] as const;
+
+export const PRODUCT_MARKDOWN_IFRAME_PHRASES = [
+  "Embedded Warranty Addendum",
+  "99.95% uptime SLA",
+  "30-day enterprise refund window",
+] as const;
+
+export const PRODUCT_MARKDOWN_FORBIDDEN_BLOAT = [
+  "PROD_HEADER_NAV_CATEGORY_35",
+  "PROD_COOKIE_CONSENT_TRACKER_BANNER",
+  "PROD_HIDDEN_UPSELL_OVERLAY_CSS",
+  "PROD_SHADOW_HIDDEN_COUPON_SECRET",
+  "PROD_SCRIPT_PIXEL_TRACKER_SENTINEL",
+  "PROD_FOOTER_SITEMAP_NOISE_42",
 ] as const;
 
 function buildFormFixtureHtml(): string {
@@ -523,6 +622,310 @@ export function buildDocsMarkdownFixtureHtml(): string {
 </html>`;
 }
 
+export function buildDashboardMarkdownFixtureHtml(): string {
+  const topNav = Array.from(
+    { length: 50 },
+    (_, idx) => `<li><a href="/top/${idx + 1}">DASH_TOP_NAV_LINK_${idx + 1}</a></li>`,
+  ).join("\n");
+  const sidebarNav = Array.from(
+    { length: 35 },
+    (_, idx) => `<li><a href="/side/${idx + 1}">DASH_SIDEBAR_ITEM_${idx + 1}</a></li>`,
+  ).join("\n");
+  const footerLinks = Array.from(
+    { length: 24 },
+    (_, idx) => `<a href="/legal/${idx + 1}">Legal Link ${idx + 1}</a>`,
+  ).join(" | ");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Platform Operations Dashboard</title>
+  <style>
+    .promo-hidden { display: none; }
+    .stale-invisible { visibility: hidden; }
+    .sr-decorative { opacity: 0.2; }
+  </style>
+  <script>
+    window.__dashTelemetry = "DASH_INLINE_SCRIPT_TELEMETRY_TOKEN";
+  </script>
+</head>
+<body>
+  <header role="banner">
+    <nav aria-label="Global workspace navigation">
+      <ul>${topNav}</ul>
+    </nav>
+  </header>
+
+  <aside aria-label="Sidebar links">
+    <ul>${sidebarNav}</ul>
+  </aside>
+
+  <aside data-cookie-banner="1" aria-label="Cookie preferences">
+    <p>DASH_COOKIE_TRACKING_MODAL_TOKEN Manage advertising and cross-site cookies.</p>
+    <button type="button">Accept Tracking Cookies</button>
+  </aside>
+
+  <div class="promo-hidden">
+    <p>DASH_HIDDEN_PROMO_CSS_DISPLAY_NONE Upgrade your seat bundle today!</p>
+  </div>
+
+  <div class="stale-invisible">
+    <p>DASH_HIDDEN_VISIBILITY_STALE_BANNER Archived alert from last quarter.</p>
+  </div>
+
+  <div aria-hidden="true" class="sr-decorative">
+    <span>DASH_ARIA_HIDDEN_SPARKLINE_NOISE 12 19 42 18 33</span>
+  </div>
+
+  <svg width="24" height="24" viewBox="0 0 24 24">
+    <title>Decorative status icon</title>
+    <circle cx="12" cy="12" r="10"></circle>
+  </svg>
+
+  <main>
+    <h1>Platform Operations Dashboard</h1>
+    <p>Live service telemetry snapshot across regional control planes. Review degraded nodes before initiating failover.</p>
+
+    <div class="promo-hidden">
+      <p>DASH_MAIN_CSS_HIDDEN_MODAL_LEAK Closed modal dialog hidden via stylesheet display:none.</p>
+    </div>
+
+    <blockquote>
+      <p>SLA Policy: Investigate p95 latency spikes above 40ms within 15 minutes.</p>
+    </blockquote>
+
+    <h2>Cluster Health Summary</h2>
+    <table>
+      <thead>
+        <tr><th>Service</th><th>Region</th><th>Latency p95</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>edge-gateway</td><td>us-east-1</td><td>18ms</td><td>Healthy</td></tr>
+        <tr><td>session-broker</td><td>eu-central-1</td><td>42ms</td><td>Degraded</td></tr>
+        <tr><td>artifact-store</td><td>ap-northeast-1</td><td>27ms</td><td>Healthy</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Active Incident Timeline</h2>
+    <ol>
+      <li><strong>08:12 UTC</strong> — Elevated TLS handshake latency detected on <code>session-broker</code>.</li>
+      <li><strong>08:16 UTC</strong> — Automatic traffic drain shifted 35% of sessions to standby pool.</li>
+      <li><strong>08:21 UTC</strong> — On-call engineer verified queue depth stabilized below threshold.</li>
+    </ol>
+
+    <h3>Operational Controls</h3>
+    <ul>
+      <li><input type="checkbox" checked> Alert routing active for tier-1 incidents</li>
+      <li><input type="checkbox"> Maintenance window freeze enabled</li>
+    </ul>
+
+    <h2>Escalation Runbook</h2>
+    <pre><code class="language-bash">oxi-browser-use doctor --offline --json
+oxi-browser-use session list --status active</code></pre>
+  </main>
+
+  <footer role="contentinfo">
+    <p>DASH_FOOTER_LEGAL_BOILERPLATE_99 All rights reserved. ${footerLinks}</p>
+  </footer>
+</body>
+</html>`;
+}
+
+export function buildProductIframeWarrantyHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Embedded Warranty Addendum</title>
+</head>
+<body>
+  <main>
+    <h2>Embedded Warranty Addendum</h2>
+    <p>Enterprise units ship with a <strong>99.95% uptime SLA</strong> and a <strong>30-day enterprise refund window</strong>.</p>
+    <table>
+      <thead>
+        <tr><th>Coverage</th><th>Window</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Advance Hardware Swap</td><td>Next Business Day</td></tr>
+        <tr><td>Security Patches</td><td>5 Years</td></tr>
+      </tbody>
+    </table>
+  </main>
+</body>
+</html>`;
+}
+
+export function buildProductShadowIframeFixtureHtml(): string {
+  const navCategories = Array.from(
+    { length: 40 },
+    (_, idx) => `<li><a href="/cat/${idx + 1}">PROD_HEADER_NAV_CATEGORY_${idx + 1}</a></li>`,
+  ).join("\n");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Edge Compute Appliance Pro</title>
+  <style>
+    .hidden-upsell { display: none; }
+  </style>
+  <script>
+    window.__pixelTracker = "PROD_SCRIPT_PIXEL_TRACKER_SENTINEL";
+  </script>
+</head>
+<body>
+  <header role="banner">
+    <nav aria-label="Catalog navigation">
+      <ul>${navCategories}</ul>
+    </nav>
+  </header>
+
+  <aside data-cookie-banner="1" aria-label="Cookie consent notice">
+    <p>PROD_COOKIE_CONSENT_TRACKER_BANNER Enable third-party marketing pixels.</p>
+  </aside>
+
+  <div class="hidden-upsell">
+    <p>PROD_HIDDEN_UPSELL_OVERLAY_CSS Limited flash discount!</p>
+  </div>
+
+  <main>
+    <article>
+      <h1>Edge Compute Appliance Pro</h1>
+      <p>Compact deterministic automation appliance designed for isolated local execution and verified audit trails.</p>
+
+      <h2>Hardware Specifications</h2>
+      <product-shadow-specs id="appliance-specs">
+        <p>Projected Tier Guarantee: Zero-downtime rolling firmware updates.</p>
+      </product-shadow-specs>
+
+      <h2>Enterprise Support Plan</h2>
+      <ul>
+        <li><input type="checkbox" checked> Include 24x7 hardware replacement SLA</li>
+        <li><input type="checkbox"> Add air-gapped offline update mirror</li>
+      </ul>
+
+      <iframe title="Embedded Warranty Addendum" src="/product-iframe-warranty" width="560" height="220"></iframe>
+    </article>
+  </main>
+
+  <footer role="contentinfo">
+    <p>PROD_FOOTER_SITEMAP_NOISE_42 Synthetic Storefront Catalog</p>
+  </footer>
+
+  <script>
+    class ProductShadowReview extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        const box = document.createElement("section");
+        const h4 = document.createElement("h4");
+        h4.textContent = "Nested Shadow Security Review";
+        const p = document.createElement("p");
+        p.textContent = "Verified isolated execution sandbox with hardware-backed integrity checks.";
+        box.appendChild(h4);
+        box.appendChild(p);
+        root.appendChild(box);
+      }
+    }
+
+    class ProductShadowSpecs extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        const style = document.createElement("style");
+        style.textContent = ".shadow-hidden { display: none; }";
+        const container = document.createElement("div");
+
+        const hiddenCoupon = document.createElement("div");
+        hiddenCoupon.className = "shadow-hidden";
+        hiddenCoupon.textContent = "PROD_SHADOW_HIDDEN_COUPON_SECRET";
+
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        for (const label of ["Component", "Specification", "Tier"]) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        const specRows = [
+          ["Processor", "16-core ARM64", "Standard"],
+          ["Memory", "64 GiB ECC LPDDR5X", "Standard"],
+          ["Storage", "2 TB NVMe Raid-1", "Redundant"],
+        ];
+        for (const cells of specRows) {
+          const tr = document.createElement("tr");
+          for (const text of cells) {
+            const td = document.createElement("td");
+            td.textContent = text;
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+
+        const note = document.createElement("p");
+        note.textContent = "Shadow Spec Note: Hardware attestation keys are provisioned at boot.";
+
+        const slot = document.createElement("slot");
+        const nestedReview = document.createElement("product-shadow-review");
+
+        container.appendChild(hiddenCoupon);
+        container.appendChild(table);
+        container.appendChild(note);
+        container.appendChild(slot);
+        container.appendChild(nestedReview);
+        root.appendChild(style);
+        root.appendChild(container);
+      }
+    }
+
+    customElements.define("product-shadow-review", ProductShadowReview);
+    customElements.define("product-shadow-specs", ProductShadowSpecs);
+  </script>
+</body>
+</html>`;
+}
+
+export const MARKDOWN_EVAL_FIXTURES: readonly MarkdownFixtureSpec[] = [
+  {
+    id: "docs-complex",
+    title: "Complex Docs (Code Blocks, Tables, Shadow Callout)",
+    route: "/docs-markdown",
+    requiredPhrases: DOCS_MARKDOWN_REQUIRED_PHRASES,
+    shadowPhrases: DOCS_MARKDOWN_SHADOW_PHRASES,
+    iframePhrases: [],
+    forbiddenBloat: DOCS_MARKDOWN_FORBIDDEN_BLOAT,
+    buildHtml: buildDocsMarkdownFixtureHtml,
+  },
+  {
+    id: "dashboard-heavy-bloat",
+    title: "Multi-Section Dashboard (Heavy Nav/Footer/Hidden Bloat)",
+    route: "/dashboard-markdown",
+    requiredPhrases: DASHBOARD_MARKDOWN_REQUIRED_PHRASES,
+    shadowPhrases: [],
+    iframePhrases: [],
+    forbiddenBloat: DASHBOARD_MARKDOWN_FORBIDDEN_BLOAT,
+    buildHtml: buildDashboardMarkdownFixtureHtml,
+  },
+  {
+    id: "product-shadow-iframe",
+    title: "Shadow DOM + Nested Iframe Product View",
+    route: "/product-shadow-iframe",
+    requiredPhrases: PRODUCT_MARKDOWN_REQUIRED_PHRASES,
+    shadowPhrases: PRODUCT_MARKDOWN_SHADOW_PHRASES,
+    iframePhrases: PRODUCT_MARKDOWN_IFRAME_PHRASES,
+    forbiddenBloat: PRODUCT_MARKDOWN_FORBIDDEN_BLOAT,
+    buildHtml: buildProductShadowIframeFixtureHtml,
+  },
+] as const;
+
 function buildParallelTabHtml(tabId: string): string {
   return `<!doctype html>
 <html lang="en">
@@ -718,35 +1121,44 @@ export function extractStaticHtmlMarkdownBaseline(rawHtml: string): string {
 }
 
 /**
- * Score a Markdown extraction output objectively against ground-truth semantic requirements
- * and bloat-leak checks on `/docs-markdown`.
+ * Score a Markdown extraction output objectively against any `MarkdownFixtureSpec`.
  */
-export function evaluateMarkdownFidelity(
+export function evaluateMarkdownAgainstSpec(
   markdown: string,
   rawHtml: string,
+  spec: MarkdownFixtureSpec,
   latencyMs: number,
-): MarkdownFidelityEvaluation {
+): MarkdownSpecEvaluation {
   const missingRequired: string[] = [];
-  for (const phrase of DOCS_MARKDOWN_REQUIRED_PHRASES) {
+  for (const phrase of spec.requiredPhrases) {
     if (!markdown.includes(phrase)) {
       missingRequired.push(phrase);
     }
   }
 
+  const unescapedForBloatCheck = markdown.replaceAll("\\_", "_");
   const bloatLeaks: string[] = [];
-  for (const bloat of DOCS_MARKDOWN_FORBIDDEN_BLOAT) {
-    if (markdown.includes(bloat)) {
+  for (const bloat of spec.forbiddenBloat) {
+    if (markdown.includes(bloat) || unescapedForBloatCheck.includes(bloat)) {
       bloatLeaks.push(bloat);
     }
   }
 
-  const requiredTotal = DOCS_MARKDOWN_REQUIRED_PHRASES.length;
+  const shadowHits = spec.shadowPhrases.filter((phrase) => markdown.includes(phrase)).length;
+  const shadowTotal = spec.shadowPhrases.length;
+  const shadowCoveragePct =
+    shadowTotal > 0 ? Math.round((shadowHits / shadowTotal) * 1000) / 10 : 100;
+
+  const iframeHits = spec.iframePhrases.filter((phrase) => markdown.includes(phrase)).length;
+  const iframeTotal = spec.iframePhrases.length;
+  const iframeCoveragePct =
+    iframeTotal > 0 ? Math.round((iframeHits / iframeTotal) * 1000) / 10 : 100;
+
+  const requiredTotal = spec.requiredPhrases.length;
   const requiredHits = requiredTotal - missingRequired.length;
   const recallScore = requiredTotal > 0 ? requiredHits / requiredTotal : 1;
   const cleanlinessScore =
-    DOCS_MARKDOWN_FORBIDDEN_BLOAT.length > 0
-      ? 1 - bloatLeaks.length / DOCS_MARKDOWN_FORBIDDEN_BLOAT.length
-      : 1;
+    spec.forbiddenBloat.length > 0 ? 1 - bloatLeaks.length / spec.forbiddenBloat.length : 1;
   const score = Math.round((recallScore * 0.75 + cleanlinessScore * 0.25) * 1000) / 1000;
 
   const rawHtmlApproxTokens = Math.ceil(rawHtml.length / 4);
@@ -757,25 +1169,55 @@ export function evaluateMarkdownFidelity(
       : 0;
 
   return {
+    fixtureId: spec.id,
     score,
     requiredHits,
     requiredTotal,
     missingRequired,
     bloatLeaks,
-    shadowDomCaptured:
-      markdown.includes("#### Shadow Architecture Callout") &&
-      markdown.includes(
-        "Shadow Internal Policy: Never send HTTP Origin headers on cdp.sock upgrades.",
-      ) &&
-      markdown.includes(
-        "Shadow Migration Note: Zero-TCP Unix socket transport is mandatory for local daemons.",
-      ),
+    shadowDomCaptured: shadowTotal > 0 ? shadowHits === shadowTotal : true,
+    shadowHits,
+    shadowTotal,
+    shadowCoveragePct,
+    iframeHits,
+    iframeTotal,
+    iframeCoveragePct,
     rawHtmlChars: rawHtml.length,
     outputChars: markdown.length,
     approxTokens,
     rawHtmlApproxTokens,
     tokenReductionPct,
     latencyMs: Math.round(latencyMs * 100) / 100,
+  };
+}
+
+/**
+ * Score a Markdown extraction output objectively against ground-truth semantic requirements
+ * and bloat-leak checks on `/docs-markdown`.
+ */
+export function evaluateMarkdownFidelity(
+  markdown: string,
+  rawHtml: string,
+  latencyMs: number,
+): MarkdownFidelityEvaluation {
+  const docsSpec = MARKDOWN_EVAL_FIXTURES[0];
+  if (docsSpec === undefined) {
+    throw new Error("missing default docs-complex markdown fixture specification");
+  }
+  const result = evaluateMarkdownAgainstSpec(markdown, rawHtml, docsSpec, latencyMs);
+  return {
+    score: result.score,
+    requiredHits: result.requiredHits,
+    requiredTotal: result.requiredTotal,
+    missingRequired: result.missingRequired,
+    bloatLeaks: result.bloatLeaks,
+    shadowDomCaptured: result.shadowDomCaptured,
+    rawHtmlChars: result.rawHtmlChars,
+    outputChars: result.outputChars,
+    approxTokens: result.approxTokens,
+    rawHtmlApproxTokens: result.rawHtmlApproxTokens,
+    tokenReductionPct: result.tokenReductionPct,
+    latencyMs: result.latencyMs,
   };
 }
 
@@ -820,6 +1262,18 @@ export function startFixtureServer(): FixtureServer {
           });
         case "/docs-markdown":
           return new Response(buildDocsMarkdownFixtureHtml(), {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        case "/dashboard-markdown":
+          return new Response(buildDashboardMarkdownFixtureHtml(), {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        case "/product-shadow-iframe":
+          return new Response(buildProductShadowIframeFixtureHtml(), {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        case "/product-iframe-warranty":
+          return new Response(buildProductIframeWarrantyHtml(), {
             headers: { "content-type": "text/html; charset=utf-8" },
           });
         case "/parallel-tab": {

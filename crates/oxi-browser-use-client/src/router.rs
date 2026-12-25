@@ -6,17 +6,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oxi_browser_use_contract::{
     BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, PROTOCOL_VERSION, Refusal, Reply,
     Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
 };
+pub use oxi_browser_use_transport::{CircuitBreakerConfig, CircuitState};
 use oxi_browser_use_transport::{
-    FleetConfig, FleetDeviceConfig, OfflineDiagnostic, RemoteTransport, TransportError,
-    validate_device_id,
+    DeviceAdmission, DeviceHealthTracker, FleetConfig, FleetDeviceConfig, OfflineDiagnostic,
+    RemoteTransport, TransportError, validate_device_id,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, Semaphore};
@@ -31,6 +32,9 @@ use crate::{
 
 /// Default bounded concurrent forwarded RPCs handled by [`HubRouter`].
 pub const DEFAULT_ROUTER_CONCURRENCY: usize = MAX_SESSIONS_PER_PROFILE * 4;
+
+/// Maximum length of [`ScopedCiGrant::key_id`].
+const MAX_KEY_ID_BYTES: usize = 64;
 
 /// Explicit authorization grant for a scoped CI or burst task (`scoped_ci_task = true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +58,15 @@ pub struct ScopedCiGrant {
     /// Optional allowlist of `agent_id` values permitted to use this grant.
     #[serde(default)]
     pub allowed_agents: Vec<String>,
+    /// Optional Unix time in milliseconds from which this grant is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    /// Optional non-secret name of this grant's token, unique per `(caller_device, task_id)`.
+    ///
+    /// Several grants with different keys may be active for the same task, so a token can
+    /// be rotated without an outage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 impl ScopedCiGrant {
@@ -66,6 +79,8 @@ impl ScopedCiGrant {
             token_sha256: None,
             allowed_target_devices: Vec::new(),
             allowed_agents: Vec::new(),
+            expires_at_unix_ms: None,
+            key_id: None,
         }
     }
 
@@ -97,6 +112,37 @@ impl ScopedCiGrant {
         self
     }
 
+    /// Refuse this grant from `expires_at_unix_ms` (Unix time in milliseconds) on.
+    #[must_use]
+    pub fn with_expires_at_unix_ms(mut self, expires_at_unix_ms: u64) -> Self {
+        self.expires_at_unix_ms = Some(expires_at_unix_ms);
+        self
+    }
+
+    /// Name this grant's token so that it can be rotated and revoked on its own.
+    #[must_use]
+    pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
+        self.key_id = Some(key_id.into());
+        self
+    }
+
+    /// Whether this grant has expired at `now_unix_ms`.
+    #[must_use]
+    pub fn is_expired_at(&self, now_unix_ms: u64) -> bool {
+        self.expires_at_unix_ms
+            .is_some_and(|expires_at| now_unix_ms >= expires_at)
+    }
+
+    fn is_for_task(&self, caller_device: &str, task_id: &str) -> bool {
+        self.caller_device == caller_device && self.task_id == task_id
+    }
+
+    fn has_same_key(&self, other: &Self) -> bool {
+        self.key_id.is_some()
+            && self.key_id == other.key_id
+            && self.is_for_task(&other.caller_device, &other.task_id)
+    }
+
     /// Validate grant fields fail-closed.
     pub fn validate(&self) -> Result<(), Refusal> {
         validate_device_id(&self.caller_device).map_err(|err| Refusal::InvalidConfiguration {
@@ -119,6 +165,19 @@ impl ScopedCiGrant {
         {
             return Err(Refusal::InvalidConfiguration {
                 detail: "scoped CI grant token_sha256 must be 64 hex characters".to_owned(),
+            });
+        }
+        if let Some(key_id) = &self.key_id
+            && (key_id.is_empty()
+                || key_id.len() > MAX_KEY_ID_BYTES
+                || !key_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: format!(
+                    "scoped CI grant key_id must be 1 to {MAX_KEY_ID_BYTES} ASCII letters, digits, '.', '_', or '-'"
+                ),
             });
         }
         for dev in &self.allowed_target_devices {
@@ -202,13 +261,17 @@ impl CallerPolicy {
                 detail: format!("invalid deny_hosts entry: {err}"),
             })?;
         }
-        for grant in &self.scoped_ci_grants {
+        for (index, grant) in self.scoped_ci_grants.iter().enumerate() {
             grant.validate()?;
+            self.scoped_ci_grants
+                .iter()
+                .take(index)
+                .try_for_each(|earlier| refuse_same_key(earlier, grant))?;
         }
         Ok(())
     }
 
-    /// Authorize `caller` to open a session on `target_device`.
+    /// Authorize `caller` to open a session on `target_device` at the current system time.
     ///
     /// Returns a sanitized [`TaskIdentity`] (with any embedded `:token` suffix removed
     /// so authorization secrets are never forwarded downstream to target daemons).
@@ -219,6 +282,26 @@ impl CallerPolicy {
         device_allowed_callers: &[String],
         fleet_default_callers: &[String],
         explicit_token: Option<&str>,
+    ) -> Result<TaskIdentity, Refusal> {
+        self.authorize_at(
+            caller,
+            target_device,
+            device_allowed_callers,
+            fleet_default_callers,
+            explicit_token,
+            unix_time_ms(),
+        )
+    }
+
+    /// [`Self::authorize`] with grant expiry evaluated at `now_unix_ms`.
+    pub fn authorize_at(
+        &self,
+        caller: &TaskIdentity,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        explicit_token: Option<&str>,
+        now_unix_ms: u64,
     ) -> Result<TaskIdentity, Refusal> {
         if caller.caller_device.is_empty()
             || caller.agent_id.is_empty()
@@ -267,14 +350,13 @@ impl CallerPolicy {
         };
         let presented_token = explicit_token.or(embedded_token);
 
-        let mut matched_host_and_task = false;
         let mut denial_reason = "untrusted_ci_task";
+        let mut expired = false;
 
         for grant in &self.scoped_ci_grants {
-            if grant.caller_device != caller.caller_device || grant.task_id != base_task_id {
+            if !grant.is_for_task(&caller.caller_device, base_task_id) {
                 continue;
             }
-            matched_host_and_task = true;
 
             if !grant.allowed_agents.is_empty()
                 && !grant.allowed_agents.iter().any(|a| a == &caller.agent_id)
@@ -306,6 +388,12 @@ impl CallerPolicy {
                 }
             }
 
+            // Only a caller that presented the right token learns that its grant expired.
+            if grant.is_expired_at(now_unix_ms) {
+                expired = true;
+                continue;
+            }
+
             return Ok(TaskIdentity {
                 caller_device: caller.caller_device.clone(),
                 agent_id: caller.agent_id.clone(),
@@ -314,15 +402,33 @@ impl CallerPolicy {
             });
         }
 
-        let reason = if matched_host_and_task {
-            denial_reason
+        let reason = if expired {
+            "ci_task_grant_expired"
         } else {
-            "untrusted_ci_task"
+            denial_reason
         };
         Err(Refusal::UnauthorizedCaller {
             reason: reason.to_owned(),
         })
     }
+}
+
+fn refuse_same_key(existing: &ScopedCiGrant, grant: &ScopedCiGrant) -> Result<(), Refusal> {
+    if existing.has_same_key(grant) {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "scoped CI grant key_id is already in use for this task".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Current Unix time in milliseconds. An unusable clock expires every bounded grant.
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(u64::MAX)
 }
 
 /// Combined declarative router configuration pairing [`FleetConfig`] with [`CallerPolicy`].
@@ -376,15 +482,205 @@ struct RegisteredDevice {
     transport: Arc<dyn RemoteTransport>,
 }
 
+impl RegisteredDevice {
+    /// Send one request and report the outcome of the route to the device circuit.
+    async fn exchange(
+        &self,
+        admission: DeviceAdmission,
+        request: &Request,
+    ) -> Result<Reply, TransportError> {
+        let result = self.transport.send(request).await;
+        match &result {
+            // Any answer, even a refusal, proves that the route works.
+            Ok(_) => admission.succeed(),
+            Err(err) if err.is_route_failure() => {
+                admission.fail(err.offline_diagnostic(self.config.intermittent));
+            }
+            Err(_) => drop(admission),
+        }
+        result
+    }
+}
+
+/// Whether a call respects an open device circuit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Refuse the call while the circuit is open.
+    Enforce,
+    /// Always try the device. Reserved for revocation and cleanup of refused sessions.
+    Bypass,
+}
+
+/// Router view of sessions, including opens and revocations that are still in flight.
+#[derive(Default)]
+struct SessionLedger {
+    active: HashMap<TargetRef, HashSet<String>>,
+    opening: HashMap<u64, OpeningSession>,
+    revoking: HashMap<u64, TargetRef>,
+    next_ticket: u64,
+}
+
+struct OpeningSession {
+    target: TargetRef,
+    revoked: bool,
+}
+
+impl SessionLedger {
+    fn next_ticket(&mut self) -> u64 {
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.next_ticket
+    }
+}
+
+/// Shared [`SessionLedger`]. The lock is never held across an await point.
+#[derive(Clone, Default)]
+struct SharedLedger(Arc<Mutex<SessionLedger>>);
+
+impl SharedLedger {
+    fn lock(&self) -> MutexGuard<'_, SessionLedger> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn active_count(&self, target: &TargetRef) -> usize {
+        self.lock().active.get(target).map_or(0, HashSet::len)
+    }
+
+    fn track(&self, target: &TargetRef, session_id: &str) {
+        self.lock()
+            .active
+            .entry(target.clone())
+            .or_default()
+            .insert(session_id.to_owned());
+    }
+
+    fn forget(&self, target: &TargetRef, session_id: &str) {
+        let mut ledger = self.lock();
+        if let Some(sessions) = ledger.active.get_mut(target) {
+            sessions.remove(session_id);
+            if sessions.is_empty() {
+                ledger.active.remove(target);
+            }
+        }
+    }
+
+    /// Register an open, refusing it while a revocation of the same target is in flight.
+    fn begin_open(&self, target: &TargetRef) -> Result<OpenTicket, Refusal> {
+        let mut ledger = self.lock();
+        if ledger
+            .revoking
+            .values()
+            .any(|scope| scope_covers(scope, target))
+        {
+            return Err(revoked_during_open());
+        }
+        let id = ledger.next_ticket();
+        ledger.opening.insert(
+            id,
+            OpeningSession {
+                target: target.clone(),
+                revoked: false,
+            },
+        );
+        Ok(OpenTicket {
+            ledger: self.clone(),
+            id,
+        })
+    }
+
+    /// Register a revocation and invalidate every open in its scope that is in flight.
+    fn begin_revoke(&self, scope: &TargetRef) -> RevokeTicket {
+        let mut ledger = self.lock();
+        for opening in ledger.opening.values_mut() {
+            opening.revoked |= scope_covers(scope, &opening.target);
+        }
+        let id = ledger.next_ticket();
+        ledger.revoking.insert(id, scope.clone());
+        RevokeTicket {
+            ledger: self.clone(),
+            id,
+        }
+    }
+}
+
+/// In-flight open. Dropping it unregisters the open.
+struct OpenTicket {
+    ledger: SharedLedger,
+    id: u64,
+}
+
+impl OpenTicket {
+    /// Track the opened session unless a revocation started in the meantime.
+    fn commit(self, session_id: &str) -> Result<(), Refusal> {
+        let mut ledger = self.ledger.lock();
+        match ledger.opening.remove(&self.id) {
+            Some(opening) if !opening.revoked => {
+                ledger
+                    .active
+                    .entry(opening.target)
+                    .or_default()
+                    .insert(session_id.to_owned());
+                Ok(())
+            }
+            _ => Err(revoked_during_open()),
+        }
+    }
+}
+
+impl Drop for OpenTicket {
+    fn drop(&mut self) {
+        self.ledger.lock().opening.remove(&self.id);
+    }
+}
+
+/// In-flight revocation. Dropping it admits opens again.
+struct RevokeTicket {
+    ledger: SharedLedger,
+    id: u64,
+}
+
+impl RevokeTicket {
+    /// Forget every session the device confirmed as drained.
+    fn complete(self) {
+        let mut ledger = self.ledger.lock();
+        if let Some(scope) = ledger.revoking.remove(&self.id) {
+            ledger
+                .active
+                .retain(|target, _| !scope_covers(&scope, target));
+        }
+    }
+}
+
+impl Drop for RevokeTicket {
+    fn drop(&mut self) {
+        self.ledger.lock().revoking.remove(&self.id);
+    }
+}
+
+/// Whether revoking `scope` affects `target`. Profile `*` covers the whole device.
+fn scope_covers(scope: &TargetRef, target: &TargetRef) -> bool {
+    scope == target || (scope.profile == "*" && scope.device == target.device)
+}
+
+fn revoked_during_open() -> Refusal {
+    Refusal::UnauthorizedCaller {
+        reason: "session_revoked_during_open".to_owned(),
+    }
+}
+
 /// Cross-device hub router forwarding requests to target browser hosts while enforcing
 /// [`CallerPolicy`], deterministic offline diagnostics, centralized revocation,
 /// and metadata-only telemetry observation.
+///
+/// Every device has its own circuit breaker (see [`DeviceHealthTracker`]). While it is open,
+/// calls to that device are refused at once with the diagnostic of the last failure.
+/// Revocation always tries the device, whatever the circuit state.
 #[derive(Clone)]
 pub struct HubRouter {
     fleet: FleetConfig,
     devices: Arc<HashMap<String, RegisteredDevice>>,
     policy: Arc<RwLock<CallerPolicy>>,
-    active_sessions: Arc<RwLock<HashMap<TargetRef, HashSet<String>>>>,
+    sessions: SharedLedger,
+    health: DeviceHealthTracker,
     permits: Arc<Semaphore>,
     telemetry: Arc<dyn TelemetryObserver>,
     telemetry_mode: Arc<AtomicU8>,
@@ -409,30 +705,7 @@ impl HubRouter {
     /// Build a [`HubRouter`] directly from [`FleetConfig`] and [`CallerPolicy`],
     /// constructing each device's declared [`RemoteTransport`].
     pub fn from_fleet(fleet: FleetConfig, policy: CallerPolicy) -> Result<Self, ClientError> {
-        fleet.validate()?;
-        policy.validate()?;
-        let mut devices = HashMap::with_capacity(fleet.devices.len());
-        for dev in &fleet.devices {
-            let transport: Arc<dyn RemoteTransport> = Arc::from(dev.build_transport()?);
-            devices.insert(
-                dev.device_id.clone(),
-                RegisteredDevice {
-                    config: dev.clone(),
-                    transport,
-                },
-            );
-        }
-        Ok(Self {
-            fleet,
-            devices: Arc::new(devices),
-            policy: Arc::new(RwLock::new(policy)),
-            active_sessions: Arc::new(RwLock::new(HashMap::new())),
-            permits: Arc::new(Semaphore::new(DEFAULT_ROUTER_CONCURRENCY)),
-            telemetry: Arc::new(NoopTelemetryObserver),
-            telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
-                TelemetryMode::Standard,
-            ))),
-        })
+        Self::with_custom_transports(fleet, policy, HashMap::new())
     }
 
     /// Build a [`HubRouter`] using explicit caller-supplied [`RemoteTransport`] instances
@@ -463,7 +736,8 @@ impl HubRouter {
             fleet,
             devices: Arc::new(devices),
             policy: Arc::new(RwLock::new(policy)),
-            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            sessions: SharedLedger::default(),
+            health: DeviceHealthTracker::default(),
             permits: Arc::new(Semaphore::new(DEFAULT_ROUTER_CONCURRENCY)),
             telemetry: Arc::new(NoopTelemetryObserver),
             telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
@@ -477,6 +751,29 @@ impl HubRouter {
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.permits = Arc::new(Semaphore::new(max_concurrency.max(1)));
         self
+    }
+
+    /// Override the failure threshold and backoff of the per-device circuit breakers.
+    #[must_use]
+    pub fn with_circuit_breaker(mut self, config: CircuitBreakerConfig) -> Self {
+        self.health = DeviceHealthTracker::new(config);
+        self
+    }
+
+    /// Return the circuit state of a configured device.
+    #[must_use]
+    pub fn device_circuit_state(&self, device_id: &str) -> Option<CircuitState> {
+        self.devices
+            .contains_key(device_id)
+            .then(|| self.health.state(device_id))
+    }
+
+    /// Close the circuit of a device now, for example after its owner woke it up.
+    ///
+    /// Returns `false` if the device is not configured.
+    pub fn reset_device(&self, device_id: &str) -> bool {
+        self.health.reset_device(device_id);
+        self.devices.contains_key(device_id)
     }
 
     /// Attach a pluggable metadata-only [`TelemetryObserver`].
@@ -506,11 +803,74 @@ impl HubRouter {
     }
 
     /// Dynamically authorize a scoped CI/burst task grant at runtime.
+    ///
+    /// A `key_id` that is already in use for the same task is refused.
     pub async fn grant_ci_task(&self, grant: ScopedCiGrant) -> Result<(), ClientError> {
         grant.validate()?;
         let mut policy = self.policy.write().await;
+        policy
+            .scoped_ci_grants
+            .iter()
+            .try_for_each(|existing| refuse_same_key(existing, &grant))?;
         policy.scoped_ci_grants.push(grant);
         Ok(())
+    }
+
+    /// Atomically replace all grants of the same `(caller_device, task_id)` with `grant`.
+    ///
+    /// With `previous_valid_until_unix_ms`, the replaced grants stay valid until that time
+    /// at the latest, so running jobs can switch tokens. Without it they end immediately.
+    pub async fn rotate_ci_task(
+        &self,
+        grant: ScopedCiGrant,
+        previous_valid_until_unix_ms: Option<u64>,
+    ) -> Result<(), ClientError> {
+        grant.validate()?;
+        let mut policy = self.policy.write().await;
+        let is_previous = |g: &ScopedCiGrant| g.is_for_task(&grant.caller_device, &grant.task_id);
+        match previous_valid_until_unix_ms {
+            Some(until) => {
+                let now = unix_time_ms();
+                policy
+                    .scoped_ci_grants
+                    .retain(|g| !(is_previous(g) && g.is_expired_at(now)));
+                policy
+                    .scoped_ci_grants
+                    .iter()
+                    .try_for_each(|existing| refuse_same_key(existing, &grant))?;
+                for previous in policy
+                    .scoped_ci_grants
+                    .iter_mut()
+                    .filter(|g| is_previous(g))
+                {
+                    previous.expires_at_unix_ms = Some(
+                        previous
+                            .expires_at_unix_ms
+                            .map_or(until, |at| at.min(until)),
+                    );
+                }
+            }
+            None => policy.scoped_ci_grants.retain(|g| !is_previous(g)),
+        }
+        policy.scoped_ci_grants.push(grant);
+        Ok(())
+    }
+
+    /// Immediately revoke the scoped CI grant named `key_id`, keeping other keys of the task.
+    ///
+    /// Returns `true` if the grant existed.
+    pub async fn revoke_ci_task_key(
+        &self,
+        caller_device: &str,
+        task_id: &str,
+        key_id: &str,
+    ) -> bool {
+        let mut policy = self.policy.write().await;
+        let before = policy.scoped_ci_grants.len();
+        policy.scoped_ci_grants.retain(|g| {
+            !(g.is_for_task(caller_device, task_id) && g.key_id.as_deref() == Some(key_id))
+        });
+        policy.scoped_ci_grants.len() < before
     }
 
     /// Immediately revoke any scoped CI grants matching `(caller_device, task_id)`.
@@ -521,14 +881,13 @@ impl HubRouter {
         let before = policy.scoped_ci_grants.len();
         policy
             .scoped_ci_grants
-            .retain(|g| !(g.caller_device == caller_device && g.task_id == task_id));
+            .retain(|g| !g.is_for_task(caller_device, task_id));
         policy.scoped_ci_grants.len() < before
     }
 
     /// Return the number of active router-tracked sessions for `target`.
     pub async fn tracked_session_count(&self, target: &TargetRef) -> usize {
-        let sessions = self.active_sessions.read().await;
-        sessions.get(target).map_or(0, HashSet::len)
+        self.sessions.active_count(target)
     }
 
     /// Open a session with an optional explicit out-of-band scoped CI task token.
@@ -621,16 +980,9 @@ impl HubRouter {
     ) -> Result<OpenedSession, ClientError> {
         let entry = self.lookup_device(&target.device)?;
 
-        let sanitized_caller = {
-            let policy = self.policy.read().await;
-            policy.authorize(
-                &caller,
-                &target.device,
-                &entry.config.allowed_callers,
-                &self.fleet.default_allowed_callers,
-                explicit_token,
-            )?
-        };
+        let sanitized_caller = self
+            .authorize_caller(&entry, &caller, explicit_token)
+            .await?;
 
         if entry.config.sleeping {
             return Err(ClientError::Refused(Refusal::DeviceSleeping {
@@ -638,21 +990,69 @@ impl HubRouter {
             }));
         }
 
+        let ticket = self.sessions.begin_open(&target)?;
         let req = Request::OpenSession {
             target: target.clone(),
             caller: sanitized_caller,
             session_label,
         };
-        let reply = self.forward_to_device(&entry, &req).await;
+        let reply = self.forward_to_device(&entry, &req, Gate::Enforce).await;
         let opened = decode_open_reply(reply)?;
 
-        let mut sessions = self.active_sessions.write().await;
-        sessions
-            .entry(target)
-            .or_default()
-            .insert(opened.session_id.clone());
-
+        // The grant or the target may have been revoked while the device was opening.
+        let confirmed = match self.authorize_caller(&entry, &caller, explicit_token).await {
+            Ok(_) => ticket.commit(&opened.session_id),
+            Err(refusal) => Err(refusal),
+        };
+        if let Err(refusal) = confirmed {
+            self.discard_session(&entry, &target, opened).await;
+            return Err(ClientError::Refused(refusal));
+        }
         Ok(opened)
+    }
+
+    async fn authorize_caller(
+        &self,
+        entry: &RegisteredDevice,
+        caller: &TaskIdentity,
+        explicit_token: Option<&str>,
+    ) -> Result<TaskIdentity, Refusal> {
+        self.policy.read().await.authorize(
+            caller,
+            &entry.config.device_id,
+            &entry.config.allowed_callers,
+            &self.fleet.default_allowed_callers,
+            explicit_token,
+        )
+    }
+
+    /// Close a session whose opening was refused after the device had already created it.
+    ///
+    /// If the device does not confirm, the session stays tracked as possibly live.
+    async fn discard_session(
+        &self,
+        entry: &RegisteredDevice,
+        target: &TargetRef,
+        opened: OpenedSession,
+    ) {
+        let req = Request::CloseSession {
+            target: target.clone(),
+            session_id: opened.session_id.clone(),
+            recovery_digest: opened.recovery_digest,
+            keep_tabs: false,
+        };
+        let gone = match decode_close_reply(self.forward_to_device(entry, &req, Gate::Bypass).await)
+        {
+            Ok(report) => report.surviving_tabs == 0,
+            // The revocation has already drained it.
+            Err(ClientError::Refused(Refusal::BrowserUnavailable { reason })) => {
+                reason.starts_with("session_not_found")
+            }
+            Err(_) => false,
+        };
+        if !gone {
+            self.sessions.track(target, &opened.session_id);
+        }
     }
 
     fn lookup_device(&self, device_id: &str) -> Result<RegisteredDevice, ClientError> {
@@ -667,19 +1067,34 @@ impl HubRouter {
         &self,
         entry: &RegisteredDevice,
         request: &Request,
+        gate: Gate,
     ) -> Result<Reply, ClientError> {
+        let device = entry.config.device_id.as_str();
+        if gate == Gate::Enforce {
+            // Refuse before queueing for a permit behind calls that are timing out.
+            self.health
+                .check(device)
+                .map_err(|open| open.to_refusal(device))?;
+        }
         let _permit = self
             .permits
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| ClientError::Closed)?;
+        let admission = match gate {
+            Gate::Enforce => self
+                .health
+                .admit(device)
+                .map_err(|open| open.to_refusal(device))?,
+            Gate::Bypass => self.health.admit_unconditionally(device),
+        };
 
-        match entry.transport.send(request).await {
+        match entry.exchange(admission, request).await {
             Ok(Reply::Refused(refusal)) => Err(ClientError::Refused(refusal)),
             Ok(reply) => Ok(reply),
             Err(err) => Err(ClientError::Refused(
-                err.to_refusal(&entry.config.device_id, entry.config.intermittent),
+                err.to_refusal(device, entry.config.intermittent),
             )),
         }
     }
@@ -688,7 +1103,8 @@ impl HubRouter {
         let mut join_set = JoinSet::new();
         for entry in self.devices.values().cloned() {
             let permits = self.permits.clone();
-            join_set.spawn(async move { query_single_device(entry, permits, None).await });
+            let health = self.health.clone();
+            join_set.spawn(async move { query_single_device(entry, permits, health, None).await });
         }
 
         let mut aggregated = Vec::new();
@@ -747,8 +1163,13 @@ impl OxiBrowserUse for HubRouter {
                             return res;
                         }
                     };
-                    let mut targets =
-                        query_single_device(entry, self.permits.clone(), Some(filter)).await;
+                    let mut targets = query_single_device(
+                        entry,
+                        self.permits.clone(),
+                        self.health.clone(),
+                        Some(filter),
+                    )
+                    .await;
                     sort_targets(&mut targets);
                     let total_sessions: usize = targets.iter().map(|t| t.active_sessions).sum();
                     self.emit_telemetry(
@@ -816,15 +1237,10 @@ impl OxiBrowserUse for HubRouter {
                     recovery_digest,
                     keep_tabs,
                 };
-                let report = decode_close_reply(self.forward_to_device(&entry, &req).await)?;
+                let reply = self.forward_to_device(&entry, &req, Gate::Enforce).await;
+                let report = decode_close_reply(reply)?;
                 if report.surviving_tabs == 0 {
-                    let mut sessions = self.active_sessions.write().await;
-                    if let Some(set) = sessions.get_mut(&target) {
-                        set.remove(&session_id);
-                        if set.is_empty() {
-                            sessions.remove(&target);
-                        }
-                    }
+                    self.sessions.forget(&target, &session_id);
                 }
                 Ok(report)
             }
@@ -872,19 +1288,11 @@ impl OxiBrowserUse for HubRouter {
                         device: entry.config.device_id.clone(),
                     }));
                 }
-                let req = Request::Revoke {
-                    target: target.clone(),
-                    reason,
-                };
-                let report = decode_revoke_reply(self.forward_to_device(&entry, &req).await)?;
-
-                let mut sessions = self.active_sessions.write().await;
-                if target.profile == "*" {
-                    sessions.retain(|k, _| k.device != target.device);
-                } else {
-                    sessions.remove(&target);
-                }
-
+                let ticket = self.sessions.begin_revoke(&target);
+                let req = Request::Revoke { target, reason };
+                let reply = self.forward_to_device(&entry, &req, Gate::Bypass).await;
+                let report = decode_revoke_reply(reply)?;
+                ticket.complete();
                 Ok(report)
             }
             .await;
@@ -907,22 +1315,23 @@ impl OxiBrowserUse for HubRouter {
 async fn query_single_device(
     entry: RegisteredDevice,
     permits: Arc<Semaphore>,
+    health: DeviceHealthTracker,
     filter: Option<TargetRef>,
 ) -> Vec<TargetStatus> {
+    let offline =
+        |diagnostic| offline_targets_for_device(&entry.config, filter.as_ref(), diagnostic);
     if entry.config.sleeping {
-        return offline_targets_for_device(
-            &entry.config,
-            filter.as_ref(),
-            OfflineDiagnostic::DeviceSleeping,
-        );
+        return offline(OfflineDiagnostic::DeviceSleeping);
     }
-
+    if let Err(open) = health.check(&entry.config.device_id) {
+        return offline(open.diagnostic);
+    }
     let Ok(_permit) = permits.acquire_owned().await else {
-        return offline_targets_for_device(
-            &entry.config,
-            filter.as_ref(),
-            OfflineDiagnostic::TunnelUnreachable,
-        );
+        return offline(OfflineDiagnostic::TunnelUnreachable);
+    };
+    let admission = match health.admit(&entry.config.device_id) {
+        Ok(admission) => admission,
+        Err(open) => return offline(open.diagnostic),
     };
 
     let req = match &filter {
@@ -932,7 +1341,7 @@ async fn query_single_device(
         None => Request::ListTargets,
     };
 
-    match entry.transport.send(&req).await {
+    match entry.exchange(admission, &req).await {
         Ok(Reply::Status { mut targets, .. }) => {
             for status in &mut targets {
                 status.target.device.clone_from(&entry.config.device_id);
@@ -942,28 +1351,12 @@ async fn query_single_device(
             }
             targets
         }
-        Ok(Reply::Refused(Refusal::DeviceSleeping { .. })) => offline_targets_for_device(
-            &entry.config,
-            filter.as_ref(),
-            OfflineDiagnostic::DeviceSleeping,
+        Ok(Reply::Refused(refusal)) => offline(
+            OfflineDiagnostic::from_refusal(&refusal)
+                .unwrap_or(OfflineDiagnostic::TunnelUnreachable),
         ),
-        Ok(Reply::Refused(Refusal::BrowserUnavailable { reason })) => {
-            let diag = if reason.contains("daemon_stopped") {
-                OfflineDiagnostic::DaemonStopped
-            } else {
-                OfflineDiagnostic::TunnelUnreachable
-            };
-            offline_targets_for_device(&entry.config, filter.as_ref(), diag)
-        }
-        Ok(_) => offline_targets_for_device(
-            &entry.config,
-            filter.as_ref(),
-            OfflineDiagnostic::TunnelUnreachable,
-        ),
-        Err(err) => {
-            let diag = err.offline_diagnostic(entry.config.intermittent);
-            offline_targets_for_device(&entry.config, filter.as_ref(), diag)
-        }
+        Ok(_) => offline(OfflineDiagnostic::TunnelUnreachable),
+        Err(err) => offline(err.offline_diagnostic(entry.config.intermittent)),
     }
 }
 
@@ -1083,7 +1476,10 @@ impl RouterServerHandle {
             let _ = tx.send(());
         }
         let _ = self.join.await;
-        let _ = std::fs::remove_file(&self.socket_path);
+        // Keeps the socket of another router that has taken over the path in the meantime.
+        if let Ok(socket) = oxi_browser_use_transport::ValidatedSocketPath::new(self.socket_path) {
+            let _ = oxi_browser_use_transport::remove_stale_unix_socket(&socket);
+        }
     }
 }
 

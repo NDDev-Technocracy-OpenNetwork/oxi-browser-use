@@ -1,0 +1,128 @@
+# macOS Managed Deployment via Chrome Enterprise Core
+
+On macOS, **Chrome Enterprise Core** (formerly Chrome Browser Cloud Management) is the official,
+non-disruptive deployment channel for managing the `oxi-browser-use` extension across Google Chrome
+Beta and Google Chrome Stable **without requiring Apple MDM enrollment**.
+
+## Why Chrome Enterprise Core (and Why Not Local Plist `ExtensionSettings`)
+
+1. **No Apple MDM requirement:** Placing a cloud enrollment token file at
+   `/Library/Google/Chrome/CloudManagementEnrollmentToken` enrolls Chrome directly with Google Admin
+   Console without DEP, configuration profiles (`.mobileconfig`), or device management servers.
+2. **Works across Chrome Beta and Stable:** On macOS, Google Chrome Beta and Google Chrome Stable
+   both read `/Library/Google/Chrome/CloudManagementEnrollmentToken` and receive cloud-delivered
+   policies.
+3. **Avoids platform-vs-cloud policy conflicts:** On macOS, local `.plist` preferences under
+   `/Library/Managed Preferences/` or `/Library/Preferences/com.google.Chrome*.plist` act as
+   platform-level policies. Setting `ExtensionSettings` or `ExtensionInstallForcelist` in a local
+   plist overrides or conflicts with Chrome Enterprise Core cloud policies (unless
+   `CloudPolicyOverridesPlatformPolicy` is explicitly managed), leading to silent policy drift,
+   broken `update_url` pinning, or duplicate force-install entries. Do **not** deploy a local
+   `ExtensionSettings` plist alongside Chrome Enterprise Core.
+4. **Non-disruptive updates:** GoogleUpdater updates Chrome in the background and never forces
+   running sessions to close unless an administrator configures forced relaunch policies. Never set
+   `RelaunchNotification` to forced (`2`). Extension updates drain active sessions via
+   `chrome.runtime.onUpdateAvailable` without restarting Chrome.
+5. **Strict OS boundary hygiene:** Enrollment never modifies `/etc/hosts`, `/etc/resolver/*`,
+   Gatekeeper, SIP, or browser sandboxing.
+
+## Step 1: Obtain an Enrollment Token
+
+1. In Google Admin Console, navigate to **Chrome browser -> Managed browsers** (or **Devices ->
+   Chrome -> Managed browsers**).
+2. Select the target Organizational Unit (for example, a `canary` OU first, then the `fleet` OU).
+3. Click **Enroll** and copy the UUID enrollment token. Never commit enrollment tokens to Git or
+   include them in logs.
+
+## Step 2: Configure Extension Policy in Google Admin Console
+
+Configure the Organizational Unit with two policies matching `packages/extension/managed_schema.json`:
+
+1. **Force-install extension from HTTPS GitHub Releases Omaha v2 manifest**
+   (`Apps & extensions -> Users & browsers -> Add by URL` or `ExtensionSettings`):
+   - **Extension ID:** the 32-character `a`-`p` ID verified by `oxi-browser-use-tools verify-crx`.
+   - **Installation policy:** `Force install` (`installation_mode: "force_installed"`).
+   - **Update URL:**
+     `https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml`
+2. **Managed extension policy JSON** (`Policy for extensions` -> `3rdparty.extensions.<EXTENSION_ID>.policy`):
+
+```json
+{
+  "enabled": {
+    "Value": true
+  },
+  "telemetryMode": {
+    "Value": "standard"
+  },
+  "enterpriseConsent": {
+    "Value": true
+  },
+  "consentRevision": {
+    "Value": 1
+  },
+  "protectedDomains": {
+    "Value": [
+      "bank.example",
+      "idp.example"
+    ]
+  }
+}
+```
+
+> Note: Google Admin Console wraps each managed extension setting in a `{ "Value": ... }` object
+> inside the cloud policy editor, which Chrome delivers to `chrome.storage.managed` as flat keys
+> matching `packages/extension/managed_schema.json`.
+
+## Step 3: Enroll the macOS Host (Zero Chrome Restarts)
+
+Write the enrollment token file as `root` with `0755` directory and `0644` file permissions so
+Chrome can read it as the invoking user:
+
+```sh
+sudo install -d -m 0755 /Library/Google/Chrome
+# Replace <ENROLLMENT_TOKEN> from a secure secret store (never commit tokens to disk/git)
+sudo sh -c 'umask 022 && printf "%s\n" "$1" > /Library/Google/Chrome/CloudManagementEnrollmentToken' _ "<ENROLLMENT_TOKEN>"
+sudo chmod 0644 /Library/Google/Chrome/CloudManagementEnrollmentToken
+```
+
+Next, register the local `oxi-browser-use` Native Messaging host without touching policies or
+restarting Chrome:
+
+```sh
+./deploy/scripts/install-host.sh \
+  --platform macos \
+  --scope user \
+  --channel chrome-beta \
+  --extension-id "<32_CHAR_EXTENSION_ID>" \
+  --binary /path/to/oxi-browser-use \
+  --install-bin "$HOME/.local/bin/oxi-browser-use"
+```
+
+## Step 4: Verify Policy Convergence
+
+1. Open `chrome://policy` in Google Chrome Beta and click **Reload policies** (no browser restart
+   required).
+2. Confirm:
+   - `ExtensionSettings` shows source `Cloud` with `installation_mode: "force_installed"` and the
+     HTTPS `update.xml` URL.
+   - The `Oxi Browser Use` extension section shows `enabled`, `telemetryMode`, `enterpriseConsent`,
+     `consentRevision`, and `protectedDomains` with status `OK` and zero conflicts.
+   - No local platform plist (`com.google.Chrome.plist` or `com.google.Chrome.beta.plist`) defines
+     conflicting `ExtensionSettings` keys.
+3. Run `oxi-browser-use doctor` and `oxi-browser-use status` to confirm native host admission and
+   profile registration.
+
+## Unenrollment & Rollback
+
+To unenroll a macOS host from Chrome Enterprise Core without disrupting unrelated Chrome data:
+
+```sh
+sudo rm -f /Library/Google/Chrome/CloudManagementEnrollmentToken
+./deploy/scripts/rollback-host.sh \
+  --platform macos \
+  --scope user \
+  --channel chrome-beta \
+  --install-bin "$HOME/.local/bin/oxi-browser-use"
+```
+
+Optionally delete or move the browser record out of the Organizational Unit in Google Admin Console.

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod health;
 pub mod tunnel;
 
 use std::fmt;
@@ -16,6 +17,10 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
 
+pub use health::{
+    CircuitBreakerConfig, CircuitOpen, CircuitState, DEFAULT_BASE_BACKOFF,
+    DEFAULT_FAILURE_THRESHOLD, DEFAULT_MAX_BACKOFF, DeviceAdmission, DeviceHealthTracker,
+};
 pub use tunnel::{
     DEFAULT_REMOTE_CLI, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TRANSPORT_TIMEOUT,
     DeclaredTarget, DeviceTransportConfig, FleetConfig, FleetDeviceConfig, ForwardedUnixTransport,
@@ -53,6 +58,10 @@ pub enum OfflineDiagnostic {
     TunnelUnreachable,
     /// Host is reachable, but its local `oxi-browser-use` daemon is not listening.
     DaemonStopped,
+    /// Daemon is running, but no browser extension is connected for the profile.
+    ExtensionDisconnected,
+    /// Host is reachable, but its managed browser policy cannot be read.
+    PolicyUnreadable,
 }
 
 impl OfflineDiagnostic {
@@ -63,6 +72,48 @@ impl OfflineDiagnostic {
             Self::DeviceSleeping => "device_sleeping",
             Self::TunnelUnreachable => "tunnel_unreachable",
             Self::DaemonStopped => "daemon_stopped",
+            Self::ExtensionDisconnected => "extension_disconnected",
+            Self::PolicyUnreadable => "policy_unreadable",
+        }
+    }
+
+    /// Map this diagnostic to a contract [`Refusal`] for `device`.
+    #[must_use]
+    pub fn to_refusal(self, device: &str, detail: &str) -> Refusal {
+        match self {
+            Self::DeviceSleeping => Refusal::DeviceSleeping {
+                device: device.to_owned(),
+            },
+            Self::PolicyUnreadable => Refusal::PolicyUnreadable {
+                detail: detail.to_owned(),
+            },
+            Self::TunnelUnreachable | Self::DaemonStopped | Self::ExtensionDisconnected => {
+                Refusal::BrowserUnavailable {
+                    reason: format!("{self}: {detail}"),
+                }
+            }
+        }
+    }
+
+    /// Recognize the offline state a peer reported in a [`Refusal`], if it names one.
+    #[must_use]
+    pub fn from_refusal(refusal: &Refusal) -> Option<Self> {
+        match refusal {
+            Refusal::DeviceSleeping { .. } => Some(Self::DeviceSleeping),
+            Refusal::PolicyUnreadable { .. } => Some(Self::PolicyUnreadable),
+            Refusal::BrowserUnavailable { reason } if reason == "profile_not_connected" => {
+                Some(Self::ExtensionDisconnected)
+            }
+            Refusal::BrowserUnavailable { reason } => [
+                Self::DeviceSleeping,
+                Self::TunnelUnreachable,
+                Self::DaemonStopped,
+                Self::ExtensionDisconnected,
+                Self::PolicyUnreadable,
+            ]
+            .into_iter()
+            .find(|diagnostic| reason.contains(diagnostic.as_str())),
+            _ => None,
         }
     }
 }
@@ -171,7 +222,9 @@ impl TransportError {
                 }
             }
             Self::RemoteCommandFailed { stderr, .. } => {
-                if intermittent {
+                if let Some(reported) = profile_diagnostic_hint(stderr) {
+                    reported
+                } else if intermittent {
                     OfflineDiagnostic::DeviceSleeping
                 } else if is_daemon_stopped_hint(stderr) {
                     OfflineDiagnostic::DaemonStopped
@@ -183,6 +236,28 @@ impl TransportError {
             | Self::FrameTooLarge { .. }
             | Self::InvalidSocketPath(_)
             | Self::InvalidConfig(_) => OfflineDiagnostic::TunnelUnreachable,
+        }
+    }
+
+    /// Whether this error means that the route to the device or its daemon is down.
+    ///
+    /// Only these errors count against a device circuit. Oversized or malformed frames and
+    /// invalid configuration say nothing about reachability, and profile-level failures must
+    /// not block the other profiles of the device.
+    #[must_use]
+    pub fn is_route_failure(&self) -> bool {
+        match self {
+            Self::Io(_)
+            | Self::UnexpectedEof
+            | Self::DeviceSleeping { .. }
+            | Self::TunnelUnreachable { .. }
+            | Self::DaemonStopped { .. }
+            | Self::Timeout { .. } => true,
+            Self::RemoteCommandFailed { stderr, .. } => profile_diagnostic_hint(stderr).is_none(),
+            Self::Codec(_)
+            | Self::FrameTooLarge { .. }
+            | Self::InvalidSocketPath(_)
+            | Self::InvalidConfig(_) => false,
         }
     }
 
@@ -209,19 +284,21 @@ impl TransportError {
                     detail: detail.clone(),
                 }
             }
-            other => match other.offline_diagnostic(intermittent) {
-                OfflineDiagnostic::DeviceSleeping => Refusal::DeviceSleeping {
-                    device: device.to_owned(),
-                },
-                OfflineDiagnostic::TunnelUnreachable => Refusal::BrowserUnavailable {
-                    reason: format!("tunnel_unreachable: {other}"),
-                },
-                OfflineDiagnostic::DaemonStopped => Refusal::BrowserUnavailable {
-                    reason: format!("daemon_stopped: {other}"),
-                },
-            },
+            other => other
+                .offline_diagnostic(intermittent)
+                .to_refusal(device, &other.to_string()),
         }
     }
+}
+
+/// Recognize profile-level states reported by a remote CLI that itself ran fine.
+fn profile_diagnostic_hint(stderr: &str) -> Option<OfflineDiagnostic> {
+    [
+        OfflineDiagnostic::ExtensionDisconnected,
+        OfflineDiagnostic::PolicyUnreadable,
+    ]
+    .into_iter()
+    .find(|diagnostic| stderr.contains(diagnostic.as_str()))
 }
 
 pub(crate) fn is_daemon_stopped_hint(stderr: &str) -> bool {
@@ -269,14 +346,82 @@ impl ValidatedSocketPath {
     }
 }
 
+/// Remove a leftover `AF_UNIX` socket file that no process has bound any more.
+///
+/// Returns `true` if a stale socket was removed and `false` if the path did not exist.
+/// Symlinks and other file types are refused with [`TransportError::InvalidSocketPath`], and
+/// a socket that is still in use with [`std::io::ErrorKind::AddrInUse`]. Any probe result
+/// other than "connection refused" keeps the file.
+///
+/// The caller must keep the parent directory private: another process that binds the same
+/// path between the last check and the removal cannot be detected.
+#[cfg(unix)]
+pub fn remove_stale_unix_socket(socket: &ValidatedSocketPath) -> Result<bool, TransportError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+
+    let path = socket.as_path();
+    let Some(found) = socket_metadata(path)? else {
+        return Ok(false);
+    };
+    // A datagram probe never blocks on a full backlog and never reaches the accept queue of
+    // a live stream listener, which answers with a socket type mismatch.
+    match std::os::unix::net::UnixDatagram::unbound()?.connect(path) {
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => return Err(err.into()),
+        Ok(()) | Err(_) => {
+            return Err(TransportError::Io(std::io::Error::new(
+                ErrorKind::AddrInUse,
+                "socket path is in use by a running process",
+            )));
+        }
+    }
+    match socket_metadata(path)? {
+        None => Ok(false),
+        Some(current) if (current.dev(), current.ino()) == (found.dev(), found.ino()) => {
+            std::fs::remove_file(path)?;
+            Ok(true)
+        }
+        Some(_) => Err(TransportError::Io(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            "socket path was replaced while it was checked",
+        ))),
+    }
+}
+
+/// Read the metadata of a socket file without following symlinks.
+#[cfg(unix)]
+fn socket_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, TransportError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(TransportError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(TransportError::InvalidSocketPath(
+            "socket path must not be a symlink".to_owned(),
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(TransportError::InvalidSocketPath(
+            "existing path is not a Unix domain socket".to_owned(),
+        ));
+    }
+    Ok(Some(meta))
+}
+
 /// Safely bind a private (`0600`) `AF_UNIX` listener at a validated socket path.
 ///
-/// Refuses symlink leaves and non-socket regular files before removing any stale socket.
+/// A leftover socket file is replaced under the rules of [`remove_stale_unix_socket`], so
+/// symlinks, other files, and sockets of a running process are refused.
 #[cfg(unix)]
 pub fn bind_private_unix_listener(
     socket: &ValidatedSocketPath,
 ) -> Result<tokio::net::UnixListener, TransportError> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     let path = socket.as_path();
     if let Some(parent) = path.parent() {
@@ -287,23 +432,7 @@ pub fn bind_private_unix_listener(
             ));
         }
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(TransportError::InvalidSocketPath(
-                    "socket path must not be a symlink".to_owned(),
-                ));
-            }
-            if !meta.file_type().is_socket() {
-                return Err(TransportError::InvalidSocketPath(
-                    "existing path is not a Unix domain socket".to_owned(),
-                ));
-            }
-            std::fs::remove_file(path)?;
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(TransportError::Io(err)),
-    }
+    remove_stale_unix_socket(socket)?;
 
     let listener = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -478,6 +607,49 @@ mod tests {
             .expect("read json line")
             .expect("request present");
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn remote_cli_profile_states_are_reported_but_do_not_count_as_route_failures() {
+        let failed = |stderr: &str| TransportError::RemoteCommandFailed {
+            status: Some(1),
+            stderr: stderr.to_owned(),
+        };
+        let extension = failed("error: extension_disconnected");
+        assert!(!extension.is_route_failure());
+        assert_eq!(
+            extension.offline_diagnostic(true),
+            OfflineDiagnostic::ExtensionDisconnected
+        );
+        let policy = failed("error: policy_unreadable");
+        assert!(matches!(
+            policy.to_refusal("spoke-a", false),
+            Refusal::PolicyUnreadable { .. }
+        ));
+        assert!(failed("unexpected exit").is_route_failure());
+        let oversized = TransportError::FrameTooLarge {
+            actual: 2,
+            limit: 1,
+        };
+        assert!(!oversized.is_route_failure());
+    }
+
+    #[test]
+    fn offline_diagnostics_survive_the_refusal_roundtrip() {
+        for diagnostic in [
+            OfflineDiagnostic::DeviceSleeping,
+            OfflineDiagnostic::TunnelUnreachable,
+            OfflineDiagnostic::DaemonStopped,
+            OfflineDiagnostic::ExtensionDisconnected,
+            OfflineDiagnostic::PolicyUnreadable,
+        ] {
+            let refusal = diagnostic.to_refusal("spoke-a", "detail");
+            assert_eq!(OfflineDiagnostic::from_refusal(&refusal), Some(diagnostic));
+        }
+        assert_eq!(
+            OfflineDiagnostic::from_refusal(&Refusal::HandoffInProgress),
+            None
+        );
     }
 
     #[test]
