@@ -317,7 +317,7 @@ function measureTreeRssMiB(rootPids: readonly number[]): number {
   if (!existsSync("/proc")) {
     return round(selfMiB, 2);
   }
-  const allPids = new Set<number>([process.pid]);
+  const allPids = new Set<number>([process.pid, ...listDescendantPids(process.pid)]);
   for (const root of rootPids) {
     if (root > 0 && isPidAlive(root)) {
       allPids.add(root);
@@ -568,11 +568,13 @@ type StartPlaywriterRelayFn = (options?: {
 async function loadPlaywriterModules(peerDir: string): Promise<{
   readonly ExecutorCtor: PlaywriterExecutorCtor;
   readonly startRelay: StartPlaywriterRelayFn;
+  readonly extensionIds?: string[];
   readonly version?: string;
 }> {
   const pkgRoot = join(peerDir, "node_modules", "playwriter");
   const executorPath = join(pkgRoot, "dist", "executor.js");
   const relayPath = join(pkgRoot, "dist", "cdp-relay.js");
+  const utilsPath = join(pkgRoot, "dist", "utils.js");
   if (!existsSync(executorPath) || !existsSync(relayPath)) {
     throw new Error(`playwriter package not found under PEER_BENCH_DIR (${pkgRoot})`);
   }
@@ -581,6 +583,13 @@ async function loadPlaywriterModules(peerDir: string): Promise<{
 
   const execMod: unknown = await import(pathToFileURL(executorPath).href);
   const relayMod: unknown = await import(pathToFileURL(relayPath).href);
+  let extensionIds: string[] | undefined;
+  if (existsSync(utilsPath)) {
+    const utilsMod: unknown = await import(pathToFileURL(utilsPath).href);
+    if (isRecord(utilsMod) && Array.isArray(utilsMod.EXTENSION_IDS)) {
+      extensionIds = utilsMod.EXTENSION_IDS as string[];
+    }
+  }
   if (!isRecord(execMod) || typeof execMod.PlaywrightExecutor !== "function") {
     throw new Error(`playwriter module at ${executorPath} missing PlaywrightExecutor export`);
   }
@@ -593,6 +602,7 @@ async function loadPlaywriterModules(peerDir: string): Promise<{
   return {
     ExecutorCtor: execMod.PlaywrightExecutor as PlaywriterExecutorCtor,
     startRelay: relayMod.startPlayWriterCDPRelayServer as StartPlaywriterRelayFn,
+    ...(extensionIds !== undefined ? { extensionIds } : {}),
     ...(version !== undefined ? { version } : {}),
   };
 }
@@ -652,7 +662,7 @@ async function createPlaywriterExtBackend(
       `playwriter-ext requires --playwriter-ext-dir / PLAYWRITER_EXT_DIR containing an unpacked manifest.json (got "${playwriterExtDir}")`,
     );
   }
-  const { ExecutorCtor, startRelay, version } = await loadPlaywriterModules(peerDir);
+  const { ExecutorCtor, startRelay, extensionIds, version } = await loadPlaywriterModules(peerDir);
   const chromeExe = resolveSandboxedChromeExecutable();
 
   const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "oxi-pw-ext-")));
@@ -672,7 +682,11 @@ async function createPlaywriterExtBackend(
     sessionCounterFile,
   });
 
-  const chromeArgs = ["--enable-unsafe-extension-debugging"];
+  const chromeArgs = [
+    "--enable-unsafe-extension-debugging",
+    // Hermetic loopback DNS parity with the oxi bridge so policy checks fail fast offline.
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
+  ];
   assertSandboxedChromiumLaunch({ chromiumSandbox: true, args: chromeArgs });
 
   const env: Record<string, string> = {
@@ -752,7 +766,21 @@ async function createPlaywriterExtBackend(
       method: string,
       params: object,
     ) => Promise<unknown>;
-    await sendCdp("Extensions.loadUnpacked", { path: realpathSync(playwriterExtDir) });
+    const loaded = await sendCdp("Extensions.loadUnpacked", {
+      path: realpathSync(playwriterExtDir),
+    });
+    if (
+      isRecord(loaded) &&
+      typeof loaded.id === "string" &&
+      loaded.id.length > 0 &&
+      extensionIds !== undefined &&
+      !extensionIds.includes(loaded.id)
+    ) {
+      // Production Playwriter zip ships without a manifest "key", so unpacked loading derives a
+      // path-based extension ID. Register it in the in-process relay allowlist without mutating
+      // the shipped upstream extension or package files.
+      extensionIds.push(loaded.id);
+    }
 
     // Locate Playwriter's extension service worker exposing `toggleExtensionForActiveTab`.
     const sw = await waitFor(
@@ -775,7 +803,7 @@ async function createPlaywriterExtBackend(
     );
 
     const activePage = context.pages()[0] ?? (await context.newPage());
-    await activePage.goto("about:blank");
+    await activePage.goto(`http://127.0.0.1:${relayPort}/version`);
     await activePage.bringToFront();
 
     // Activate Playwriter extension on the active tab and wait for relay connection.
