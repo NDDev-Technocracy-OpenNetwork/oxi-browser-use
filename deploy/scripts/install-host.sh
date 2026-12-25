@@ -13,6 +13,7 @@
 set -euo pipefail
 
 NATIVE_HOST_NAME="ai.nddev.oxi.browser_use"
+DEFAULT_EXTENSION_ID="ncglmljpkcjkpdcbhnhdajcbagigoble"
 DEFAULT_UPDATE_URL="https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml"
 
 DRY_RUN="false"
@@ -22,7 +23,7 @@ PLATFORM=""
 SCOPE="user"
 BINARY_SRC=""
 INSTALL_BIN=""
-EXTENSION_ID=""
+EXTENSION_ID="$DEFAULT_EXTENSION_ID"
 UPDATE_URL="$DEFAULT_UPDATE_URL"
 INSTALL_POLICY="false"
 POLICY_ENABLED="true"
@@ -50,7 +51,8 @@ usage() {
     "  --channel <name>                  Browser channel (repeatable): chrome-beta, chrome," \
     "                                    chrome-dev, chrome-canary, chrome-for-testing," \
     "                                    chromium, brave, edge (default: chrome-beta)" \
-    "  --extension-id <32-char-a-p>      32-character Chromium extension ID (required)" \
+    "  --extension-id <32-char-a-p>      32-character Chromium extension ID" \
+    "                                    (default: ${DEFAULT_EXTENSION_ID}; override for unpacked dev builds)" \
     "  --binary <path>                   Source oxi-browser-use binary to install atomically" \
     "  --install-bin <path>              Target binary path recorded in Native Messaging manifest" \
     "  --install-policy                  Install Linux managed policy JSON (0755/0644)" \
@@ -486,7 +488,7 @@ case "$SCOPE" in
 esac
 
 if [[ -z "$EXTENSION_ID" ]]; then
-  die "--extension-id is required"
+  EXTENSION_ID="$DEFAULT_EXTENSION_ID"
 fi
 validate_extension_id "$EXTENSION_ID"
 validate_https_url "$UPDATE_URL"

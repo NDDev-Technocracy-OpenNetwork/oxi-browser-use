@@ -6,14 +6,21 @@ inventory, executing staged ring rollouts, and performing one-command rollbacks.
 
 ## 1. Verify GitHub Release Artifacts
 
-`oxi-browser-use` publishes release assets exclusively to **GitHub Releases** (never to external
-package registries or the Chrome Web Store). Every tagged release includes:
+`oxi-browser-use` publishes release assets exclusively to **GitHub Releases** — never to the
+Chrome Web Store or external package registries until after verified multi-device fleet rollout.
+Every tagged release includes:
 - Host binary tarballs (`oxi-browser-use-<tag>-<target>.tar.gz`) for `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`
 - Signed MV3 extension package (`oxi-browser-use-<version>.crx`) and Omaha v2 manifest
   (`update.xml`)
 - `SHA256SUMS` checksum manifest
 - GitHub SLSA build provenance attestations (`actions/attest-build-provenance`)
+
+### Permanent Official Extension Identity
+
+- **Deterministic Chrome CRX3 Extension ID:** `ncglmljpkcjkpdcbhnhdajcbagigoble`
+- **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256:**
+  `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a`
 
 Verify checksums, provenance, and CRX3 signature before installing:
 
@@ -27,12 +34,16 @@ gh attestation verify oxi-browser-use-v0.1.0-x86_64-unknown-linux-gnu.tar.gz \
 gh attestation verify oxi-browser-use-0.1.0.crx \
   --repo NDDev-Technocracy-OpenNetwork/oxi-browser-use
 
-# 3. Verify CRX3 signature and expected 32-char extension ID
+# 3. Verify CRX3 signature and permanent official 32-char extension ID
 oxi-browser-use-tools verify-crx oxi-browser-use-0.1.0.crx \
-  --expected-id "<32_CHAR_EXTENSION_ID>"
+  --expected-id ncglmljpkcjkpdcbhnhdajcbagigoble
 ```
 
 ## 2. Standalone Host Setup
+
+`deploy/scripts/install-host.sh` defaults to the permanent official extension ID
+`ncglmljpkcjkpdcbhnhdajcbagigoble`. Pass `--extension-id <32-char-a-p>` only when registering a
+local unpacked development build.
 
 ### Linux (Chrome Beta + Managed Policy)
 
@@ -41,13 +52,12 @@ Preview every planned filesystem change first with `--dry-run`:
 ```sh
 tar -xzf oxi-browser-use-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 
-# Preview without modifying any files
+# Preview without modifying any files (defaults to official extension ID ncglmljpkcjkpdcbhnhdajcbagigoble)
 ./deploy/scripts/install-host.sh \
   --dry-run \
   --platform linux \
   --scope user \
   --channel chrome-beta \
-  --extension-id "<32_CHAR_EXTENSION_ID>" \
   --binary ./oxi-browser-use-v0.1.0-x86_64-unknown-linux-gnu/oxi-browser-use \
   --install-bin "$HOME/.local/bin/oxi-browser-use"
 ```
@@ -59,7 +69,6 @@ Apply the per-user host binary, Native Messaging manifest, and `admission.json` 
   --platform linux \
   --scope user \
   --channel chrome-beta \
-  --extension-id "<32_CHAR_EXTENSION_ID>" \
   --binary ./oxi-browser-use-v0.1.0-x86_64-unknown-linux-gnu/oxi-browser-use \
   --install-bin "$HOME/.local/bin/oxi-browser-use"
 ```
@@ -72,7 +81,6 @@ sudo ./deploy/scripts/install-host.sh \
   --platform linux \
   --scope system \
   --channel chrome-beta \
-  --extension-id "<32_CHAR_EXTENSION_ID>" \
   --binary ./oxi-browser-use-v0.1.0-x86_64-unknown-linux-gnu/oxi-browser-use \
   --install-bin /usr/local/bin/oxi-browser-use \
   --install-policy \
@@ -84,20 +92,21 @@ sudo ./deploy/scripts/install-host.sh \
 ```
 
 When using `--scope system`, each interactive user who will run browser sessions should also admit
-the extension ID in their private `admission.json` (`0600`):
+the official extension ID in their private `admission.json` (`0600`):
 
 ```sh
 /usr/local/bin/oxi-browser-use install \
   --browser chrome-beta \
-  --extension-id "<32_CHAR_EXTENSION_ID>"
+  --extension-id ncglmljpkcjkpdcbhnhdajcbagigoble
 ```
 
 ### macOS (Chrome Beta + Chrome Enterprise Core)
 
 1. Enroll Chrome Beta into Chrome Enterprise Core using
    [deploy/policies/macos/chrome-enterprise-core.md](../deploy/policies/macos/chrome-enterprise-core.md)
-   (`/Library/Google/Chrome/CloudManagementEnrollmentToken`). Do **not** install conflicting local
-   `ExtensionSettings` plists.
+   (`/Library/Google/Chrome/CloudManagementEnrollmentToken`), pinning extension ID
+   `ncglmljpkcjkpdcbhnhdajcbagigoble`. Do **not** install conflicting local `ExtensionSettings`
+   plists.
 2. Install the host binary and Native Messaging manifest without restarting Chrome:
 
 ```sh
@@ -107,18 +116,23 @@ tar -xzf oxi-browser-use-v0.1.0-aarch64-apple-darwin.tar.gz
   --platform macos \
   --scope user \
   --channel chrome-beta \
-  --extension-id "<32_CHAR_EXTENSION_ID>" \
   --binary ./oxi-browser-use-v0.1.0-aarch64-apple-darwin/oxi-browser-use \
   --install-bin "$HOME/.local/bin/oxi-browser-use"
 ```
 
 ### Per-User Host Configuration (`config.toml`)
 
-Create a private `0600` configuration file inside the `0700` config directory:
+Create a private **`0600`** configuration file inside the `0700` config directory (looser
+permissions or symlinks are rejected fail-closed):
 - Linux: `~/.config/oxi-browser-use/config.toml`
 - macOS: `~/Library/Application Support/oxi-browser-use/config/config.toml`
 
+> **Fleet Requirement:** Every spoke machine's `config.toml` **must** set
+> `device = "<device_id>"` to match its exact `device_id` entry in `fleet.toml`. If the values
+> disagree, the spoke daemon refuses forwarded fleet sessions fail-closed with `unknown_device`.
+
 ```toml
+# Must match this host's `device_id` in fleet.toml when enrolled in a fleet
 device = "workstation-linux"
 
 [settings]
@@ -132,21 +146,35 @@ max_age_hours = 24
 max_bytes = 67108864
 ```
 
-Verify installation health without mutating any browser profile:
+Enforce private permissions and verify installation health without mutating any browser profile:
 
 ```sh
+chmod 0700 ~/.config/oxi-browser-use
+chmod 0600 ~/.config/oxi-browser-use/config.toml
+
 oxi-browser-use doctor
 oxi-browser-use status
 ```
 
-## 3. Multi-Device SSH Fleet Setup
+## 3. Multi-Device SSH Fleet Setup (`fleet.toml`)
 
 In multi-device deployments, browser execution always stays beside the target browser on its host.
-A central `HubRouter` (via `oxi-browser-use-client`) routes framed JSON-line RPCs over
-authenticated `AF_UNIX` or OpenSSH stdio transports (`BatchMode=yes`, strict single-quoting, zero
-public TCP listeners).
+`oxi-browser-use router` (and CLI commands invoked with `--fleet <path>`) load a declarative
+`fleet.toml` configuration and route framed JSON-line RPCs over authenticated `AF_UNIX` or OpenSSH
+stdio transports (`BatchMode=yes`, strict single-quoting, zero public TCP listeners).
 
-### Declarative `RouterConfig` Example
+Default `fleet.toml` location (overridable via `--fleet <path>`):
+- Linux: `~/.config/oxi-browser-use/fleet.toml`
+- macOS: `~/Library/Application Support/oxi-browser-use/config/fleet.toml`
+
+> **Mandatory File Permissions (`0600`):** `fleet.toml` contains `[caller_policy]` and scoped CI
+> grant digests, so `oxi-browser-use` strictly requires mode **`0600`** on a regular file (never a
+> symlink) and fails closed if group or world permission bits are set.
+>
+> **Mandatory Spoke `device` Alignment:** Every device listed under `[[fleet.devices]]` must set
+> `device = "<device_id>"` in its own `0600` `config.toml` to the exact same identifier.
+
+### Declarative `fleet.toml` (`RouterConfig`) Example
 
 ```toml
 max_concurrency = 32
@@ -207,20 +235,110 @@ task_id = "release-smoke-001"
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 allowed_target_devices = ["workstation-linux"]
 allowed_agents = ["smoke-agent"]
+# Optional expiry and key name for zero-downtime token rotation:
+# expires_at_unix_ms = 1798761600000
+# key_id = "primary-2026"
+```
+
+Lock down permissions before starting the router or running `--fleet` commands:
+
+```sh
+chmod 0600 ~/.config/oxi-browser-use/fleet.toml
 ```
 
 ### SSH Transport Hardening Checklist
 
+- Over `ssh_stdio`, the router invokes `<remote_cli> --local` (plus optional `--socket <path>`)
+  with `-T -o BatchMode=yes -o ConnectTimeout=<N>` and strict single-quoting. On the spoke host,
+  `oxi-browser-use --local` reads one public-contract JSON request line from stdin, relays it to the
+  local daemon socket, and prints one reply line on stdout (host-local administrative requests are
+  never exposed over `--local`).
 - Configure OpenSSH host aliases in `~/.ssh/config` with key-based authentication (`BatchMode=yes`,
   no interactive password prompts) and `IdentitiesOnly yes`.
 - Use `intermittent = true` on laptops and workstations that sleep so unreachable SSH states report
   clean `device_sleeping` diagnostics rather than hanging or paging as hard outages.
 - For pre-established persistent tunnels, use `kind = "forwarded_unix"` pointing at a private
   `0700`/`0600` forwarded Unix socket (`ssh -L /run/private/spoke.sock:/remote/daemon.sock`).
-- Keep `caller_policy.owned_hosts` minimal and issue short-lived `scoped_ci_grants` (revoked via
-  `HubRouter::revoke_ci_task`) for burst or CI tasks.
+- Keep `caller_policy.owned_hosts` minimal and issue bounded, time-limited `scoped_ci_grants`
+  (rotatable via `key_id` and revocable via `HubRouter::revoke_ci_task`) for burst or CI tasks.
 
-## 4. Device & Profile Inventory Discovery
+## 4. CLI Command Reference
+
+All commands accept `--json` for machine-readable output. Routing flags that a subcommand would
+ignore are rejected fail-closed.
+
+### Global Routing Flags
+
+| Flag | Scope | Behavior |
+|---|---|---|
+| `--local` | Contract commands, `mcp`, or standalone | Targets the local daemon. Without a subcommand (`oxi-browser-use --local`), serves one public-contract JSON request line on stdio for `SshStdioTransport`. Cannot be combined with `--fleet` or `router`. |
+| `--fleet <path>` | `router`, `mcp`, `status`, `targets list`, `session new`, `session close`, `revoke` | Loads a `0600` `fleet.toml` file directly. Cannot be combined with `--local` or `--socket`, and is refused on local-only commands (`session list`, `session ownership`, `session reclaim`, `session new --cdp`). |
+| `--socket <path>` | `router`, `mcp`, `status`, `targets list`, `session *`, `revoke`, `--local` | Connects to a specific daemon or router Unix socket (or sets the bind path for `router`, defaulting to `router.sock` in the private runtime directory). |
+| `--device <id>` | `status`, `targets list`, `session new`, `session close`, `revoke` | Scopes the operation to a single device. When paired with `--fleet`, only `<id>` is contacted — no other fleet device is dialed. |
+
+### Command Summary
+
+| Command | Purpose | Fleet / Local Scope |
+|---|---|---|
+| `oxi-browser-use daemon` | Run the per-user local daemon in the foreground (`daemon.sock`, `0700`/`0600`). | Local host |
+| `oxi-browser-use router [--fleet <path>] [--socket <path>]` | Serve a fleet on a private `0600` Unix socket (`router.sock` by default; reads `fleet.toml` unless `--fleet` is given). Refuses to take over a live socket and removes it cleanly on `SIGTERM`/`SIGINT`. | Hub host |
+| `oxi-browser-use mcp [--fleet <path> \| --socket <path> \| --local]` | Serve opt-in JSON-RPC 2.0 Model Context Protocol over stdin/stdout with zero TCP ports. | Local or fleet |
+| `oxi-browser-use --local [--socket <path>]` | Answer one public-contract JSON request line on stdio (invoked by remote `ssh_stdio` routers). | Spoke host |
+| `oxi-browser-use status [--device <id>]` | Show daemon health and connected/offline browser profiles. | Local or `--fleet` |
+| `oxi-browser-use targets list [--device <id>]` | List known `(device, browser, profile)` targets and states. | Local or `--fleet` |
+| `oxi-browser-use session new --browser <ch> --profile <prof> [--device <id>] [--label <text>] [--agent-id <id>] [--task-id <id>] [--cdp]` | Open an isolated tab group and return `session_id` + `recovery_digest`. `--cdp` prints the private `AF_UNIX` CDP endpoint (local-only). | Local or `--fleet` (without `--cdp`) |
+| `oxi-browser-use session list` | List active sessions on the local daemon. | Local only |
+| `oxi-browser-use session ownership <session_id>` | Print owned tab details for a local session. | Local only |
+| `oxi-browser-use session close <session_id> --digest <recovery_digest> --browser <ch> --profile <prof> [--device <id>] [--keep-tabs]` | Close an agent session and verify `surviving_tabs == 0` (`--keep-tabs` releases tabs to the owner without closing them). | Local or `--fleet` |
+| `oxi-browser-use session reclaim <session_id> --digest <recovery_digest> --browser <ch> --profile <prof> [--device <id>]` | Reclaim and clean up verified tabs left behind by a crashed local daemon. | Local only |
+| `oxi-browser-use revoke --browser <ch> --profile <prof> [--device <id>] [--reason <text>]` | Immediately close every active agent session on the target profile. | Local or `--fleet` |
+| `oxi-browser-use install --browser <ch> --extension-id <id> [--replace]` | Admit extension ID(s) in `admission.json` (`0600`) and write per-user Native Messaging manifest(s). | Local host |
+| `oxi-browser-use update [--binary <path> \| --rollback] [--drain-timeout <secs>]` | Atomically install or roll back the host binary and drain-restart the daemon. | Local host |
+| `oxi-browser-use doctor` | Run read-only offline and live host diagnostics without mutating browser profiles. | Local host |
+| `oxi-browser-use version` | Print JSON version and protocol metadata (works without `HOME`). | Local host |
+
+### Common CLI Workflows
+
+```sh
+# 1. Start the local daemon (or let Chrome Native Messaging auto-spawn it)
+oxi-browser-use daemon
+
+# 2. Serve a fleet router over a private 0600 Unix socket
+oxi-browser-use router --fleet ~/.config/oxi-browser-use/fleet.toml
+
+# 3. Query fleet inventory directly or scoped to one device (without touching other devices)
+oxi-browser-use --fleet ~/.config/oxi-browser-use/fleet.toml targets list --json
+oxi-browser-use --fleet ~/.config/oxi-browser-use/fleet.toml status --device workstation-linux
+
+# 4. Run optional stdio MCP backed by the local daemon or by a fleet file
+oxi-browser-use mcp --local
+oxi-browser-use mcp --fleet ~/.config/oxi-browser-use/fleet.toml
+
+# 5. Open, inspect, and cleanly close a local session (with optional --cdp endpoint)
+oxi-browser-use session new --browser chrome-beta --profile Default --label triage --cdp
+oxi-browser-use session list
+oxi-browser-use session ownership "<session_id>"
+oxi-browser-use session close "<session_id>" \
+  --digest "<recovery_digest>" \
+  --browser chrome-beta \
+  --profile Default
+
+# 6. Open and close a remote session on a spoke machine via fleet.toml
+oxi-browser-use --fleet ~/.config/oxi-browser-use/fleet.toml \
+  session new --device workstation-linux --browser chrome-beta --profile Default --label smoke
+oxi-browser-use --fleet ~/.config/oxi-browser-use/fleet.toml \
+  session close "<session_id>" \
+  --digest "<recovery_digest>" \
+  --device workstation-linux --browser chrome-beta --profile Default
+
+# 7. Check diagnostics, version metadata, or revoke all sessions on a target
+oxi-browser-use version
+oxi-browser-use doctor
+oxi-browser-use --fleet ~/.config/oxi-browser-use/fleet.toml \
+  revoke --device workstation-linux --browser chrome-beta --profile Default --reason "maintenance"
+```
+
+## 5. Device & Profile Inventory Discovery
 
 Browser profiles self-register with the local per-user daemon as soon as the extension connects over
 Chrome Native Messaging. The daemon derives a stable opaque profile key per extension installation
@@ -229,8 +347,9 @@ Chrome Native Messaging. The daemon derives a stable opaque profile key per exte
 Query live and offline targets:
 
 ```sh
-# Human-readable target inventory
+# Human-readable target inventory (local or fleet)
 oxi-browser-use targets list
+oxi-browser-use --fleet ~/.config/oxi-browser-use/fleet.toml targets list --device workstation-linux
 
 # Machine-readable JSON inventory for automation or fleet scripts
 oxi-browser-use targets list --json
@@ -248,7 +367,7 @@ If two browser installations report the same profile key on one host, the daemon
 `profile#install_id` and refuses ambiguous unqualified selectors with
 `ambiguous_profile_use_profile#install_id`.
 
-## 5. Staged Ring Rollout (`canary` -> `fleet`)
+## 6. Staged Ring Rollout (`canary` -> `fleet`)
 
 Always roll out binary and extension changes in two rings without interrupting active user browsing:
 
@@ -281,7 +400,7 @@ Always roll out binary and extension changes in two rings without interrupting a
    `oxi-browser-use update --drain-timeout 60` (or let `BinaryWatch` swap automatically on idle).
 4. Confirm fleet convergence via `oxi-browser-use status --json` and `oxi-browser-use doctor`.
 
-## 6. One-Command Rollback
+## 7. One-Command Rollback
 
 ### Host Binary Rollback (In-Place Graceful Drain)
 
