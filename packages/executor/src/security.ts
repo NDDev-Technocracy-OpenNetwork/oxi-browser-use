@@ -24,6 +24,10 @@ export const FORBIDDEN_CHROMIUM_ARGS = [
 
 const FORBIDDEN_DISABLED_FEATURES = ["siteperprocess", "isolateorigins"] as const;
 
+const REMOTE_DEBUGGING_PORT_FLAG = "--remote-debugging-port";
+const REMOTE_DEBUGGING_ADDRESS_FLAG = "--remote-debugging-address";
+const ALLOWED_LOOPBACK_DEBUGGING_ADDRESSES = new Set(["127.0.0.1", "::1"]);
+
 const MAX_SYMLINK_DEPTH = 16;
 
 function isPathInsideRoot(realRoot: string, targetPath: string): boolean {
@@ -230,23 +234,90 @@ export function validateUnixSocketPath(socketPath: string): string {
   return socketPath;
 }
 
+export interface SandboxedChromiumLaunchOptions {
+  readonly chromiumSandbox?: boolean;
+  readonly args?: readonly string[];
+  /**
+   * Explicitly opt in to ephemeral loopback-only remote debugging (`--remote-debugging-port=0`
+   * paired with `--remote-debugging-address=127.0.0.1` or `::1`).
+   * Defaults to `false` (fail-closed: all remote-debugging flags are rejected).
+   */
+  readonly allowLoopbackRemoteDebugging?: boolean;
+}
+
 /**
  * Enforce sandbox and profile-isolation invariants on Chromium launch arguments.
  */
-export function assertSandboxedChromiumLaunch(options: {
-  readonly chromiumSandbox?: boolean;
-  readonly args?: readonly string[];
-}): void {
+export function assertSandboxedChromiumLaunch(options: SandboxedChromiumLaunchOptions): void {
   if (options.chromiumSandbox === false) {
     throw new Error("security invariant violated: chromiumSandbox must remain true");
   }
+  const allowLoopbackRemoteDebugging = options.allowLoopbackRemoteDebugging === true;
   const args = options.args ?? [];
+  let remoteDebuggingPortCount = 0;
+  let remoteDebuggingAddressCount = 0;
+
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === undefined) {
       continue;
     }
     const normalized = arg.trim().toLowerCase();
+
+    if (
+      allowLoopbackRemoteDebugging &&
+      (normalized === REMOTE_DEBUGGING_PORT_FLAG ||
+        normalized.startsWith(`${REMOTE_DEBUGGING_PORT_FLAG}=`))
+    ) {
+      remoteDebuggingPortCount += 1;
+      if (remoteDebuggingPortCount > 1) {
+        throw new Error(
+          `security invariant violated: duplicate Chromium argument "${REMOTE_DEBUGGING_PORT_FLAG}"`,
+        );
+      }
+      const value =
+        arg.trim() !== arg
+          ? undefined
+          : normalized === REMOTE_DEBUGGING_PORT_FLAG
+            ? args[i + 1]
+            : arg.slice(arg.indexOf("=") + 1);
+      if (value !== "0") {
+        throw new Error(
+          `security invariant violated: loopback remote debugging requires "${REMOTE_DEBUGGING_PORT_FLAG}=0", got "${arg}"${
+            normalized === REMOTE_DEBUGGING_PORT_FLAG && value !== undefined ? ` "${value}"` : ""
+          }`,
+        );
+      }
+      continue;
+    }
+
+    if (
+      allowLoopbackRemoteDebugging &&
+      (normalized === REMOTE_DEBUGGING_ADDRESS_FLAG ||
+        normalized.startsWith(`${REMOTE_DEBUGGING_ADDRESS_FLAG}=`))
+    ) {
+      remoteDebuggingAddressCount += 1;
+      if (remoteDebuggingAddressCount > 1) {
+        throw new Error(
+          `security invariant violated: duplicate Chromium argument "${REMOTE_DEBUGGING_ADDRESS_FLAG}"`,
+        );
+      }
+      const value =
+        arg.trim() !== arg
+          ? undefined
+          : normalized === REMOTE_DEBUGGING_ADDRESS_FLAG
+            ? args[i + 1]
+            : arg.slice(arg.indexOf("=") + 1);
+      if (value === undefined || !ALLOWED_LOOPBACK_DEBUGGING_ADDRESSES.has(value)) {
+        throw new Error(
+          `security invariant violated: loopback remote debugging requires "${REMOTE_DEBUGGING_ADDRESS_FLAG}=127.0.0.1" or "::1", got "${arg}"${
+            normalized === REMOTE_DEBUGGING_ADDRESS_FLAG && value !== undefined ? ` "${value}"` : ""
+          }`,
+        );
+      }
+      continue;
+    }
+
     for (const forbidden of FORBIDDEN_CHROMIUM_ARGS) {
       if (normalized === forbidden || normalized.startsWith(`${forbidden}=`)) {
         throw new Error(`security invariant violated: forbidden Chromium argument "${arg}"`);
@@ -271,6 +342,12 @@ export function assertSandboxedChromiumLaunch(options: {
         `security invariant violated: forbidden Chromium --disable-features value "${arg}"`,
       );
     }
+  }
+
+  if (allowLoopbackRemoteDebugging && remoteDebuggingPortCount !== remoteDebuggingAddressCount) {
+    throw new Error(
+      `security invariant violated: "${REMOTE_DEBUGGING_PORT_FLAG}=0" must be paired with "${REMOTE_DEBUGGING_ADDRESS_FLAG}=127.0.0.1" or "::1"`,
+    );
   }
 }
 
