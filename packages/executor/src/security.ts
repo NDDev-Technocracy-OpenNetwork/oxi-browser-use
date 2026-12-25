@@ -1,16 +1,181 @@
-import { realpathSync } from "node:fs";
-import { relative, resolve } from "node:path";
+// SPDX-License-Identifier: Apache-2.0
 
-export function resolveContainedArtifactPath(artifactRoot: string, userRelPath: string): string {
-  const realRoot = realpathSync(artifactRoot);
-  const candidate = resolve(realRoot, userRelPath);
-  const rel = relative(realRoot, candidate);
-  if (rel.startsWith("..") || rel === ".." || resolve(realRoot, rel) !== candidate) {
-    throw new Error("artifact path escapes session boundary");
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+/** Maximum Unix domain socket path byte length portable across Linux and macOS (`sun_path`). */
+export const MAX_UNIX_SOCKET_PATH_BYTES = 104;
+
+/** Chromium launch flags strictly forbidden by security & sandbox invariants. */
+export const FORBIDDEN_CHROMIUM_ARGS = [
+  "--no-sandbox",
+  "--disable-setuid-sandbox",
+  "--disable-web-security",
+  "--allow-running-insecure-content",
+  "--disable-site-isolation-trials",
+] as const;
+
+const MAX_SYMLINK_DEPTH = 16;
+
+function isPathInsideRoot(realRoot: string, targetPath: string): boolean {
+  if (targetPath === realRoot) {
+    return true;
   }
-  return candidate;
+  const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  return targetPath.startsWith(prefix);
 }
 
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { readonly code?: unknown }).code === "ENOENT"
+  );
+}
+
+function resolveDanglingTarget(realRoot: string, linkPath: string, depth: number): string {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error("artifact path exceeds maximum symlink resolution depth");
+  }
+  const rawTarget = readlinkSync(linkPath);
+  const nextPath = resolve(dirname(linkPath), rawTarget);
+  if (!isPathInsideRoot(realRoot, nextPath)) {
+    throw new Error("artifact path escapes session boundary via symlink");
+  }
+  try {
+    const stat = lstatSync(nextPath);
+    if (stat.isSymbolicLink()) {
+      return resolveDanglingTarget(realRoot, nextPath, depth + 1);
+    }
+    const resolved = realpathSync(nextPath);
+    if (!isPathInsideRoot(realRoot, resolved)) {
+      throw new Error("artifact path escapes session boundary via symlink");
+    }
+    return resolved;
+  } catch (error) {
+    if (!isEnoent(error)) {
+      throw error;
+    }
+    verifyDeepestExistingAncestor(realRoot, nextPath);
+    return nextPath;
+  }
+}
+
+function verifyDeepestExistingAncestor(realRoot: string, candidatePath: string): void {
+  let cursor = dirname(candidatePath);
+  while (cursor.length > 0 && cursor !== dirname(cursor)) {
+    try {
+      const realCursor = realpathSync(cursor);
+      if (!isPathInsideRoot(realRoot, realCursor)) {
+        throw new Error("artifact path escapes session boundary via ancestor symlink");
+      }
+      return;
+    } catch (error) {
+      if (!isEnoent(error)) {
+        throw error;
+      }
+      cursor = dirname(cursor);
+    }
+  }
+  throw new Error("artifact path escapes session boundary");
+}
+
+/**
+ * Resolve a user-supplied relative artifact path strictly within `artifactRoot`,
+ * rejecting lexical traversal, absolute paths, NUL bytes, and existing or dangling
+ * symlink escapes outside the canonical session directory.
+ */
+export function resolveContainedArtifactPath(artifactRoot: string, userRelPath: string): string {
+  if (artifactRoot.length === 0 || artifactRoot.includes("\0")) {
+    throw new Error("invalid artifact root");
+  }
+  if (userRelPath.length === 0 || userRelPath.includes("\0")) {
+    throw new Error("artifact path must be a non-empty relative path without NUL bytes");
+  }
+  if (isAbsolute(userRelPath)) {
+    throw new Error("artifact path escapes session boundary");
+  }
+
+  const realRoot = realpathSync(artifactRoot);
+  const lexicalCandidate = resolve(realRoot, userRelPath);
+  const rel = relative(realRoot, lexicalCandidate);
+  if (rel.startsWith("..") || rel === ".." || isAbsolute(rel)) {
+    throw new Error("artifact path escapes session boundary");
+  }
+  if (rel.length === 0) {
+    return realRoot;
+  }
+
+  const segments = rel.split(sep).filter((segment) => segment.length > 0);
+  let current = realRoot;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (segment === undefined || segment === "..") {
+      throw new Error("artifact path escapes session boundary");
+    }
+    const next = join(current, segment);
+    try {
+      const stat = lstatSync(next);
+      if (stat.isSymbolicLink()) {
+        try {
+          const resolved = realpathSync(next);
+          if (!isPathInsideRoot(realRoot, resolved)) {
+            throw new Error("artifact path escapes session boundary via symlink");
+          }
+          current = resolved;
+        } catch (realpathError) {
+          if (!isEnoent(realpathError)) {
+            throw realpathError;
+          }
+          current = resolveDanglingTarget(realRoot, next, 1);
+        }
+      } else {
+        current = next;
+      }
+    } catch (error) {
+      if (!isEnoent(error)) {
+        throw error;
+      }
+      const remaining = segments.slice(i);
+      const finalCandidate = resolve(current, ...remaining);
+      if (!isPathInsideRoot(realRoot, finalCandidate)) {
+        throw new Error("artifact path escapes session boundary", { cause: error });
+      }
+      return finalCandidate;
+    }
+  }
+
+  if (!isPathInsideRoot(realRoot, current)) {
+    throw new Error("artifact path escapes session boundary");
+  }
+  return current;
+}
+
+/**
+ * Sanitize a browser-suggested filename into a single safe basename with no path separators.
+ */
+export function sanitizeArtifactFilename(rawName: string, fallback = "download.bin"): string {
+  const withoutNulls = rawName.replaceAll("\0", "");
+  const segments = withoutNulls.split(/[\\/]+/).filter((part) => part.length > 0);
+  const last = segments.at(-1) ?? "";
+  if (/^\.+$/.test(last)) {
+    return fallback;
+  }
+  const cleaned = last
+    .replaceAll("..", "_")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+/, "");
+  if (cleaned.length === 0 || !/[a-zA-Z0-9]/.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned.slice(0, 180);
+}
+
+/**
+ * Build the minimal allowlisted environment passed to an isolated Bun executor subprocess.
+ */
 export function buildMinimalExecutorEnv(artifactsDir: string): Record<string, string> {
   return {
     NO_COLOR: "1",
@@ -19,4 +184,99 @@ export function buildMinimalExecutorEnv(artifactsDir: string): Record<string, st
     TMP: artifactsDir,
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
   };
+}
+
+/**
+ * Validate a session token used on the per-session CDP Unix socket path (`/session/<token>`).
+ * Requires at least 128 bits of hex/base64url entropy (22+ URL-safe chars, no path separators).
+ */
+export function validateSessionToken(token: string): string {
+  if (token.length < 22 || token.length > 128 || !/^[A-Za-z0-9_-]+$/.test(token)) {
+    throw new Error("invalid session token: expected 128-bit URL-safe token");
+  }
+  return token;
+}
+
+/**
+ * Validate an `AF_UNIX` socket path before connecting: rejects NUL bytes, oversized `sun_path`,
+ * and symlinked socket paths.
+ */
+export function validateUnixSocketPath(socketPath: string): string {
+  if (socketPath.length === 0 || socketPath.includes("\0")) {
+    throw new Error("invalid Unix socket path");
+  }
+  const byteLength = Buffer.byteLength(socketPath, "utf8");
+  if (byteLength > MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `Unix socket path exceeds portable sun_path limit (${byteLength} > ${MAX_UNIX_SOCKET_PATH_BYTES} bytes)`,
+    );
+  }
+  const stat = lstatSync(socketPath);
+  if (stat.isSymbolicLink()) {
+    throw new Error("refusing to connect to symlinked CDP socket path");
+  }
+  if (!stat.isSocket()) {
+    throw new Error("CDP socket path is not a Unix domain socket");
+  }
+  return socketPath;
+}
+
+/**
+ * Enforce sandbox and profile-isolation invariants on Chromium launch arguments.
+ */
+export function assertSandboxedChromiumLaunch(options: {
+  readonly chromiumSandbox?: boolean;
+  readonly args?: readonly string[];
+}): void {
+  if (options.chromiumSandbox === false) {
+    throw new Error("security invariant violated: chromiumSandbox must remain true");
+  }
+  for (const arg of options.args ?? []) {
+    const normalized = arg.trim().toLowerCase();
+    for (const forbidden of FORBIDDEN_CHROMIUM_ARGS) {
+      if (normalized === forbidden || normalized.startsWith(`${forbidden}=`)) {
+        throw new Error(`security invariant violated: forbidden Chromium argument "${arg}"`);
+      }
+    }
+    if (normalized.startsWith("--user-data-dir")) {
+      throw new Error(
+        "security invariant violated: do not pass --user-data-dir directly; use isolated temporary profiles",
+      );
+    }
+  }
+}
+
+const SECRET_PATTERNS: readonly { readonly pattern: RegExp; readonly replacement: string }[] = [
+  {
+    pattern: /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi,
+    replacement: "$1[REDACTED]",
+  },
+  {
+    pattern: /\b(Basic\s+)[A-Za-z0-9+/]+=*/gi,
+    replacement: "$1[REDACTED]",
+  },
+  {
+    pattern:
+      /([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|password|passwd|auth|session|sid|jwt)=)[^&#\s]+/gi,
+    replacement: "$1[REDACTED]",
+  },
+  {
+    pattern: /\b(?:sk|pk|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{12,}\b/g,
+    replacement: "[REDACTED_TOKEN]",
+  },
+  {
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    replacement: "[REDACTED_JWT]",
+  },
+];
+
+/**
+ * Redact bearer tokens, JWTs, API keys, and sensitive query parameters from diagnostic text.
+ */
+export function scrubSensitiveText(input: string): string {
+  let scrubbed = input;
+  for (const rule of SECRET_PATTERNS) {
+    scrubbed = scrubbed.replace(rule.pattern, rule.replacement);
+  }
+  return scrubbed;
 }
