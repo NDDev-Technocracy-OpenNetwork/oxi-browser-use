@@ -33,11 +33,54 @@ Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](N
 - `packages/executor` — Isolated Bun executor over stock `playwright-core` (snapshots, DOM/HTML extraction, CSP-safe labeled screenshots, DevTools/React inspection, isolated downloads, in-page handoff).
 - `benchmarks` — Reproducible local synthetic fixture benchmark suite comparing reliability, screenshot fidelity, snapshot fidelity, latency, resource usage, cleanup, and reconnect recovery.
 
+## Official Release Extension Identity
+
+Official `oxi-browser-use` releases are distributed exclusively via **GitHub Releases** (signed CRX3, Omaha v2 `update.xml`, `SHA256SUMS`, and SLSA build provenance) with zero Chrome Web Store or third-party package registry publishing until verified fleet rollout completes:
+
+| Artifact Identity | Value |
+|---|---|
+| **Permanent deterministic Chrome CRX3 Extension ID** | `ncglmljpkcjkpdcbhnhdajcbagigoble` |
+| **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256** | `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a` |
+| **Native Messaging Host Name** | `ai.nddev.oxi.browser_use` |
+
+## CLI & Fleet Quick Reference
+
+Every host stores its private `0600` `config.toml` inside a `0700` config directory (`~/.config/oxi-browser-use/config.toml` on Linux, `~/Library/Application Support/oxi-browser-use/config/config.toml` on macOS). In multi-device fleets, `fleet.toml` **must** have mode `0600`, and each spoke machine's `config.toml` **must** set `device = "<device_id>"` matching its entry in `fleet.toml` (otherwise forwarded sessions fail closed with `unknown_device`).
+
+```sh
+oxi-browser-use daemon                                           # Foreground per-user local daemon (0700/0600 AF_UNIX)
+oxi-browser-use router [--fleet <path>] [--socket <path>]        # Serve fleet over a private 0600 router Unix socket
+oxi-browser-use mcp [--fleet <path> | --socket <path> | --local] # Opt-in JSON-RPC 2.0 MCP on stdio (zero TCP ports)
+oxi-browser-use --local [--socket <path>]                        # One-shot stdio contract relay (used by SSH transport)
+
+oxi-browser-use [--fleet <path>] status [--device <id>] [--json]
+oxi-browser-use [--fleet <path>] targets list [--device <id>] [--json]
+oxi-browser-use [--fleet <path>] session new --browser chrome-beta --profile Default [--device <id>] [--cdp]
+oxi-browser-use session list                                     # Local daemon only
+oxi-browser-use session ownership <session_id>                   # Local daemon only
+oxi-browser-use [--fleet <path>] session close <session_id> --digest <digest> --browser chrome-beta --profile Default [--device <id>] [--keep-tabs]
+oxi-browser-use session reclaim <session_id> --digest <digest> --browser chrome-beta --profile Default
+oxi-browser-use [--fleet <path>] revoke --browser chrome-beta --profile Default [--device <id>] [--reason <text>]
+
+oxi-browser-use install --browser chrome-beta --extension-id ncglmljpkcjkpdcbhnhdajcbagigoble
+oxi-browser-use update [--binary <path> | --rollback] [--drain-timeout 60]
+oxi-browser-use doctor [--json]
+oxi-browser-use version
+```
+
+See [Deployment, Fleet Routing & Rollback](docs/deployment.md) for full `config.toml`, `fleet.toml`, SSH hardening, staged rollout, and rollback instructions.
+
 ## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Security & Ownership Invariants](docs/invariants.md)
+- [Deployment, Fleet Routing & Rollback](docs/deployment.md)
+- [Enterprise Policies & Non-Disruptive Updates](docs/enterprise-policies.md)
+- [Browser & Platform Compatibility Matrix](docs/compat-matrix.md)
+- [Failure Modes & Recovery Playbooks](docs/failure-modes.md)
 - [Telemetry Modes & Local Diagnostics](docs/telemetry.md)
+- [Comparative Benchmarks & Markdown Evaluation](docs/benchmarks.md)
+- [Deployment Templates & Scripts](deploy/README.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security Policy](SECURITY.md)
 

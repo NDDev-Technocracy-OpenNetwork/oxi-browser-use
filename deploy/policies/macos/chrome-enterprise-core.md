@@ -26,6 +26,16 @@ Beta and Google Chrome Stable **without requiring Apple MDM enrollment**.
 5. **Strict OS boundary hygiene:** Enrollment never modifies `/etc/hosts`, `/etc/resolver/*`,
    Gatekeeper, SIP, or browser sandboxing.
 
+## Official Release Extension Identity
+
+Official `oxi-browser-use` releases are distributed exclusively via GitHub Releases (signed CRX3 +
+Omaha v2 `update.xml` + SLSA build provenance) — never via the Chrome Web Store or third-party
+registries until verified fleet rollout completes:
+
+- **Permanent deterministic Chrome CRX3 Extension ID:** `ncglmljpkcjkpdcbhnhdajcbagigoble`
+- **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256:**
+  `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a`
+
 ## Step 1: Obtain an Enrollment Token
 
 1. In Google Admin Console, navigate to **Chrome browser -> Managed browsers** (or **Devices ->
@@ -40,11 +50,13 @@ Configure the Organizational Unit with two policies matching `packages/extension
 
 1. **Force-install extension from HTTPS GitHub Releases Omaha v2 manifest**
    (`Apps & extensions -> Users & browsers -> Add by URL` or `ExtensionSettings`):
-   - **Extension ID:** the 32-character `a`-`p` ID verified by `oxi-browser-use-tools verify-crx`.
+   - **Extension ID:** `ncglmljpkcjkpdcbhnhdajcbagigoble` (verified with
+     `oxi-browser-use-tools verify-crx <file>.crx --expected-id ncglmljpkcjkpdcbhnhdajcbagigoble`).
    - **Installation policy:** `Force install` (`installation_mode: "force_installed"`).
    - **Update URL:**
      `https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml`
-2. **Managed extension policy JSON** (`Policy for extensions` -> `3rdparty.extensions.<EXTENSION_ID>.policy`):
+2. **Managed extension policy JSON**
+   (`Policy for extensions` -> `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble.policy`):
 
 ```json
 {
@@ -86,14 +98,15 @@ sudo chmod 0644 /Library/Google/Chrome/CloudManagementEnrollmentToken
 ```
 
 Next, register the local `oxi-browser-use` Native Messaging host without touching policies or
-restarting Chrome:
+restarting Chrome (`install-host.sh` defaults to the official extension ID
+`ncglmljpkcjkpdcbhnhdajcbagigoble`; pass `--extension-id <dev-id>` only for unpacked local
+development builds):
 
 ```sh
 ./deploy/scripts/install-host.sh \
   --platform macos \
   --scope user \
   --channel chrome-beta \
-  --extension-id "<32_CHAR_EXTENSION_ID>" \
   --binary /path/to/oxi-browser-use \
   --install-bin "$HOME/.local/bin/oxi-browser-use"
 ```

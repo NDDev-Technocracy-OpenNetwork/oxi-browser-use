@@ -4,6 +4,17 @@
 strict fail-closed policy precedence, and updates host binaries and extensions without force-closing
 active user browser sessions.
 
+## Official Distribution & Extension Identity
+
+`oxi-browser-use` publishes signed release artifacts **exclusively to GitHub Releases** (signed
+CRX3, Omaha v2 `update.xml`, `SHA256SUMS`, and SLSA build provenance) and performs **zero external
+Chrome Web Store or third-party package registry publishing until verified fleet rollout
+completes**:
+
+- **Permanent deterministic Chrome CRX3 Extension ID:** `ncglmljpkcjkpdcbhnhdajcbagigoble`
+- **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256:**
+  `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a`
+
 ## Official Managed Channels
 
 ### Linux: Official APT & Managed JSON Policies
@@ -31,14 +42,14 @@ Template: [deploy/policies/linux/oxi-browser-use.json.example](../deploy/policie
 ```json
 {
   "ExtensionSettings": {
-    "REPLACE_WITH_32_CHAR_EXTENSION_ID": {
+    "ncglmljpkcjkpdcbhnhdajcbagigoble": {
       "installation_mode": "force_installed",
       "update_url": "https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml"
     }
   },
   "3rdparty": {
     "extensions": {
-      "REPLACE_WITH_32_CHAR_EXTENSION_ID": {
+      "ncglmljpkcjkpdcbhnhdajcbagigoble": {
         "policy": {
           "enabled": true,
           "telemetryMode": "standard",
@@ -76,16 +87,80 @@ Template: [deploy/policies/linux/oxi-browser-use.json.example](../deploy/policie
 
 ## Managed Extension Schema
 
-Every managed policy payload under `3rdparty.extensions.<EXTENSION_ID>.policy` must strictly conform
-to [packages/extension/managed_schema.json](../packages/extension/managed_schema.json):
+Every managed policy payload under `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble.policy`
+must strictly conform to [packages/extension/managed_schema.json](../packages/extension/managed_schema.json):
 
 | Key | Type | Constraints | Purpose |
 |---|---|---|---|
-| `enabled` | `boolean` | `true` or `false` | Organization kill-switch. Setting `false` disables all agent sessions and locks the popup toggle off. |
-| `telemetryMode` | `string` | `"off"`, `"standard"`, `"full"` | Locks telemetry/diagnostic mode across the profile. |
-| `enterpriseConsent` | `boolean` | `true` or `false` | Grants organization-managed consent when paired with a current `consentRevision`. |
+| `enabled` | `boolean` | `true` or `false` | Organization kill-switch. Setting `true` activates default isolated tab-group sessions (subject to owner pause); setting `false` disables all agent sessions and locks the popup toggle off. |
+| `telemetryMode` | `string` | `"off"`, `"standard"`, `"full"` | Locks telemetry/diagnostic mode across the profile (recommended managed default: `"standard"`). |
+| `enterpriseConsent` | `boolean` | `true` or `false` | Grants organization-managed consent for isolated tab-group activation when paired with a current `consentRevision`. |
 | `consentRevision` | `integer` | `>= 1` | Accepted consent text revision (must be `>= CONSENT_REVISION`, currently `1`). |
-| `protectedDomains` | `string[]` | Hostnames or `*.domain` | Domains blocked from agent navigation, observation, capture, and cookie access. |
+| `protectedDomains` | `string[]` | Hostnames or `*.domain` | Domains blocked fail-closed from agent navigation, observation, capture, and cookie access. |
+
+### Managed Default Isolated Tab-Group Activation
+
+Deploying the baseline managed policy (`enabled: true`, `enterpriseConsent: true`,
+`consentRevision: 1`, `telemetryMode: "standard"`, and organization `protectedDomains`) activates
+**isolated per-agent tab groups (`isolated_group`)** automatically on owned/managed devices with no
+per-profile first-run consent click-through required:
+
+- Every agent session opens inside its own newly created, creation-time-proven tab group
+  (`storage.session` + `SHA-256(generation)` reclaim digest).
+- Pre-existing user tabs remain completely invisible and untouchable by default.
+- The local browser owner can still pause all automation at any moment from the extension popup,
+  and neither the owner nor a host config can remove any domain listed in managed
+  `protectedDomains`.
+
+## Explicit Task-Scoped Existing Owner-Tab Security Model
+
+While **isolated created tab groups (`isolated_group`)** remain the unconditional default, some
+workflows need an authorized agent to interact with a specific pre-existing user-owned tab (for
+example, an already-authenticated internal dashboard). `oxi-browser-use` enforces a strict
+least-privilege security model for existing owner tabs — combining interactive popup sharing with
+explicit task-scoped access guardrails:
+
+1. **Explicit authorization & policy gating (default off):**
+   - Existing user tabs are never attached implicitly or silently.
+   - Outside explicit manual owner tab sharing from the extension popup, task-scoped existing
+     owner-tab access requires both an explicit policy opt-in
+     (`allow_task_scoped_owner_tabs = true` in managed/owner policy) and an authorized
+     `TaskIdentity` / `OwnerTabAccessGrant` in the router's `CallerPolicy`.
+   - Unlisted callers, ungranted tasks, or profiles where the policy flag is absent or `false`
+     fail closed immediately.
+2. **Least-data matching (zero broad tab enumeration):**
+   - Agents **never** receive a full list of open user tabs, window titles, or browsing history.
+   - A task submits a narrow scoped request specifying `allowed_origin`, an optional `url_prefix`
+     or `tab_id`, a bounded non-secret `purpose`, and a bounded `lease_ttl_secs` (capped, e.g.,
+     `<= 900` seconds).
+   - Matching runs strictly locally inside the extension. Requests targeting restricted browser
+     schemes (`chrome://`, `chrome-extension://`, `devtools://`, `edge://`, `brave://`,
+     `view-source:`, `javascript:`) or any domain in `protectedDomains` fail closed with
+     `Refusal::ProtectedDomain`.
+   - If no existing tab matches the narrow criteria, the extension returns
+     `Refusal::TargetNotFound` without revealing any information about unrelated open tabs.
+3. **Never-close, detach-only guarantee (`owner_borrowed`):**
+   - Attached existing user tabs are tracked strictly as `owner_borrowed` and are **never** moved
+     into or merged with agent `SessionGroup`s.
+   - Across `Target.closeTarget`, `Page.close`, `session_close`, command timeout, executor crash,
+     idle expiry, lease expiry, navigation into a protected domain, and `revoke`, the extension
+     strictly **detaches `chrome.debugger` only** and **never** calls `chrome.tabs.remove` on an
+     owner-owned tab.
+4. **Unconditional CDP, cookie, storage, and protected-domain isolation:**
+   - Every fail-closed relay and extension boundary remains active on borrowed owner tabs:
+     profile-wide cookie dumping (`Network.getAllCookies`, `Storage.getCookies`), cross-origin
+     cookie reads/writes, destructive cache/cookie clearing, foreign `Target.*` attachment, and
+     protected-domain navigation or persistent-script persistence are unconditionally blocked.
+   - Zero credentials or cookies are exported externally, and zero website, browser, OS, or MDM
+     access controls or anti-bot checks are ever bypassed.
+5. **Visible audit trail & one-click kill switch:**
+   - Every owner-tab lease records a bounded, metadata-only local audit entry (`task_id`,
+     `agent_id`, `origin`, `purpose`, `granted_at`, `detached_at`, `reason` — never page content,
+     DOM, cookies, or secrets).
+   - Active `owner_borrowed` or shared tabs are surfaced visibly in the extension popup and badge
+     with one-click per-tab **Detach / Revoke** and the global **Allow agent sessions** kill
+     switch, which immediately disconnects the native host, revokes every owner-tab lease, and
+     detaches all `chrome.debugger` sessions regardless of managed `enabled: true`.
 
 ## Policy Precedence (`managed` > `user` > `host` > `defaults`)
 
@@ -152,8 +227,10 @@ signatures without restarting Chrome:
 
 ## Policy Verification Checklist
 
-1. Validate policy templates and rendered files against `packages/extension/managed_schema.json`:
+1. Validate script syntax, static templates (pinned to `ncglmljpkcjkpdcbhnhdajcbagigoble`), and
+   rendered files against `packages/extension/managed_schema.json`:
    ```sh
+   bash -n deploy/scripts/*.sh
    ./deploy/scripts/verify-deploy-fixtures.sh
    ```
 2. On Linux, confirm `0755`/`0644` permissions and zero `policy_unreadable` findings:
@@ -161,4 +238,4 @@ signatures without restarting Chrome:
    oxi-browser-use doctor
    ```
 3. In Chrome, open `chrome://policy`, click **Reload policies**, and confirm `ExtensionSettings`
-   and `Oxi Browser Use` policy entries report status `OK`.
+   and `Oxi Browser Use` (`ncglmljpkcjkpdcbhnhdajcbagigoble`) policy entries report status `OK`.
