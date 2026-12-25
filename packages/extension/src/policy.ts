@@ -83,15 +83,17 @@ const BLOCKED_METHODS = new Set([
   "Network.getAllCookies",
   "Network.clearBrowserCookies",
   "Network.clearBrowserCache",
-  "Storage.getCookies",
-  "Storage.setCookies",
-  "Storage.clearCookies",
-  "Storage.clearDataForOrigin",
-  "Storage.clearDataForStorageKey",
   "Page.crash",
 ]);
 
 const ALLOWED_BROWSER_METHODS = new Set(["Browser.getVersion", "Browser.getWindowForTarget"]);
+
+/** Everything else in `Storage` reads cookies or changes state that other tabs share. */
+const ALLOWED_STORAGE_METHODS = new Set([
+  "Storage.getStorageKey",
+  "Storage.getStorageKeyForFrame",
+  "Storage.getUsageAndQuota",
+]);
 
 const ALLOWED_TARGET_METHODS = new Set([
   "Target.getTargetInfo",
@@ -127,6 +129,82 @@ function namedLocations(params: JsonObject): { urls: string[]; domains: string[]
   return { urls: stringList(urls), domains: stringList(domains) };
 }
 
+/** Second-level labels under which country registries sell names, as in `example.co.uk`. */
+const REGISTRY_LABELS = new Set(["ac", "co", "com", "edu", "gov", "mil", "net", "org"]);
+
+/**
+ * Whether anyone can register names below `domain`. Chrome checks cookies against the complete
+ * public suffix list; this recognizes the common shapes without shipping that list.
+ */
+function isPublicSuffix(domain: string): boolean {
+  const labels = domain.split(".");
+  const [second = "", top = ""] = labels;
+  return (
+    labels.length < 2 || (labels.length === 2 && top.length === 2 && REGISTRY_LABELS.has(second))
+  );
+}
+
+function isIpAddress(host: string): boolean {
+  return host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host);
+}
+
+/** Registrable domain, or a longer common part when the registry is unknown. */
+function siteOf(host: string): string {
+  const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+  const labels = normalized.split(".");
+  const suffix = isPublicSuffix(labels.slice(-2).join(".")) ? 3 : 2;
+  return isIpAddress(normalized) ? normalized : labels.slice(-suffix).join(".");
+}
+
+/**
+ * Whether Chrome may render both hosts in one process. Site isolation separates only registrable
+ * domains, so hosts that merely might share one count as the same site.
+ */
+export function isSameSite(first: string, second: string): boolean {
+  if (first === "" || second === "") {
+    return false;
+  }
+  return siteOf(first) === siteOf(second);
+}
+
+/** Host of a page that can have cookies, or an empty string. */
+function cookieHost(rawUrl: string): string {
+  const url = URL.canParse(rawUrl) ? new URL(rawUrl) : undefined;
+  return url?.protocol === "http:" || url?.protocol === "https:" ? url.hostname : "";
+}
+
+/** Whether a cookie to write or delete belongs to the page at `host`. */
+function isOwnCookie(cookie: JsonObject, host: string): boolean {
+  const { url, domain } = cookie;
+  if (host === "" || (url === undefined && domain === undefined)) {
+    return false;
+  }
+  if (url !== undefined && !(typeof url === "string" && cookieHost(url) === host)) {
+    return false;
+  }
+  if (domain === undefined) {
+    return true;
+  }
+  const name = typeof domain === "string" ? domain.toLowerCase().replace(/^\./, "") : "";
+  return (
+    name !== "" &&
+    (name === host || (host.endsWith(`.${name}`) && !isIpAddress(host) && !isPublicSuffix(name)))
+  );
+}
+
+/** Cookies that a command would write or delete, or `undefined` for every other command. */
+function changedCookies(method: string, params: JsonObject): unknown[] | undefined {
+  switch (method) {
+    case "Network.setCookie":
+    case "Network.deleteCookies":
+      return [params];
+    case "Network.setCookies":
+      return Array.isArray(params.cookies) ? params.cookies : [undefined];
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Throws unless `method` stays inside one tab. This is the last check before `chrome.debugger`, so
  * it is stricter than the host: tab creation and closing never reach the debugger.
@@ -135,6 +213,7 @@ export function checkCdpAllowed(method: string, params: JsonObject, context: Cdp
   if (
     BLOCKED_METHODS.has(method) ||
     (method.startsWith("Browser.") && !ALLOWED_BROWSER_METHODS.has(method)) ||
+    (method.startsWith("Storage.") && !ALLOWED_STORAGE_METHODS.has(method)) ||
     (method.startsWith("Target.") && !ALLOWED_TARGET_METHODS.has(method))
   ) {
     throw cdpBlocked(method);
@@ -159,6 +238,14 @@ export function checkCdpAllowed(method: string, params: JsonObject, context: Cdp
   if (
     method === "Network.getCookies" &&
     urls.some((url) => urlHost(url) !== urlHost(context.tabUrl))
+  ) {
+    throw cdpBlocked(method);
+  }
+  const host = cookieHost(context.tabUrl);
+  if (
+    changedCookies(method, params)?.some(
+      (cookie) => !isObject(cookie) || !isOwnCookie(cookie, host),
+    )
   ) {
     throw cdpBlocked(method);
   }

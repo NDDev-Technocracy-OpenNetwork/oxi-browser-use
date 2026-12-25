@@ -157,6 +157,9 @@ pub enum ExtensionMessage {
     SessionOpened {
         /// Session identifier.
         session_id: String,
+        /// Chrome tab group, or -1 for a session that works on a tab shared by the owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<i64>,
         /// Tabs created for the session.
         #[serde(default)]
         tabs: Vec<TabInfo>,
@@ -195,6 +198,9 @@ pub enum ExtensionMessage {
         /// Session identifier.
         #[serde(default)]
         session_id: Option<String>,
+        /// Flat child session that the command addressed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cdp_session_id: Option<String>,
         /// Result on success.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
@@ -638,6 +644,22 @@ mod tests {
         hello.browser_channel = "chrome".into();
         hello.install_id = "a#b".into();
         assert!(hello.validate().is_err());
+    }
+
+    #[test]
+    fn extension_answers_survive_a_round_trip() {
+        for message in [
+            json!({"type": "session_opened", "session_id": "s", "group_id": 7, "tabs": []}),
+            json!({"type": "session_opened", "session_id": "s", "group_id": -1, "tabs": []}),
+            json!({"type": "session_opened", "session_id": "s", "tabs": [],
+                   "error": {"code": "browser_unavailable", "message": "m"}}),
+            json!({"type": "cdp_response", "id": 1, "session_id": "s", "cdp_session_id": "c",
+                   "result": {}}),
+            json!({"type": "cdp_response", "id": 1, "session_id": "s", "result": {}}),
+        ] {
+            let parsed: ExtensionMessage = serde_json::from_value(message.clone()).expect("parse");
+            assert_eq!(serde_json::to_value(parsed).expect("encode"), message);
+        }
     }
 
     #[test]
