@@ -12,7 +12,10 @@ import {
   buildMinimalExecutorEnv,
   captureAccessibilitySnapshot,
   captureCleanScreenshot,
+  connectSessionOverUnixSocket,
+  createDaemonSessionBridge,
   refToLocator,
+  releasePage,
   screenshotWithAccessibilityLabels,
 } from "./index.ts";
 import {
@@ -2753,6 +2756,179 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       await auth.stop();
     }
   }, 180_000);
+
+  test("real daemon-backed SessionBridge hands off and releases live tabs without closing them or leaking recovery_digest", async () => {
+    const daemonSocket = join(stack.root, "run/daemon.sock");
+    const artifacts = join(stack.root, "artifacts");
+    const preservedTabIds: number[] = [];
+
+    try {
+      // 1. Packaged CLI subprocess wired with --control-socket / --session-id / --recovery-digest
+      //    invokes handoff() -> daemon CloseSession { keep_tabs: true } and preserves the live tab
+      //    even when the CLI exits without --keep-session.
+      const handoffSession = await stack.open(chrome, "bridge-handoff");
+      const handoffTabs = await stack.ownedTabs(handoffSession);
+      expect(handoffTabs.length).toBeGreaterThan(0);
+      preservedTabIds.push(...handoffTabs);
+
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "index.ts"),
+          "--cdp-socket",
+          handoffSession.socketPath,
+          "--session-token",
+          handoffSession.token,
+          "--control-socket",
+          daemonSocket,
+          "--session-id",
+          handoffSession.sessionId,
+          "--recovery-digest",
+          handoffSession.digest,
+          "--agent-id",
+          "e2e-agent",
+          "--task-id",
+          "e2e-handoff",
+          "--artifacts-dir",
+          artifacts,
+        ],
+        {
+          env: buildMinimalExecutorEnv(artifacts),
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+
+      child.stdin.write(
+        `${JSON.stringify({
+          id: "handoff-live",
+          code: `
+            await page.goto(${JSON.stringify(`${fixtures.url}/app`)});
+            return await handoff({
+              reason: "Owner verification requested",
+              instructions: "Review the open order tab",
+              showCard: false,
+            });
+          `,
+        })}\n`,
+      );
+      child.stdin.write(`${JSON.stringify({ shutdown: true })}\n`);
+      child.stdin.end();
+
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(exitCode).toBe(0);
+      const responseLine = stdout
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as JsonObject)
+        .find((msg) => msg.id === "handoff-live");
+      expect(responseLine?.ok).toBe(true);
+      expect(String(responseLine?.output ?? "")).toContain('"status": "requested"');
+      expect(String(responseLine?.output ?? "")).toContain("Owner verification requested");
+
+      // Never leak recovery_digest or session token in stdout, stderr, or local diagnostic journal.
+      const combinedLogs = `${stdout}\n${stderr}\n${stack.journal()}`;
+      expect(combinedLogs).not.toContain(handoffSession.digest);
+      expect(combinedLogs).not.toContain(handoffSession.token);
+
+      // Session transitioned cleanly out of the daemon while preserving exact tab IDs ungrouped.
+      expect((await stack.cli("session", "list")).sessions).toEqual([]);
+      expect(await chrome.groups()).toEqual([]);
+      const tabsAfterHandoff = await chrome.tabs();
+      for (const id of handoffTabs) {
+        const live = tabsAfterHandoff.find((tab) => tab.id === id);
+        expect(live).toBeDefined();
+        expect(live?.groupId).toBe(NO_GROUP);
+        expect(live?.url).toBe(`${fixtures.url}/app`);
+      }
+
+      // 2. Direct ExecutorSession wired with createDaemonSessionBridge executes releasePage()
+      //    with keepTabOpen: true against the live daemon and preserves the exact tab ID.
+      const releaseSession = await stack.open(chrome, "bridge-release");
+      const releaseTabs = await stack.ownedTabs(releaseSession);
+      expect(releaseTabs.length).toBeGreaterThan(0);
+      preservedTabIds.push(...releaseTabs);
+
+      const executor = await connectSessionOverUnixSocket({
+        socketPath: releaseSession.socketPath,
+        sessionToken: releaseSession.token,
+        artifactsDir: artifacts,
+        bridge: createDaemonSessionBridge({
+          controlSocketPath: daemonSocket,
+          sessionId: releaseSession.sessionId,
+          recoveryDigest: releaseSession.digest,
+        }),
+      });
+      try {
+        const agentPage = await executor.ensurePage();
+        await agentPage.goto(`${fixtures.url}/app`);
+        const releaseResult = await releasePage(executor, {
+          reason: "Hand over for owner review",
+          keepTabOpen: true,
+        });
+        expect(releaseResult).toEqual({
+          released: true,
+          keepTabOpen: true,
+          reason: "Hand over for owner review",
+        });
+      } finally {
+        await executor.close().catch(() => undefined);
+      }
+
+      expect((await stack.cli("session", "list")).sessions).toEqual([]);
+      expect(await chrome.groups()).toEqual([]);
+      const tabsAfterRelease = await chrome.tabs();
+      for (const id of releaseTabs) {
+        const live = tabsAfterRelease.find((tab) => tab.id === id);
+        expect(live).toBeDefined();
+        expect(live?.groupId).toBe(NO_GROUP);
+        expect(live?.url).toBe(`${fixtures.url}/app`);
+      }
+
+      // 3. Wrong recovery_digest fails closed on the real daemon without closing the live session.
+      const wrongDigestSession = await stack.open(chrome, "bridge-wrong-digest");
+      const wrongDigestTabs = await stack.ownedTabs(wrongDigestSession);
+      const wrongDigest =
+        wrongDigestSession.digest === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64);
+      const wrongBridge = createDaemonSessionBridge({
+        controlSocketPath: daemonSocket,
+        sessionId: wrongDigestSession.sessionId,
+        recoveryDigest: wrongDigest,
+      });
+      try {
+        let refusalMsg = "";
+        try {
+          await wrongBridge.handoff({
+            reason: "Unauthorized attempt",
+            timeoutMs: 10_000,
+            notifyOwner: true,
+          });
+        } catch (err) {
+          refusalMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(refusalMsg).toContain("unauthorized_caller");
+        expect(refusalMsg).not.toContain(wrongDigest);
+        expect(await stack.ownedTabs(wrongDigestSession)).toEqual(wrongDigestTabs);
+      } finally {
+        await stack.closeSession(chrome, wrongDigestSession).catch(() => undefined);
+        if (wrongDigestTabs.length > 0) {
+          await expectGone(wrongDigestTabs);
+        }
+      }
+    } finally {
+      if (preservedTabIds.length > 0) {
+        await chrome
+          .inExtension(`chrome.tabs.remove(${JSON.stringify(preservedTabIds)})`)
+          .catch(() => undefined);
+      }
+    }
+  }, 60_000);
 
   // Runs last: it leaves an unverified restored owner_review group behind and verifies that
   // daemon SIGKILL orphan reconciliation closes ONLY verified orphans while preserving personal

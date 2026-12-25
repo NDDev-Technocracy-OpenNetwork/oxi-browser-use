@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { existsSync, mkdirSync } from "node:fs";
+import { createConnection } from "node:net";
 import { parse } from "node:path";
 import type { CDPSession, Download, Locator, Page } from "playwright-core";
 import {
+  MAX_UNIX_SOCKET_PATH_BYTES,
   resolveContainedArtifactPath,
   sanitizeArtifactFilename,
   scrubSensitiveText,
+  validateUnixSocketPath,
 } from "./security.ts";
-import type { ExecutorSession, HandoffResult, ReleasePageResult } from "./session.ts";
+import type {
+  ExecutorSession,
+  HandoffRequest,
+  HandoffResult,
+  ReleasePageRequest,
+  ReleasePageResult,
+  SessionBridge,
+} from "./session.ts";
 import { refToLocator, type SnapshotRefMap } from "./snapshot.ts";
 
 const defaultCdpCache = new WeakMap<Page, CDPSession>();
@@ -916,6 +926,396 @@ export class SessionDownloads {
   }
 }
 
+const DAEMON_CONTROL_REQUEST_LIMIT_BYTES = 64 * 1024;
+const DAEMON_CONTROL_REPLY_LIMIT_BYTES = 1024 * 1024;
+const DEFAULT_DAEMON_CONTROL_TIMEOUT_MS = 45_000;
+const MAX_DAEMON_CONTROL_TIMEOUT_MS = 120_000;
+const HANDOFF_CARD_CLEANUP_TIMEOUT_MS = 500;
+
+export interface DaemonControlTarget {
+  readonly device: string;
+  readonly browser: string;
+  readonly profile: string;
+}
+
+export interface DaemonSessionBridgeOptions {
+  /** Absolute path to the daemon's private `AF_UNIX` control socket (`daemon.sock`). */
+  readonly controlSocketPath: string;
+  /** Active daemon session identifier. */
+  readonly sessionId: string;
+  /** 64-character SHA-256 hex recovery digest proving session ownership (never logged). */
+  readonly recoveryDigest: string;
+  /**
+   * Optional explicit target (`device`, `browser`, `profile`).
+   * When omitted, resolved automatically via `session_ownership` on the daemon control socket.
+   */
+  readonly target?: DaemonControlTarget;
+  /** Optional default agent identifier associated with the executor session. */
+  readonly agentId?: string;
+  /** Optional default task identifier associated with the executor session. */
+  readonly taskId?: string;
+  /** Per-RPC control timeout in milliseconds (default 45_000). */
+  readonly timeoutMs?: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeBridgeErrorMessage(message: string, recoveryDigest: string): string {
+  let redacted = message;
+  if (recoveryDigest.length > 0) {
+    redacted = redacted
+      .replaceAll(recoveryDigest, "[REDACTED_DIGEST]")
+      .replaceAll(recoveryDigest.toLowerCase(), "[REDACTED_DIGEST]")
+      .replaceAll(recoveryDigest.toUpperCase(), "[REDACTED_DIGEST]");
+  }
+  return scrubSensitiveText(redacted);
+}
+
+function validateControlSocketPathSyntax(socketPath: string): string {
+  if (socketPath.length === 0 || socketPath.includes("\0")) {
+    throw new Error("invalid daemon control socket path");
+  }
+  const byteLength = Buffer.byteLength(socketPath, "utf8");
+  if (byteLength > MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `daemon control socket path exceeds portable sun_path limit (${byteLength} > ${MAX_UNIX_SOCKET_PATH_BYTES} bytes)`,
+    );
+  }
+  return socketPath;
+}
+
+function validateNonEmptyIdentifier(value: string, label: string): string {
+  if (value.length === 0 || value.length > 128 || hasControlOrWhitespace(value)) {
+    throw new Error(`invalid ${label}: must be 1..=128 non-whitespace characters`);
+  }
+  return value;
+}
+
+function validateRecoveryDigest(digest: string): string {
+  if (!/^[0-9a-fA-F]{64}$/.test(digest)) {
+    throw new Error("invalid recovery digest: expected 64-character SHA-256 hex digest");
+  }
+  return digest;
+}
+
+function validateDaemonTarget(target: DaemonControlTarget): DaemonControlTarget {
+  for (const [field, value] of [
+    ["device", target.device],
+    ["browser", target.browser],
+    ["profile", target.profile],
+  ] as const) {
+    if (value.length === 0 || value.length > 128 || hasControlChar(value)) {
+      throw new Error(`invalid daemon target ${field}`);
+    }
+  }
+  return {
+    device: target.device,
+    browser: target.browser,
+    profile: target.profile,
+  };
+}
+
+function formatDaemonRefusal(
+  operation: string,
+  reply: Record<string, unknown>,
+  recoveryDigest: string,
+): Error {
+  const code = typeof reply.code === "string" ? reply.code : "unknown";
+  let detail = "";
+  if (typeof reply.reason === "string" && reply.reason.length > 0) {
+    detail = reply.reason;
+  } else if (typeof reply.detail === "string" && reply.detail.length > 0) {
+    detail = reply.detail;
+  } else if (typeof reply.group_id === "string" && reply.group_id.length > 0) {
+    detail = `group ${reply.group_id}`;
+  } else if (typeof reply.device === "string" && reply.device.length > 0) {
+    detail = `device ${reply.device}`;
+  } else if (typeof reply.method === "string" && reply.method.length > 0) {
+    detail = `method ${reply.method}`;
+  } else if (typeof reply.surviving_tabs === "number") {
+    detail = `${reply.surviving_tabs} surviving tab(s)`;
+  } else if (typeof reply.timeout_ms === "number") {
+    detail = `timed out after ${reply.timeout_ms}ms`;
+  }
+  const raw =
+    detail.length > 0
+      ? `daemon refused ${operation} (${code}): ${detail}`
+      : `daemon refused ${operation} (${code})`;
+  return new Error(sanitizeBridgeErrorMessage(raw, recoveryDigest));
+}
+
+function sendDaemonControlRpc(
+  controlSocketPath: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  recoveryDigest: string,
+): Promise<Record<string, unknown>> {
+  const validatedPath = validateUnixSocketPath(controlSocketPath);
+  const wireLine = `${JSON.stringify(payload)}\n`;
+  const requestBytes = Buffer.byteLength(wireLine, "utf8");
+  if (requestBytes > DAEMON_CONTROL_REQUEST_LIMIT_BYTES) {
+    return Promise.reject(
+      new Error(
+        `daemon control request exceeds ${DAEMON_CONTROL_REQUEST_LIMIT_BYTES}-byte limit (${requestBytes} bytes)`,
+      ),
+    );
+  }
+
+  return new Promise<Record<string, unknown>>((resolveRpc, rejectRpc) => {
+    let settled = false;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    const socket = createConnection({ path: validatedPath });
+
+    const finishOk = (reply: Record<string, unknown>): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      resolveRpc(reply);
+    };
+
+    const finishErr = (error: unknown): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      rejectRpc(new Error(sanitizeBridgeErrorMessage(rawMessage, recoveryDigest)));
+    };
+
+    const timer = setTimeout(() => {
+      finishErr(new Error(`daemon control request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    socket.on("connect", () => {
+      socket.write(wireLine);
+    });
+
+    socket.on("data", (chunk: Buffer) => {
+      if (settled) {
+        return;
+      }
+      const newlineIndex = chunk.indexOf(0x0a);
+      if (newlineIndex === -1) {
+        totalBytes += chunk.length;
+        if (totalBytes > DAEMON_CONTROL_REPLY_LIMIT_BYTES) {
+          finishErr(
+            new Error(
+              `daemon control response exceeds ${DAEMON_CONTROL_REPLY_LIMIT_BYTES}-byte limit`,
+            ),
+          );
+          return;
+        }
+        chunks.push(chunk);
+        return;
+      }
+
+      if (totalBytes + newlineIndex + 1 > DAEMON_CONTROL_REPLY_LIMIT_BYTES) {
+        finishErr(
+          new Error(
+            `daemon control response exceeds ${DAEMON_CONTROL_REPLY_LIMIT_BYTES}-byte limit`,
+          ),
+        );
+        return;
+      }
+      chunks.push(chunk.subarray(0, newlineIndex));
+      const lineBuffer =
+        chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks);
+      const lineText = lineBuffer.toString("utf8").replace(/\r$/, "");
+      try {
+        const parsed: unknown = JSON.parse(lineText);
+        if (!isPlainRecord(parsed)) {
+          finishErr(new Error("daemon control reply must be a JSON object"));
+          return;
+        }
+        finishOk(parsed);
+      } catch (parseError) {
+        finishErr(parseError);
+      }
+    });
+
+    socket.on("error", (err) => {
+      finishErr(err);
+    });
+
+    socket.on("close", () => {
+      if (!settled) {
+        finishErr(new Error("daemon control socket closed before sending a reply"));
+      }
+    });
+  });
+}
+
+/**
+ * Create a real `AF_UNIX` daemon-backed `SessionBridge` that invokes the local daemon's
+ * `Request::CloseSession` control protocol (`keep_tabs: true` on `handoff()`, or
+ * `keep_tabs: request.keepTabOpen` on `releasePage()`).
+ *
+ * Keeps browser credentials strictly blind and never logs or echoes `recoveryDigest`.
+ */
+export function createDaemonSessionBridge(options: DaemonSessionBridgeOptions): SessionBridge {
+  const controlSocketPath = validateControlSocketPathSyntax(options.controlSocketPath);
+  const sessionId = validateNonEmptyIdentifier(options.sessionId, "session_id");
+  const recoveryDigest = validateRecoveryDigest(options.recoveryDigest);
+  if (options.agentId !== undefined) {
+    validateNonEmptyIdentifier(options.agentId, "agent_id");
+  }
+  if (options.taskId !== undefined) {
+    validateNonEmptyIdentifier(options.taskId, "task_id");
+  }
+  const defaultTimeoutMs =
+    options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(Math.max(50, Math.round(options.timeoutMs)), MAX_DAEMON_CONTROL_TIMEOUT_MS)
+      : DEFAULT_DAEMON_CONTROL_TIMEOUT_MS;
+
+  let cachedTarget: DaemonControlTarget | null =
+    options.target !== undefined ? validateDaemonTarget(options.target) : null;
+
+  const resolveTarget = async (timeoutMs: number): Promise<DaemonControlTarget> => {
+    if (cachedTarget !== null) {
+      return cachedTarget;
+    }
+    const reply = await sendDaemonControlRpc(
+      controlSocketPath,
+      {
+        type: "session_ownership",
+        session_id: sessionId,
+      },
+      timeoutMs,
+      recoveryDigest,
+    );
+    if (reply.type === "refused") {
+      throw formatDaemonRefusal("sessionOwnership", reply, recoveryDigest);
+    }
+    if (
+      reply.type !== "ownership" ||
+      !isPlainRecord(reply.session) ||
+      !isPlainRecord(reply.session.target)
+    ) {
+      throw new Error("unexpected daemon reply to session_ownership");
+    }
+    const rawTarget = reply.session.target;
+    if (
+      typeof rawTarget.device !== "string" ||
+      typeof rawTarget.browser !== "string" ||
+      typeof rawTarget.profile !== "string"
+    ) {
+      throw new Error("daemon session_ownership reply had an invalid target");
+    }
+    cachedTarget = validateDaemonTarget({
+      device: rawTarget.device,
+      browser: rawTarget.browser,
+      profile: rawTarget.profile,
+    });
+    return cachedTarget;
+  };
+
+  const sendCloseSession = async (
+    keepTabs: boolean,
+    timeoutMs: number,
+    operation: "handoff" | "releasePage",
+  ): Promise<void> => {
+    const target = await resolveTarget(timeoutMs);
+    const reply = await sendDaemonControlRpc(
+      controlSocketPath,
+      {
+        type: "close_session",
+        target,
+        session_id: sessionId,
+        recovery_digest: recoveryDigest,
+        keep_tabs: keepTabs,
+      },
+      timeoutMs,
+      recoveryDigest,
+    );
+    if (reply.type === "refused") {
+      throw formatDaemonRefusal(operation, reply, recoveryDigest);
+    }
+    if (reply.type !== "session_closed") {
+      throw new Error(`unexpected daemon reply to ${operation}`);
+    }
+    if (typeof reply.surviving_tabs !== "number" || reply.surviving_tabs !== 0) {
+      throw new Error(
+        `daemon ${operation} reported unconfirmed cleanup (${String(reply.surviving_tabs)} surviving tabs)`,
+      );
+    }
+  };
+
+  return {
+    async releasePage(request: ReleasePageRequest): Promise<ReleasePageResult> {
+      await sendCloseSession(request.keepTabOpen, defaultTimeoutMs, "releasePage");
+      const scrubbedReason =
+        request.reason !== undefined ? scrubSensitiveText(request.reason) : undefined;
+      return {
+        released: true,
+        keepTabOpen: request.keepTabOpen,
+        ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
+      };
+    },
+
+    async handoff(request: HandoffRequest): Promise<HandoffResult> {
+      const startedAt = performance.now();
+      const effectiveTimeoutMs =
+        Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+          ? Math.min(Math.max(50, Math.round(request.timeoutMs)), MAX_DAEMON_CONTROL_TIMEOUT_MS)
+          : defaultTimeoutMs;
+      await sendCloseSession(true, effectiveTimeoutMs, "handoff");
+      return {
+        status: "requested",
+        reason: scrubSensitiveText(request.reason),
+        elapsedMs: Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100),
+      };
+    },
+  };
+}
+
+async function settleWithin(task: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([task.catch(() => {}), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export interface ReleasePageOptions {
   readonly page?: Page;
   readonly reason?: string;
@@ -932,9 +1332,11 @@ export async function releasePage(
 ): Promise<ReleasePageResult> {
   const page = options.page ?? session.activePage;
   const keepTabOpen = options.keepTabOpen ?? true;
+  const scrubbedReason =
+    options.reason !== undefined ? scrubSensitiveText(options.reason) : undefined;
   const result = await session.bridge.releasePage({
     ...(page !== null ? { targetUrl: scrubSensitiveText(page.url()) } : {}),
-    ...(options.reason !== undefined ? { reason: options.reason } : {}),
+    ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
     keepTabOpen,
   });
   if (result.released && !keepTabOpen && page !== null && !page.isClosed()) {
@@ -987,6 +1389,9 @@ export async function handoff(
 ): Promise<HandoffResult> {
   const page = options.page ?? session.activePage;
   const showCard = options.showCard !== false && page !== null && !page.isClosed();
+  const scrubbedReason = scrubSensitiveText(options.reason);
+  const scrubbedInstructions =
+    options.instructions !== undefined ? scrubSensitiveText(options.instructions) : undefined;
   let cdp: CDPSession | null = null;
   let styleSheetId: string | null = null;
 
@@ -1015,7 +1420,7 @@ export async function handoff(
           card.appendChild(body);
           (document.body ?? document.documentElement).appendChild(card);
         },
-        { reason: options.reason, instructions: options.instructions ?? "" },
+        { reason: scrubbedReason, instructions: scrubbedInstructions ?? "" },
       );
     } catch {
       // Card rendering is best-effort; bridge notification still proceeds.
@@ -1024,22 +1429,26 @@ export async function handoff(
 
   try {
     return await session.bridge.handoff({
-      reason: options.reason,
-      ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
+      reason: scrubbedReason,
+      ...(scrubbedInstructions !== undefined ? { instructions: scrubbedInstructions } : {}),
       ...(page !== null && !page.isClosed() ? { targetUrl: scrubSensitiveText(page.url()) } : {}),
       timeoutMs: options.timeoutMs ?? 120_000,
       notifyOwner: options.notifyOwner ?? true,
     });
   } finally {
     if (showCard && page !== null && !page.isClosed()) {
-      await page
-        .evaluate(() => {
+      await settleWithin(
+        page.evaluate(() => {
           document.querySelector('[data-oxi-handoff-card="1"]')?.remove();
-        })
-        .catch(() => {});
+        }),
+        HANDOFF_CARD_CLEANUP_TIMEOUT_MS,
+      );
     }
     if (cdp !== null && styleSheetId !== null) {
-      await cdp.send("CSS.setStyleSheetText", { styleSheetId, text: "" }).catch(() => {});
+      await settleWithin(
+        cdp.send("CSS.setStyleSheetText", { styleSheetId, text: "" }),
+        HANDOFF_CARD_CLEANUP_TIMEOUT_MS,
+      );
     }
   }
 }

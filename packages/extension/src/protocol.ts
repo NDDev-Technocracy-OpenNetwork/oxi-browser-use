@@ -476,6 +476,108 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
   }
 }
 
+interface Uint8ArrayConstructorWithBase64 {
+  readonly fromBase64?: (
+    input: string,
+    options?: {
+      readonly alphabet?: "base64" | "base64url";
+      readonly lastChunkHandling?: "loose" | "strict" | "stop-before-partial";
+    },
+  ) => Uint8Array;
+}
+
+const STRICT_BASE64_OPTIONS = {
+  alphabet: "base64",
+  lastChunkHandling: "strict",
+} as const;
+
+const nativeFromBase64 = (Uint8Array as unknown as Uint8ArrayConstructorWithBase64).fromBase64;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d || code === 0x20;
+}
+
+function base64CharValue(code: number): number {
+  if (code >= 0x41 && code <= 0x5a) {
+    return code - 0x41;
+  }
+  if (code >= 0x61 && code <= 0x7a) {
+    return code - 0x61 + 26;
+  }
+  if (code >= 0x30 && code <= 0x39) {
+    return code - 0x30 + 52;
+  }
+  if (code === 0x2b) {
+    return 62;
+  }
+  if (code === 0x2f) {
+    return 63;
+  }
+  return -1;
+}
+
+function previousNonWhitespace(data: string, beforeIndex: number): number {
+  let idx = beforeIndex - 1;
+  while (idx >= 0 && isAsciiWhitespace(data.charCodeAt(idx))) {
+    idx -= 1;
+  }
+  return idx;
+}
+
+/**
+ * Fallback base64 decoder using `atob` and a preallocated `Uint8Array` loop (zero per-character
+ * closures), enforcing strict RFC 4648 padding and zeroed trailing bits to match
+ * `Uint8Array.fromBase64` with `lastChunkHandling: "strict"`.
+ */
+export function decodeBase64Atob(data: string): Uint8Array {
+  const binary = atob(data);
+  const remainder = binary.length % 3;
+  if (remainder === 1) {
+    const pad2 = previousNonWhitespace(data, data.length);
+    const pad1 = previousNonWhitespace(data, pad2);
+    const lastData = previousNonWhitespace(data, pad1);
+    if (
+      pad2 < 0 ||
+      pad1 < 0 ||
+      lastData < 0 ||
+      data.charCodeAt(pad2) !== 0x3d ||
+      data.charCodeAt(pad1) !== 0x3d
+    ) {
+      throw new SyntaxError("base64 input is missing strict padding");
+    }
+    const sextet = base64CharValue(data.charCodeAt(lastData));
+    if (sextet < 0 || (sextet & 0x0f) !== 0) {
+      throw new SyntaxError("base64 input has non-zero trailing bits");
+    }
+  } else if (remainder === 2) {
+    const pad1 = previousNonWhitespace(data, data.length);
+    const lastData = previousNonWhitespace(data, pad1);
+    if (pad1 < 0 || lastData < 0 || data.charCodeAt(pad1) !== 0x3d) {
+      throw new SyntaxError("base64 input is missing strict padding");
+    }
+    const sextet = base64CharValue(data.charCodeAt(lastData));
+    if (sextet < 0 || (sextet & 0x03) !== 0) {
+      throw new SyntaxError("base64 input has non-zero trailing bits");
+    }
+  }
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+/**
+ * Decode standard RFC 4648 padded base64 into bytes using native `Uint8Array.fromBase64`
+ * (`lastChunkHandling: "strict"`) when available, falling back to a zero-closure `atob` loop.
+ */
+export function decodeBase64(data: string): Uint8Array {
+  if (nativeFromBase64 !== undefined) {
+    return nativeFromBase64.call(Uint8Array, data, STRICT_BASE64_OPTIONS);
+  }
+  return decodeBase64Atob(data);
+}
+
 interface OpenMessage {
   readonly chunks: (Uint8Array | undefined)[];
   readonly startedAt: number;
@@ -487,9 +589,14 @@ interface OpenMessage {
 export class PartAssembler {
   private readonly open = new Map<string, OpenMessage>();
   private readonly now: () => number;
+  private readonly decodeBase64Fn: (data: string) => Uint8Array;
 
-  constructor(now: () => number = Date.now) {
+  constructor(
+    now: () => number = Date.now,
+    decodeBase64Fn: (data: string) => Uint8Array = decodeBase64,
+  ) {
     this.now = now;
+    this.decodeBase64Fn = decodeBase64Fn;
   }
 
   /** Returns the complete message, or `undefined` while slices are still missing. */
@@ -550,7 +657,7 @@ export class PartAssembler {
 
   private decode(id: string, data: string): Uint8Array {
     try {
-      return Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+      return this.decodeBase64Fn(data);
     } catch {
       throw this.reject(id, "base64 data");
     }

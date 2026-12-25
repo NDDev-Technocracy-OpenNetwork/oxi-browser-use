@@ -172,21 +172,141 @@ export function browserChannel(brands: readonly { brand: string }[]): string {
   return names.has("Google Chrome") ? "chrome" : "chromium";
 }
 
-/** Whether the text of a message alone exceeds the frame limit of the host. */
+function addUtf8ByteLengthBounded(text: string, current: number, limit: number): number {
+  const len = text.length;
+  let total = current;
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte.
+  if (total + len > limit) {
+    return limit + 1;
+  }
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      total += 1;
+    } else if (code < 0x800) {
+      total += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        total += 4;
+        i += 1;
+      } else {
+        total += 3;
+      }
+    } else {
+      total += 3;
+    }
+    if (total > limit) {
+      return total;
+    }
+  }
+  return total;
+}
+
+/** Whether the UTF-8 text of a message alone exceeds the frame limit of the host. */
 export function exceedsFrame(value: unknown, limit = MAX_MESSAGE_BYTES): boolean {
-  let total = 0;
-  const pending = [value];
-  while (pending.length > 0 && total <= limit) {
+  if (Number.isNaN(limit)) {
+    return false;
+  }
+  if (limit < 0) {
+    return true;
+  }
+  const safeUtf16Threshold = Math.floor(limit / 3);
+  if (typeof value === "string") {
+    if (value.length > limit) {
+      return true;
+    }
+    if (value.length <= safeUtf16Threshold) {
+      return false;
+    }
+    return addUtf8ByteLengthBounded(value, 0, limit) > limit;
+  }
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  // Pass 1: allocation-free UTF-16 length walk. Every UTF-16 code unit encodes to [1, 3] UTF-8
+  // bytes, so utf16Total > limit guarantees an overflow and utf16Total <= floor(limit / 3)
+  // guarantees the payload fits without scanning individual characters.
+  let utf16Total = 0;
+  const pending: object[] = [value];
+  while (pending.length > 0) {
     const next = pending.pop();
-    if (typeof next === "string") {
-      total += next.length;
-    } else if (typeof next === "object" && next !== null) {
-      for (const child of Object.values(next)) {
-        pending.push(child);
+    if (next === undefined) {
+      continue;
+    }
+    if (Array.isArray(next)) {
+      for (let i = 0; i < next.length; i += 1) {
+        const child: unknown = next[i];
+        if (typeof child === "string") {
+          utf16Total += child.length;
+          if (utf16Total > limit) {
+            return true;
+          }
+        } else if (typeof child === "object" && child !== null) {
+          pending.push(child);
+        }
+      }
+    } else {
+      const record = next as Record<string, unknown>;
+      for (const key in record) {
+        if (Object.hasOwn(record, key)) {
+          const child = record[key];
+          if (typeof child === "string") {
+            utf16Total += child.length;
+            if (utf16Total > limit) {
+              return true;
+            }
+          } else if (typeof child === "object" && child !== null) {
+            pending.push(child);
+          }
+        }
       }
     }
   }
-  return total > limit;
+
+  if (utf16Total <= safeUtf16Threshold) {
+    return false;
+  }
+
+  // Pass 2: exact UTF-8 byte count when utf16Total falls in (floor(limit / 3), limit].
+  let utf8Total = 0;
+  pending.push(value);
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (next === undefined) {
+      continue;
+    }
+    if (Array.isArray(next)) {
+      for (let i = 0; i < next.length; i += 1) {
+        const child: unknown = next[i];
+        if (typeof child === "string") {
+          utf8Total = addUtf8ByteLengthBounded(child, utf8Total, limit);
+          if (utf8Total > limit) {
+            return true;
+          }
+        } else if (typeof child === "object" && child !== null) {
+          pending.push(child);
+        }
+      }
+    } else {
+      const record = next as Record<string, unknown>;
+      for (const key in record) {
+        if (Object.hasOwn(record, key)) {
+          const child = record[key];
+          if (typeof child === "string") {
+            utf8Total = addUtf8ByteLengthBounded(child, utf8Total, limit);
+            if (utf8Total > limit) {
+              return true;
+            }
+          } else if (typeof child === "object" && child !== null) {
+            pending.push(child);
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export class ExtensionController {

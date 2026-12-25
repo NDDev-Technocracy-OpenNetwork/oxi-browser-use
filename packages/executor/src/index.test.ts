@@ -26,6 +26,7 @@ import {
   cleanHtmlString,
   computeBadgePlacements,
   connectSessionOverUnixSocket,
+  createDaemonSessionBridge,
   createSmartDiff,
   EXECUTOR_PROTOCOL_VERSION,
   type ExecutionResponse,
@@ -40,18 +41,21 @@ import {
   getCleanHTML,
   getLatestLogs,
   getPageMarkdown,
+  handoff,
   intersectRects,
   normalizeSnapshotRef,
   PageLogCollector,
   type RawAxNode,
   type RawDomNode,
   readPngDimensions,
+  releasePage,
   renderSemanticTreeToCleanHtml,
   renderSemanticTreeToMarkdown,
   resolveContainedArtifactPath,
   runCliMain,
   runNdjsonLoop,
   type SemanticElementNode,
+  type SessionBridge,
   type SnapshotResult,
   sanitizeArtifactFilename,
   screenshotWithAccessibilityLabels,
@@ -677,6 +681,7 @@ function handleMinimalCdpHandshakeMessage(text: string, socket: Socket): void {
 function createTransportBackedSession(
   transport: UnixCdpWebSocketTransport,
   artifactsDir: string,
+  bridge?: SessionBridge,
 ): ExecutorSession {
   const mockPage = {
     isClosed: () => false,
@@ -701,6 +706,7 @@ function createTransportBackedSession(
     context: mockContext,
     page: mockPage,
     artifactsDir,
+    ...(bridge !== undefined ? { bridge } : {}),
     closeHook: async (closeOptions?: ExecutorSessionCloseOptions) => {
       const closeCode =
         closeOptions?.closeCode ??
@@ -3122,5 +3128,722 @@ describe("Round 1 executor quality regressions (issue #67)", () => {
     const interactiveOnly = formatAccessibilitySnapshot(axNodes, [], { interactiveOnly: true });
     expect(interactiveOnly.text).not.toContain("- alert");
     expect(interactiveOnly.text).not.toContain("- status");
+  });
+});
+
+interface MockDaemonServer {
+  readonly dir: string;
+  readonly socketPath: string;
+  readonly received: Record<string, unknown>[];
+  close(): Promise<void>;
+}
+
+async function startMockDaemonControlServer(
+  handler: (request: Record<string, unknown>) => Record<string, unknown>,
+): Promise<MockDaemonServer> {
+  const dir = mkdtempSync(join(tmpdir(), "oxi-ctrl-"));
+  const socketPath = join(dir, "daemon.sock");
+  const received: Record<string, unknown>[] = [];
+  const activeSockets = new Set<Socket>();
+
+  const server = createServer((socket: Socket) => {
+    activeSockets.add(socket);
+    socket.on("close", () => {
+      activeSockets.delete(socket);
+    });
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line.length > 0) {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          received.push(parsed);
+          const reply = handler(parsed);
+          socket.write(`${JSON.stringify(reply)}\n`);
+        }
+        nl = buffer.indexOf("\n");
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  return {
+    dir,
+    socketPath,
+    received,
+    async close(): Promise<void> {
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("batched measureSnapshotCandidates (issue #85)", () => {
+  test("pipelines bounded batches concurrently, preserves e1..eN order under out-of-order latency, skips detached nodes, and releases objects", async () => {
+    const totalRefs = 40;
+    const maxLabels = 30;
+    const detachedBackendIds = new Set([103, 117, 128]);
+    const hiddenBackendIds = new Set([105, 121]);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const releasedObjectIds = new Set<string>();
+    const resolvedObjectIds = new Set<string>();
+
+    const mockCdp = {
+      async send(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        switch (method) {
+          case "DOM.enable":
+          case "CSS.enable":
+          case "CSS.setStyleSheetText":
+            return {};
+          case "Page.getFrameTree":
+            return { frameTree: { frame: { id: "main-frame" } } };
+          case "CSS.createStyleSheet":
+            return { styleSheetId: "ss-batch" };
+          case "DOM.resolveNode": {
+            const backendNodeId = Number(params?.backendNodeId ?? 0);
+            inFlight += 1;
+            if (inFlight > maxInFlight) {
+              maxInFlight = inFlight;
+            }
+            // Deliberately invert delay so earlier elements finish AFTER later ones in each batch.
+            const delayMs = (totalRefs - (backendNodeId - 100)) % 7;
+            await Bun.sleep(delayMs);
+            inFlight -= 1;
+            if (detachedBackendIds.has(backendNodeId)) {
+              throw new Error("Could not find node with given id");
+            }
+            const objectId = `obj-${backendNodeId}`;
+            resolvedObjectIds.add(objectId);
+            return { object: { objectId } };
+          }
+          case "Runtime.callFunctionOn": {
+            const objectId = String(params?.objectId ?? "");
+            const backendNodeId = Number(objectId.replace("obj-", ""));
+            if (hiddenBackendIds.has(backendNodeId)) {
+              return { result: { value: null } };
+            }
+            const idx = backendNodeId - 101;
+            const col = idx % 8;
+            const row = Math.floor(idx / 8);
+            const box = { x: 10 + col * 95, y: 10 + row * 40, width: 80, height: 24 };
+            return {
+              result: {
+                value: {
+                  elementBox: box,
+                  clippedBox: box,
+                  clippedByAncestor: false,
+                },
+              },
+            };
+          }
+          case "Runtime.releaseObject": {
+            const objectId = String(params?.objectId ?? "");
+            releasedObjectIds.add(objectId);
+            return {};
+          }
+          default:
+            return {};
+        }
+      },
+    } as unknown as CDPSession;
+
+    const mockPage = {
+      url: () => "http://127.0.0.1/grid",
+      async evaluate(fn: (...args: unknown[]) => unknown): Promise<unknown> {
+        if (fn.toString().includes("devicePixelRatio")) {
+          return { width: 800, height: 600, devicePixelRatio: 1, scrollX: 0, scrollY: 0 };
+        }
+        return undefined;
+      },
+      async screenshot(): Promise<Buffer> {
+        return makeSyntheticPng(800, 600);
+      },
+    } as unknown as Page;
+
+    const refs = new Map<
+      string,
+      {
+        readonly ref: string;
+        readonly role: string;
+        readonly name: string;
+        readonly backendDOMNodeId: number;
+        readonly frameUrl: string;
+        readonly inShadowDom: boolean;
+        readonly isUniqueId: boolean;
+        readonly isUniqueTestId: boolean;
+        readonly nthIndex: number;
+      }
+    >();
+    const expectedRefs: string[] = [];
+    for (let i = 1; i <= totalRefs; i += 1) {
+      const ref = `e${i}`;
+      const backendDOMNodeId = 100 + i;
+      refs.set(ref, {
+        ref,
+        role: "button",
+        name: `Button ${i}`,
+        backendDOMNodeId,
+        frameUrl: "http://127.0.0.1/grid",
+        inShadowDom: false,
+        isUniqueId: false,
+        isUniqueTestId: false,
+        nthIndex: 0,
+      });
+      if (
+        !detachedBackendIds.has(backendDOMNodeId) &&
+        !hiddenBackendIds.has(backendDOMNodeId) &&
+        expectedRefs.length < maxLabels
+      ) {
+        expectedRefs.push(ref);
+      }
+    }
+
+    const snapshot: SnapshotResult = {
+      text: "",
+      fullText: "",
+      refs,
+      refCount: refs.size,
+      approxTokens: 100,
+      frameCount: 1,
+      shadowElementCount: 0,
+    };
+
+    const res = await screenshotWithAccessibilityLabels(mockPage, {
+      snapshot,
+      maxLabels,
+      cdpSessions: new WeakMap<Page, CDPSession>([[mockPage, mockCdp]]),
+    });
+
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(24);
+    expect(res.badges.map((b) => b.ref)).toEqual(expectedRefs);
+    expect(res.clippedBadgeCount).toBe(0);
+    expect(releasedObjectIds).toEqual(resolvedObjectIds);
+  });
+
+  test("honors AbortSignal between measurement batches and releases resolved handles", async () => {
+    const controller = new AbortController();
+    let resolveCount = 0;
+    const released = new Set<string>();
+
+    const mockCdp = {
+      async send(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        switch (method) {
+          case "DOM.enable":
+          case "CSS.enable":
+          case "CSS.setStyleSheetText":
+            return {};
+          case "Page.getFrameTree":
+            return { frameTree: { frame: { id: "main-frame" } } };
+          case "CSS.createStyleSheet":
+            return { styleSheetId: "ss-abort" };
+          case "DOM.resolveNode": {
+            resolveCount += 1;
+            const id = Number(params?.backendNodeId ?? 0);
+            if (resolveCount === 24) {
+              controller.abort(new Error("cancelled mid-measure"));
+            }
+            return { object: { objectId: `abort-obj-${id}` } };
+          }
+          case "Runtime.callFunctionOn":
+            return {
+              result: {
+                value: {
+                  elementBox: { x: 10, y: 10, width: 40, height: 20 },
+                  clippedBox: { x: 10, y: 10, width: 40, height: 20 },
+                  clippedByAncestor: false,
+                },
+              },
+            };
+          case "Runtime.releaseObject":
+            released.add(String(params?.objectId ?? ""));
+            return {};
+          default:
+            return {};
+        }
+      },
+    } as unknown as CDPSession;
+
+    const mockPage = {
+      url: () => "http://127.0.0.1/abort",
+      async evaluate(fn: (...args: unknown[]) => unknown): Promise<unknown> {
+        if (fn.toString().includes("devicePixelRatio")) {
+          return { width: 800, height: 600, devicePixelRatio: 1, scrollX: 0, scrollY: 0 };
+        }
+        return undefined;
+      },
+      screenshot: async () => makeSyntheticPng(800, 600),
+    } as unknown as Page;
+
+    const refs = new Map(
+      Array.from({ length: 60 }, (_, idx) => {
+        const ref = `e${idx + 1}`;
+        return [
+          ref,
+          {
+            ref,
+            role: "button",
+            name: `B${idx + 1}`,
+            backendDOMNodeId: 200 + idx,
+            frameUrl: "http://127.0.0.1/abort",
+            inShadowDom: false,
+            isUniqueId: false,
+            isUniqueTestId: false,
+            nthIndex: 0,
+          },
+        ] as const;
+      }),
+    );
+
+    await expect(
+      screenshotWithAccessibilityLabels(mockPage, {
+        snapshot: {
+          text: "",
+          fullText: "",
+          refs,
+          refCount: refs.size,
+          approxTokens: 50,
+          frameCount: 1,
+          shadowElementCount: 0,
+        },
+        signal: controller.signal,
+        cdpSessions: new WeakMap<Page, CDPSession>([[mockPage, mockCdp]]),
+      }),
+    ).rejects.toThrow("cancelled mid-measure");
+
+    // Stopped after the first batch of 24 rather than running all 60.
+    expect(resolveCount).toBeLessThanOrEqual(24);
+    expect(released.size).toBe(resolveCount);
+  });
+});
+
+describe("AF_UNIX daemon-backed SessionBridge & CLI wiring (issue #85)", () => {
+  const validDigest = "a1b2c3d4".repeat(8);
+  const sampleTarget = {
+    device: "test-device",
+    browser: "chrome-beta",
+    profile: "profile-key-1",
+  } as const;
+
+  test("resolves target via session_ownership and sends exact close_session requests for handoff and releasePage", async () => {
+    const server = await startMockDaemonControlServer((req) => {
+      if (req.type === "session_ownership") {
+        return {
+          type: "ownership",
+          session: {
+            session_id: req.session_id,
+            target: sampleTarget,
+            label: "orders",
+            agent_id: "agent-1",
+            task_id: "task-1",
+            state: "active",
+            owned_tabs: 1,
+            executor_connected: true,
+            idle_ms: 5,
+          },
+          owned_tab_ids: [42],
+          user_tab_ids: [],
+          owner_review: [],
+        };
+      }
+      if (req.type === "close_session") {
+        return {
+          type: "session_closed",
+          session_id: req.session_id,
+          closed_tabs: req.keep_tabs === true ? 0 : 1,
+          surviving_tabs: 0,
+          preserved_tabs: req.keep_tabs === true ? 1 : 0,
+        };
+      }
+      return { type: "refused", code: "invalid_configuration", detail: "unexpected request" };
+    });
+
+    try {
+      const bridge = createDaemonSessionBridge({
+        controlSocketPath: server.socketPath,
+        sessionId: "sess-123",
+        recoveryDigest: validDigest,
+        agentId: "agent-1",
+        taskId: "task-1",
+      });
+
+      const handoffRes = await bridge.handoff({
+        reason: "Need 2FA on https://app.example/?token=secret123",
+        timeoutMs: 5_000,
+        notifyOwner: true,
+      });
+      expect(handoffRes.status).toBe("requested");
+      expect(handoffRes.reason).toContain("token=[REDACTED]");
+      expect(handoffRes.reason).not.toContain("secret123");
+      expect(handoffRes.elapsedMs).toBeGreaterThanOrEqual(0);
+
+      // Subsequent releasePage calls reuse the cached target without repeating session_ownership.
+      const keepRes = await bridge.releasePage({
+        keepTabOpen: true,
+        reason: "Hand over for owner review",
+      });
+      expect(keepRes).toEqual({
+        released: true,
+        keepTabOpen: true,
+        reason: "Hand over for owner review",
+      });
+
+      const closeRes = await bridge.releasePage({ keepTabOpen: false });
+      expect(closeRes).toEqual({ released: true, keepTabOpen: false });
+
+      expect(server.received).toEqual([
+        { type: "session_ownership", session_id: "sess-123" },
+        {
+          type: "close_session",
+          target: sampleTarget,
+          session_id: "sess-123",
+          recovery_digest: validDigest,
+          keep_tabs: true,
+        },
+        {
+          type: "close_session",
+          target: sampleTarget,
+          session_id: "sess-123",
+          recovery_digest: validDigest,
+          keep_tabs: true,
+        },
+        {
+          type: "close_session",
+          target: sampleTarget,
+          session_id: "sess-123",
+          recovery_digest: validDigest,
+          keep_tabs: false,
+        },
+      ]);
+
+      // Explicit target option bypasses session_ownership completely.
+      server.received.length = 0;
+      const directBridge = createDaemonSessionBridge({
+        controlSocketPath: server.socketPath,
+        sessionId: "sess-direct",
+        recoveryDigest: validDigest,
+        target: sampleTarget,
+      });
+      await directBridge.handoff({
+        reason: "Manual review",
+        timeoutMs: 5_000,
+        notifyOwner: true,
+      });
+      expect(server.received).toEqual([
+        {
+          type: "close_session",
+          target: sampleTarget,
+          session_id: "sess-direct",
+          recovery_digest: validDigest,
+          keep_tabs: true,
+        },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("handles daemon refusals fail-closed and never leaks recovery_digest or secrets", async () => {
+    const server = await startMockDaemonControlServer((req) => {
+      if (req.type === "close_session") {
+        // Deliberately echo the digest and a bearer token to verify strict client-side redaction.
+        return {
+          type: "refused",
+          code: "unauthorized_caller",
+          reason: `digest mismatch ${String(req.recovery_digest)} Bearer topsecret-999`,
+        };
+      }
+      return {
+        type: "refused",
+        code: "browser_unavailable",
+        reason: "session_not_found",
+      };
+    });
+
+    const symlinkDir = mkdtempSync(join(tmpdir(), "oxi-ctrl-sym-"));
+    try {
+      const bridge = createDaemonSessionBridge({
+        controlSocketPath: server.socketPath,
+        sessionId: "sess-refused",
+        recoveryDigest: validDigest,
+        target: sampleTarget,
+      });
+
+      let caughtMessage = "";
+      try {
+        await bridge.handoff({ reason: "2FA", timeoutMs: 5_000, notifyOwner: true });
+      } catch (err) {
+        caughtMessage = err instanceof Error ? err.message : String(err);
+      }
+      expect(caughtMessage).toContain("unauthorized_caller");
+      expect(caughtMessage).not.toContain(validDigest);
+      expect(caughtMessage).not.toContain("topsecret-999");
+      expect(caughtMessage).toContain("[REDACTED_DIGEST]");
+      expect(caughtMessage).toContain("Bearer [REDACTED]");
+
+      // Refusal on session_ownership also fails closed.
+      const lookupBridge = createDaemonSessionBridge({
+        controlSocketPath: server.socketPath,
+        sessionId: "sess-missing",
+        recoveryDigest: validDigest,
+      });
+      await expect(lookupBridge.releasePage({ keepTabOpen: true })).rejects.toThrow(
+        /browser_unavailable.*session_not_found/,
+      );
+
+      // Invalid digest rejected without echoing the bad value.
+      expect(() =>
+        createDaemonSessionBridge({
+          controlSocketPath: server.socketPath,
+          sessionId: "sess-bad-digest",
+          recoveryDigest: "not-a-valid-digest-secret-value",
+        }),
+      ).toThrow(/expected 64-character SHA-256 hex digest/);
+
+      // Symlinked control socket rejected at connect time.
+      const symSock = join(symlinkDir, "link.sock");
+      symlinkSync(server.socketPath, symSock);
+      const symBridge = createDaemonSessionBridge({
+        controlSocketPath: symSock,
+        sessionId: "sess-sym",
+        recoveryDigest: validDigest,
+        target: sampleTarget,
+      });
+      await expect(symBridge.releasePage({ keepTabOpen: true })).rejects.toThrow(/symlinked/);
+    } finally {
+      rmSync(symlinkDir, { recursive: true, force: true });
+      await server.close();
+    }
+  });
+
+  test("runCliMain wires real daemon SessionBridge from flags or env vars, keeps local stub when omitted, and fails closed on partial config", async () => {
+    const cdpToken = "b".repeat(32);
+    const controlServer = await startMockDaemonControlServer((req) => {
+      if (req.type === "session_ownership") {
+        return {
+          type: "ownership",
+          session: {
+            session_id: req.session_id,
+            target: sampleTarget,
+            label: "cli-handoff",
+            agent_id: "agent-cli",
+            task_id: "task-cli",
+            state: "active",
+            owned_tabs: 1,
+            executor_connected: true,
+            idle_ms: 2,
+          },
+          owned_tab_ids: [77],
+          user_tab_ids: [],
+          owner_review: [],
+        };
+      }
+      return {
+        type: "session_closed",
+        session_id: req.session_id,
+        closed_tabs: 0,
+        surviving_tabs: 0,
+        preserved_tabs: 1,
+      };
+    });
+
+    const cdpServer = await startMockUnixWsServer();
+    try {
+      // 1. Omitting control-socket config preserves local stub fallback (bridge === undefined).
+      let observedBridgeWhenOmitted: SessionBridge | undefined;
+      {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const signals = new EventEmitter();
+        input.end(`${JSON.stringify({ shutdown: true })}\n`);
+        const exitCode = await runCliMain({
+          argv: [
+            "--cdp-socket",
+            cdpServer.socketPath,
+            "--session-token",
+            cdpToken,
+            "--artifacts-dir",
+            join(cdpServer.dir, "artifacts-stub"),
+          ],
+          env: {},
+          stdin: input,
+          stdout: output,
+          signalTarget: signals,
+          connectUnixSocket: async (opts) => {
+            observedBridgeWhenOmitted = opts.bridge;
+            const transport = new UnixCdpWebSocketTransport({
+              socketPath: opts.socketPath,
+              requestPath: `/session/${opts.sessionToken}`,
+            });
+            await transport.connect(5_000);
+            return createTransportBackedSession(transport, opts.artifactsDir, opts.bridge);
+          },
+        });
+        expect(exitCode).toBe(0);
+        expect(observedBridgeWhenOmitted).toBeUndefined();
+      }
+
+      // 2. Partial configuration fails closed rather than silently falling back to a no-op stub.
+      await expect(
+        runCliMain({
+          argv: ["--control-socket", controlServer.socketPath, "--session-id", "sess-partial"],
+          env: {},
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          signalTarget: new EventEmitter(),
+        }),
+      ).rejects.toThrow(/incomplete daemon session bridge configuration/);
+
+      // 3. Full configuration via env vars wires the real daemon bridge into ExecutorSession.
+      {
+        const cdpServer2 = await startMockUnixWsServer();
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const signals = new EventEmitter();
+        const stdoutChunks: string[] = [];
+        output.setEncoding("utf8");
+        output.on("data", (chunk: string) => stdoutChunks.push(chunk));
+
+        try {
+          input.write(
+            `${JSON.stringify({
+              id: "handoff-cli",
+              code: 'return await handoff({ reason: "Complete 2FA", showCard: false });',
+            })}\n`,
+          );
+          input.end(`${JSON.stringify({ shutdown: true })}\n`);
+
+          const exitCode = await runCliMain({
+            argv: [
+              "--cdp-socket",
+              cdpServer2.socketPath,
+              "--session-token",
+              cdpToken,
+              "--artifacts-dir",
+              join(cdpServer2.dir, "artifacts-daemon"),
+            ],
+            env: {
+              OXI_BROWSER_USE_CONTROL_SOCKET: controlServer.socketPath,
+              OXI_BROWSER_USE_SESSION_ID: "sess-env-wired",
+              OXI_BROWSER_USE_RECOVERY_DIGEST: validDigest,
+              OXI_BROWSER_USE_AGENT_ID: "agent-cli",
+              OXI_BROWSER_USE_TASK_ID: "task-cli",
+            },
+            stdin: input,
+            stdout: output,
+            signalTarget: signals,
+            connectUnixSocket: async (opts) => {
+              expect(opts.bridge).toBeDefined();
+              const transport = new UnixCdpWebSocketTransport({
+                socketPath: opts.socketPath,
+                requestPath: `/session/${opts.sessionToken}`,
+              });
+              await transport.connect(5_000);
+              return createTransportBackedSession(transport, opts.artifactsDir, opts.bridge);
+            },
+          });
+
+          expect(exitCode).toBe(0);
+          const stdoutText = stdoutChunks.join("");
+          expect(stdoutText).toContain('"id":"handoff-cli"');
+          expect(stdoutText).toContain('"ok":true');
+          expect(stdoutText).toContain("requested");
+          expect(stdoutText).not.toContain(validDigest);
+
+          expect(controlServer.received).toEqual([
+            { type: "session_ownership", session_id: "sess-env-wired" },
+            {
+              type: "close_session",
+              target: sampleTarget,
+              session_id: "sess-env-wired",
+              recovery_digest: validDigest,
+              keep_tabs: true,
+            },
+          ]);
+        } finally {
+          await cdpServer2.close();
+        }
+      }
+
+      // 4. Direct releasePage + handoff helper integration via ExecutorSession with daemon bridge.
+      {
+        controlServer.received.length = 0;
+        const artifactsDir = mkdtempSync(join(tmpdir(), "oxi-bridge-helper-"));
+        try {
+          const mockPage = {
+            isClosed: () => false,
+            on: () => {},
+            once: () => {},
+            url: () => "https://app.example/checkout?token=hidden-tok",
+            close: async () => {},
+          } as unknown as Page;
+          const mockContext = {
+            pages: () => [mockPage],
+            newPage: async () => mockPage,
+            on: () => {},
+          } as unknown as BrowserContext;
+          const mockBrowser = { close: async () => {} } as unknown as Browser;
+          const session = new ExecutorSession({
+            browser: mockBrowser,
+            context: mockContext,
+            page: mockPage,
+            artifactsDir,
+            bridge: createDaemonSessionBridge({
+              controlSocketPath: controlServer.socketPath,
+              sessionId: "sess-helper",
+              recoveryDigest: validDigest,
+              target: sampleTarget,
+            }),
+          });
+
+          const hRes = await handoff(session, {
+            reason: "Owner verification",
+            showCard: false,
+          });
+          expect(hRes.status).toBe("requested");
+
+          const rRes = await releasePage(session, {
+            reason: "Done with checkout",
+            keepTabOpen: true,
+          });
+          expect(rRes).toEqual({
+            released: true,
+            keepTabOpen: true,
+            reason: "Done with checkout",
+          });
+
+          expect(controlServer.received).toEqual([
+            {
+              type: "close_session",
+              target: sampleTarget,
+              session_id: "sess-helper",
+              recovery_digest: validDigest,
+              keep_tabs: true,
+            },
+            {
+              type: "close_session",
+              target: sampleTarget,
+              session_id: "sess-helper",
+              recovery_digest: validDigest,
+              keep_tabs: true,
+            },
+          ]);
+        } finally {
+          rmSync(artifactsDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      await cdpServer.close();
+      await controlServer.close();
+    }
   });
 });
