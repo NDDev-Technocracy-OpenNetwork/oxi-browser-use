@@ -34,6 +34,9 @@ const MAX_SSH_STDERR_BYTES: usize = 8 * 1024;
 /// Maximum logical device identifier length.
 const MAX_DEVICE_ID_BYTES: usize = 64;
 
+/// Reserved logical device identifier for host-local routing.
+const RESERVED_LOCAL_DEVICE_ID: &str = "local";
+
 /// Maximum OpenSSH `ConnectTimeout` accepted by configuration validation.
 const MAX_SSH_CONNECT_TIMEOUT_SECS: u16 = 300;
 
@@ -890,6 +893,15 @@ impl FleetDeviceConfig {
     /// Validate device ID, timeout, transport settings, and declared targets.
     pub fn validate(&self) -> Result<(), TransportError> {
         validate_device_id(&self.device_id)?;
+        if self
+            .device_id
+            .eq_ignore_ascii_case(RESERVED_LOCAL_DEVICE_ID)
+        {
+            return Err(TransportError::InvalidConfig(
+                "device_id 'local' is reserved for host-local routing and cannot be used as a fleet device"
+                    .to_owned(),
+            ));
+        }
         if self.timeout_ms == 0 {
             return Err(TransportError::InvalidConfig(format!(
                 "device {} timeout_ms must be greater than zero",
@@ -1000,6 +1012,12 @@ impl FleetConfig {
     pub fn validate(&self) -> Result<(), TransportError> {
         if let Some(local) = &self.local_device {
             validate_device_id(local)?;
+            if local.eq_ignore_ascii_case(RESERVED_LOCAL_DEVICE_ID) {
+                return Err(TransportError::InvalidConfig(
+                    "local_device 'local' is reserved for host-local routing and cannot be used as a fleet device"
+                        .to_owned(),
+                ));
+            }
         }
         for caller in &self.default_allowed_callers {
             validate_device_id(caller)?;
@@ -1249,5 +1267,100 @@ connect_timeout_secs = 10
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_rejects_reserved_local_device_id_while_local_unix_transport_allows_it() {
+        assert!(validate_device_id("local").is_ok());
+        let local_transport =
+            LocalUnixTransport::new("local", PathBuf::from("/tmp/obu-local.sock"))
+                .expect("LocalUnixTransport accepts host-local sentinel");
+        assert_eq!(local_transport.device_id(), "local");
+
+        let transports = [
+            DeviceTransportConfig::SshStdio(SshStdioConfig::new("workstation-a")),
+            DeviceTransportConfig::ForwardedUnix {
+                socket_path: PathBuf::from("/tmp/obu-forwarded.sock"),
+            },
+            DeviceTransportConfig::LocalUnix {
+                socket_path: PathBuf::from("/tmp/obu-local.sock"),
+            },
+        ];
+
+        for reserved in ["local", "LOCAL", "Local"] {
+            for transport in &transports {
+                let dev = FleetDeviceConfig {
+                    device_id: reserved.to_owned(),
+                    transport: transport.clone(),
+                    allowed_callers: Vec::new(),
+                    intermittent: false,
+                    sleeping: false,
+                    timeout_ms: default_device_timeout_ms(),
+                    declared_targets: Vec::new(),
+                };
+                let err = dev
+                    .validate()
+                    .expect_err("fleet device_id 'local' must be rejected");
+                assert!(
+                    matches!(
+                        &err,
+                        TransportError::InvalidConfig(msg)
+                            if msg == "device_id 'local' is reserved for host-local routing and cannot be used as a fleet device"
+                    ),
+                    "unexpected error for {reserved}: {err:?}"
+                );
+            }
+        }
+
+        for reserved in ["local", "LOCAL"] {
+            let ssh_toml = format!(
+                "[[devices]]\ndevice_id = \"{reserved}\"\n[devices.transport]\nkind = \"ssh_stdio\"\nssh_alias = \"workstation-a\"\n"
+            );
+            assert!(matches!(
+                FleetConfig::from_toml_str(&ssh_toml),
+                Err(TransportError::InvalidConfig(_))
+            ));
+
+            let forwarded_toml = format!(
+                "[[devices]]\ndevice_id = \"{reserved}\"\n[devices.transport]\nkind = \"forwarded_unix\"\nsocket_path = \"/tmp/obu-forwarded.sock\"\n"
+            );
+            assert!(matches!(
+                FleetConfig::from_toml_str(&forwarded_toml),
+                Err(TransportError::InvalidConfig(_))
+            ));
+
+            let local_unix_toml = format!(
+                "[[devices]]\ndevice_id = \"{reserved}\"\n[devices.transport]\nkind = \"local_unix\"\nsocket_path = \"/tmp/obu-local.sock\"\n"
+            );
+            assert!(matches!(
+                FleetConfig::from_toml_str(&local_unix_toml),
+                Err(TransportError::InvalidConfig(_))
+            ));
+
+            let local_device_toml = format!("local_device = \"{reserved}\"\n");
+            assert!(matches!(
+                FleetConfig::from_toml_str(&local_device_toml),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        let valid_toml = r#"
+local_device = "hub"
+
+[[devices]]
+device_id = "local-workstation"
+[devices.transport]
+kind = "ssh_stdio"
+ssh_alias = "workstation-a"
+
+[[devices]]
+device_id = "hub"
+[devices.transport]
+kind = "local_unix"
+socket_path = "/tmp/obu-hub.sock"
+"#;
+        let parsed = FleetConfig::from_toml_str(valid_toml).expect("valid fleet devices");
+        assert_eq!(parsed.local_device.as_deref(), Some("hub"));
+        assert_eq!(parsed.devices.len(), 2);
     }
 }
