@@ -6,8 +6,10 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
+import { type BrowserContext, chromium } from "playwright-core";
 import {
   buildMinimalExecutorEnv,
   captureAccessibilitySnapshot,
@@ -18,6 +20,7 @@ import {
   releasePage,
   screenshotWithAccessibilityLabels,
 } from "./index.ts";
+import { assertSandboxedChromiumLaunch } from "./security.ts";
 import {
   type ChromeProfile,
   IntegratedStack,
@@ -33,6 +36,228 @@ import {
 const NO_GROUP = -1;
 const APP_COLOR = [18, 160, 92] as const;
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const EXTENSION_DIST = join(import.meta.dir, "../../extension/dist");
+const SAVED_TAB_GROUP_DATA_PREFIX = "saved_tab_group-dt-";
+const LEVELDB_BLOCK_SIZE = 32_768;
+
+interface SavedTabGroupWalSummary {
+  readonly logFiles: number;
+  readonly ldbFiles: number;
+  readonly puts: number;
+  readonly liveRecords: number;
+  readonly sstMatches: number;
+}
+
+/**
+ * Read-only inspection of `Default/Sync Data/LevelDB/*.log` WAL and `*.ldb` SSTables in an
+ * isolated temporary E2E profile to count `saved_tab_group-dt-*` PUT and live records.
+ */
+function inspectSavedTabGroupWal(userDataDir: string): SavedTabGroupWalSummary {
+  const levelDbDir = join(userDataDir, "Default/Sync Data/LevelDB");
+  if (!existsSync(levelDbDir)) {
+    return { logFiles: 0, ldbFiles: 0, puts: 0, liveRecords: 0, sstMatches: 0 };
+  }
+  const entries = readdirSync(levelDbDir).toSorted();
+  const logFiles = entries.filter((name) => name.endsWith(".log"));
+  const ldbFiles = entries.filter((name) => name.endsWith(".ldb"));
+
+  let puts = 0;
+  const liveKeys = new Set<string>();
+
+  const parseWriteBatch = (batch: Buffer): void => {
+    if (batch.length < 12) {
+      return;
+    }
+    const count = batch.readUInt32LE(8);
+    let pos = 12;
+    const readVarint32 = (): number | undefined => {
+      let value = 0;
+      let shift = 0;
+      while (pos < batch.length && shift < 35) {
+        const byte = batch[pos] ?? 0;
+        pos += 1;
+        value |= (byte & 0x7f) << shift;
+        if ((byte & 0x80) === 0) {
+          return value >>> 0;
+        }
+        shift += 7;
+      }
+      return undefined;
+    };
+    for (let i = 0; i < count && pos < batch.length; i += 1) {
+      const tag = batch[pos] ?? 0;
+      pos += 1;
+      const keyLen = readVarint32();
+      if (keyLen === undefined || pos + keyLen > batch.length) {
+        break;
+      }
+      const key = batch.subarray(pos, pos + keyLen).toString("utf8");
+      pos += keyLen;
+      if (tag === 1) {
+        const valLen = readVarint32();
+        if (valLen === undefined || pos + valLen > batch.length) {
+          break;
+        }
+        pos += valLen;
+        if (key.startsWith(SAVED_TAB_GROUP_DATA_PREFIX)) {
+          puts += 1;
+          liveKeys.add(key);
+        }
+      } else if (tag === 0) {
+        if (key.startsWith(SAVED_TAB_GROUP_DATA_PREFIX)) {
+          liveKeys.delete(key);
+        }
+      } else {
+        break;
+      }
+    }
+  };
+
+  for (const name of logFiles) {
+    const data = readFileSync(join(levelDbDir, name));
+    let fragments: Buffer[] | undefined;
+    for (let blockStart = 0; blockStart < data.length; blockStart += LEVELDB_BLOCK_SIZE) {
+      const blockEnd = Math.min(data.length, blockStart + LEVELDB_BLOCK_SIZE);
+      let pos = blockStart;
+      while (pos + 7 <= blockEnd) {
+        const length = data.readUInt16LE(pos + 4);
+        const recordType = data[pos + 6] ?? 0;
+        if (recordType === 0 && length === 0) {
+          break;
+        }
+        pos += 7;
+        if (pos + length > blockEnd) {
+          break;
+        }
+        const fragment = data.subarray(pos, pos + length);
+        pos += length;
+        if (recordType === 1) {
+          parseWriteBatch(fragment);
+          fragments = undefined;
+        } else if (recordType === 2) {
+          fragments = [fragment];
+        } else if (recordType === 3) {
+          fragments?.push(fragment);
+        } else if (recordType === 4 && fragments !== undefined) {
+          fragments.push(fragment);
+          parseWriteBatch(Buffer.concat(fragments));
+          fragments = undefined;
+        }
+      }
+    }
+  }
+
+  const marker = Buffer.from(SAVED_TAB_GROUP_DATA_PREFIX, "utf8");
+  let sstMatches = 0;
+  for (const name of ldbFiles) {
+    const data = readFileSync(join(levelDbDir, name));
+    let idx = 0;
+    for (;;) {
+      const found = data.indexOf(marker, idx);
+      if (found === -1) {
+        break;
+      }
+      sstMatches += 1;
+      idx = found + marker.length;
+    }
+  }
+
+  return {
+    logFiles: logFiles.length,
+    ldbFiles: ldbFiles.length,
+    puts,
+    liveRecords: liveKeys.size,
+    sstMatches,
+  };
+}
+
+function assertZeroSavedTabGroupWal(userDataDir: string, scenario: string): void {
+  const wal = inspectSavedTabGroupWal(userDataDir);
+  console.info(
+    `[oxi-e2e-saved-tab-group-wal] scenario=${scenario} puts=${wal.puts} live=${wal.liveRecords} sst=${wal.sstMatches} logFiles=${wal.logFiles} ldbFiles=${wal.ldbFiles}`,
+  );
+  expect(wal.puts).toBe(0);
+  expect(wal.liveRecords).toBe(0);
+  expect(wal.sstMatches).toBe(0);
+}
+
+/** Find the root Chrome browser process (no `--type=` flag) for an isolated temporary userDataDir. */
+function findChromeRootPid(userDataDir: string): number | undefined {
+  const marker = `--user-data-dir=${userDataDir}`;
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) {
+      continue;
+    }
+    try {
+      const args = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0");
+      if (args.includes(marker) && !args.some((arg) => arg.startsWith("--type="))) {
+        return Number(entry);
+      }
+    } catch {
+      // Process exited or unreadable.
+    }
+  }
+  return undefined;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    const state = closeParen >= 0 ? stat.slice(closeParen + 2, closeParen + 3) : "";
+    return state !== "" && state !== "Z" && state !== "X";
+  } catch {
+    return false;
+  }
+}
+
+async function relaunchRestoredContext(
+  stack: IntegratedStack,
+  userDataDir: string,
+  extensionId: string,
+): Promise<BrowserContext> {
+  const args = [
+    "--enable-unsafe-extension-debugging",
+    "--restore-last-session",
+    "--host-resolver-rules=MAP widget.example 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
+  ];
+  assertSandboxedChromiumLaunch({ chromiumSandbox: true, args });
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    executablePath: stack.chrome.executable,
+    chromiumSandbox: true,
+    headless: process.env.DISPLAY === undefined,
+    ignoreDefaultArgs: ["--disable-extensions"],
+    args,
+    env: stack.env,
+    viewport: null,
+    timeout: LAUNCH_TIMEOUT_MS,
+  });
+  try {
+    let worker = context
+      .serviceWorkers()
+      .find((candidate) => candidate.url().includes(extensionId));
+    if (worker === undefined) {
+      await Bun.sleep(1_000);
+      worker = context.serviceWorkers().find((candidate) => candidate.url().includes(extensionId));
+    }
+    if (worker === undefined) {
+      const browser = context.browser();
+      if (browser === null) {
+        throw new Error("relaunched persistent context exposes no browser");
+      }
+      const cdp = await browser.newBrowserCDPSession();
+      const send = cdp.send.bind(cdp) as (method: string, params: object) => Promise<unknown>;
+      await send("Extensions.loadUnpacked", { path: EXTENSION_DIST });
+    }
+    await waitFor("restored extension service worker", () =>
+      context.serviceWorkers().find((candidate) => candidate.url().includes(extensionId)),
+    );
+    return context;
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
 
 function percentile(values: readonly number[], p: number): number {
   if (values.length === 0) {
@@ -865,22 +1090,15 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     expect(brands).toContain("Google Chrome");
   });
 
-  test("opens a tab group, drives it with Playwright, and closes it with proof", async () => {
-    await chrome.inExtension(`(() => {
-      globalThis.closing = [];
-      chrome.tabs.onUpdated.addListener((id, change) => {
-        if (change.groupId === -1) closing.push("ungrouped " + id);
-      });
-      chrome.tabs.onRemoved.addListener((id) => closing.push("removed " + id));
-    })()`);
+  test("opens ephemeral ungrouped background tabs, drives them with Playwright, and closes them with proof", async () => {
     const session = await stack.open(chrome, "orders");
     const [first] = await stack.ownedTabs(session);
-    const groups = await chrome.groups();
-    expect(groups).toHaveLength(1);
-    expect(groups[0]?.title).toStartWith("orders · ");
-    expect(groups[0]?.color).toBe("blue");
-    const created = (await chrome.tabs()).find(({ id }) => id === first);
-    expect(created?.groupId).toBe(groups[0]?.id ?? 0);
+    expect(await chrome.groups()).toEqual([]);
+    const created = (await chrome.inExtension(
+      `chrome.tabs.get(${first ?? -1}).then(({ id, groupId, active, pinned }) => ({ id, groupId, active, pinned }))`,
+    )) as { id: number; groupId: number; active: boolean; pinned: boolean };
+    expect(created).toEqual({ id: first ?? -1, groupId: NO_GROUP, active: false, pinned: false });
+    expect(await chrome.inExtension("chrome.action.getBadgeText({})")).toBe("1");
 
     const executor = await stack.connect(session);
     const agent = await executor.ensurePage();
@@ -921,14 +1139,16 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     expect(labeled.badges.some(({ name }) => name.includes("Save order"))).toBe(true);
     expect(labeled.clippedBadgeCount).toBe(0);
 
-    // A tab opened by the agent joins the group and is cleaned up with it.
+    // A tab opened by the agent stays ungrouped in storage.session and is cleaned up with the session.
     await (await executor.context.newPage()).goto(`${fixtures.url}/app`);
     const owned = await waitFor("second owned tab", async () => {
       const ids = await stack.ownedTabs(session);
       return ids.length === 2 ? ids : undefined;
     });
-    const grouped = (await chrome.tabs()).filter(({ groupId }) => groupId === groups[0]?.id);
-    expect(grouped.map(({ id }) => id).toSorted()).toEqual(owned.toSorted());
+    expect(await chrome.groups()).toEqual([]);
+    const liveOwned = (await chrome.tabs()).filter(({ id }) => owned.includes(id));
+    expect(liveOwned.map(({ id }) => id).toSorted()).toEqual(owned.toSorted());
+    expect(liveOwned.every(({ groupId }) => groupId === NO_GROUP)).toBe(true);
 
     await executor.close();
     expect(await stack.closeSession(chrome, session)).toEqual({
@@ -939,12 +1159,9 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       preserved_tabs: 0,
     });
     await expectGone(owned);
-    const events = (await chrome.inExtension("closing")) as string[];
-    for (const id of owned) {
-      const ungrouped = events.indexOf(`ungrouped ${id}`);
-      expect(ungrouped).toBeGreaterThanOrEqual(0);
-      expect(events.indexOf(`removed ${id}`)).toBeGreaterThan(ungrouped);
-    }
+    await waitFor("action badge cleared", async () =>
+      (await chrome.inExtension("chrome.action.getBadgeText({})")) === "" ? true : undefined,
+    );
   }, 60_000);
 
   test("refuses profile-wide cookies, protected pages, web origins, and wrong tokens", async () => {
@@ -1207,7 +1424,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         "new",
         ...stack.targetArgs(chrome),
       );
-      expect(await chrome.groups()).toHaveLength(1);
+      expect(await chrome.groups()).toEqual([]);
       const fleetSession: OpenedSession = {
         sessionId: String(viaFleet.session_id),
         digest: String(viaFleet.recovery_digest),
@@ -1215,6 +1432,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         token: "",
       };
       const fleetTabs = await stack.ownedTabs(fleetSession);
+      expect(fleetTabs).toHaveLength(1);
       const proof = [fleetSession.sessionId, "--digest", fleetSession.digest];
       const closed = await stack.cli(
         "--socket",
@@ -1251,7 +1469,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         target: stack.target(chrome),
         session_label: "from mcp",
       });
-      expect((await chrome.groups())[0]?.title).toStartWith("from mcp · ");
+      expect(await chrome.groups()).toEqual([]);
       const report = await call("session_close", {
         target: stack.target(chrome),
         session_id: opened.session_id,
@@ -1276,18 +1494,20 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       expect(other.profileKey).not.toBe(chrome.profileKey);
       const here = await stack.open(chrome, "here");
       const there = await stack.open(other, "there");
-      expect((await chrome.groups()).map(({ title }) => title.split(" ")[0])).toEqual(["here"]);
-      expect((await other.groups()).map(({ title }) => title.split(" ")[0])).toEqual(["there"]);
+      expect(await chrome.groups()).toEqual([]);
+      expect(await other.groups()).toEqual([]);
       // A proof is valid only together with the profile that it belongs to.
       const crossed = await stack.closeSession(other, here);
       expect(isObject(crossed.error) && crossed.error.code).toBe("browser_unavailable");
 
       const tabsHere = await stack.ownedTabs(here);
       const tabsThere = await stack.ownedTabs(there);
+      expect(tabsHere).toHaveLength(1);
+      expect(tabsThere).toHaveLength(1);
       const revoked = await stack.cli("revoke", ...stack.targetArgs(other));
       expect(revoked.drained_sessions).toBe(1);
       await expectGone(tabsThere, other);
-      expect(await chrome.groups()).toHaveLength(1);
+      expect((await chrome.tabs()).some(({ id }) => id === tabsHere[0])).toBe(true);
       expect((await stack.closeSession(chrome, here)).surviving_tabs).toBe(0);
       await expectGone(tabsHere);
       await other.close();
@@ -1690,9 +1910,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       expect(remainingTabIds.has(userNewTabId)).toBe(true);
       expect(remainingTabIds.has(ownerTab)).toBe(true);
 
-      const groupsAfterVictim = await chrome.groups();
-      expect(groupsAfterVictim).toHaveLength(1);
-      expect(groupsAfterVictim[0]?.title).toStartWith("concurrent-survivor · ");
+      expect(await chrome.groups()).toEqual([]);
 
       // Independent concurrent session remains fully interactive.
       await survivorPage.locator("#name").fill("StillAlive");
@@ -3668,13 +3886,380 @@ document.addEventListener("keydown", (ev) => {
     }
   }, 60_000);
 
-  // Runs last: it leaves an unverified restored owner_review group behind and verifies that
-  // daemon SIGKILL orphan reconciliation closes ONLY verified orphans while preserving personal
-  // and owner_review tab IDs.
+  test(
+    "ephemeral ungrouped tabs write 0 saved_tab_group WAL records across close, revoke, pin, keep_tabs, SIGTERM restore, and SIGKILL",
+    async () => {
+      const walProfile = await stack.addProfile("profile-ephemeral-wal");
+      let restoredContext: BrowserContext | undefined;
+      try {
+        const walOwner = await walProfile.context.newPage();
+        await walOwner.goto(`${fixtures.url}/owner`);
+
+        // 1. Default session new -> navigate -> popup -> session close (closed_tabs >= 2, surviving_tabs: 0).
+        {
+          const session = await stack.open(walProfile, "wal-normal");
+          const [firstTab = 0] = await stack.ownedTabs(session);
+          expect(firstTab).toBeGreaterThan(0);
+          expect(await walProfile.groups()).toEqual([]);
+
+          const exec = await stack.connect(session);
+          const agent = await exec.ensurePage();
+          await agent.goto(`${fixtures.url}/popup-test`);
+          await agent.locator("#open-delayed").click();
+          const owned = await waitFor("ungrouped popup adopted", async () => {
+            const ids = await stack.ownedTabs(session);
+            return ids.length >= 2 ? ids : undefined;
+          });
+          expect(await walProfile.groups()).toEqual([]);
+          await exec.close();
+
+          const closed = await stack.closeSession(walProfile, session);
+          expect(Number(closed.closed_tabs)).toBeGreaterThanOrEqual(2);
+          expect(closed.surviving_tabs).toBe(0);
+          await expectGone(owned, walProfile);
+          assertZeroSavedTabGroupWal(walProfile.userDataDir, "normal_close_with_popup");
+        }
+
+        // 2. Revoke drains active ungrouped session with 0 saved_tab_group WAL records.
+        {
+          const session = await stack.open(walProfile, "wal-revoke");
+          const exec = await stack.connect(session);
+          await (await exec.ensurePage()).goto(`${fixtures.url}/app?revoke=1`);
+          await exec.close();
+          const owned = await stack.ownedTabs(session);
+          expect(await walProfile.groups()).toEqual([]);
+
+          const revoked = await stack.cli("revoke", ...stack.targetArgs(walProfile));
+          expect(revoked.drained_sessions).toBe(1);
+          await expectGone(owned, walProfile);
+          assertZeroSavedTabGroupWal(walProfile.userDataDir, "revoke");
+        }
+
+        // 3. Owner pin preservation: pinned agent tab stays open & pinned while sibling tab closes cleanly.
+        {
+          const session = await stack.open(walProfile, "wal-pin");
+          const exec = await stack.connect(session);
+          const page1 = await exec.ensurePage();
+          await page1.goto(`${fixtures.url}/app?pin=keep`);
+          const page2 = await exec.context.newPage();
+          await page2.goto(`${fixtures.url}/app?pin=close`);
+          const owned = await waitFor("two ungrouped pin-test tabs", async () => {
+            const ids = await stack.ownedTabs(session);
+            return ids.length === 2 ? ids : undefined;
+          });
+          await exec.close();
+
+          const tabsBeforePin = await walProfile.tabs();
+          const pinnedTabId =
+            tabsBeforePin.find(
+              ({ id, url }) => owned.includes(id) && url === `${fixtures.url}/app?pin=keep`,
+            )?.id ?? 0;
+          const closedTabId = owned.find((id) => id !== pinnedTabId) ?? 0;
+          expect(pinnedTabId).toBeGreaterThan(0);
+          expect(closedTabId).toBeGreaterThan(0);
+
+          await walProfile.inExtension(`chrome.tabs.update(${pinnedTabId}, { pinned: true })`);
+          await waitFor("pinned tab released from ownership", async () => {
+            const ids = await stack.ownedTabs(session);
+            return !ids.includes(pinnedTabId) ? true : undefined;
+          });
+
+          const closed = await stack.closeSession(walProfile, session);
+          expect(closed.closed_tabs).toBe(1);
+          expect(closed.surviving_tabs).toBe(0);
+          await expectGone([closedTabId], walProfile);
+
+          const pinnedLive = (await walProfile.inExtension(
+            `chrome.tabs.get(${pinnedTabId}).then(({ id, pinned, groupId, url }) => ({ id, pinned, groupId, url }))`,
+          )) as { id: number; pinned: boolean; groupId: number; url: string };
+          expect(pinnedLive).toEqual({
+            id: pinnedTabId,
+            pinned: true,
+            groupId: NO_GROUP,
+            url: `${fixtures.url}/app?pin=keep`,
+          });
+          expect(await walProfile.groups()).toEqual([]);
+          assertZeroSavedTabGroupWal(walProfile.userDataDir, "owner_pin_preservation");
+          await walProfile.inExtension(`chrome.tabs.remove([${pinnedTabId}])`);
+        }
+
+        // 5. Explicit keep_tabs: true handoff preserves ungrouped tab untouched with 0 WAL records.
+        {
+          const session = await stack.open(walProfile, "wal-keep-tabs");
+          const exec = await stack.connect(session);
+          await (await exec.ensurePage()).goto(`${fixtures.url}/app?handoff=keep`);
+          await exec.close();
+          const [keptTabId = 0] = await stack.ownedTabs(session);
+          expect(keptTabId).toBeGreaterThan(0);
+
+          const keepReport = await stack.cli(
+            "session",
+            "close",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--keep-tabs",
+            ...stack.targetArgs(walProfile),
+          );
+          expect(keepReport).toMatchObject({
+            type: "session_closed",
+            session_id: session.sessionId,
+            closed_tabs: 0,
+            surviving_tabs: 0,
+          });
+          expect(Number(keepReport.preserved_tabs)).toBeGreaterThanOrEqual(1);
+          expect((await walProfile.tabs()).find(({ id }) => id === keptTabId)).toEqual({
+            id: keptTabId,
+            groupId: NO_GROUP,
+            url: `${fixtures.url}/app?handoff=keep`,
+          });
+          expect(await walProfile.groups()).toEqual([]);
+          assertZeroSavedTabGroupWal(walProfile.userDataDir, "keep_tabs_handoff");
+          await walProfile.inExtension(`chrome.tabs.remove([${keptTabId}])`);
+        }
+
+        // 6. Browser SIGTERM exit + --restore-last-session restart while an ungrouped session is open:
+        //    0 saved_tab_group records, 0 owner_review_groups, and post-restart tab is never blindly closed!
+        {
+          const sigtermSession = await stack.open(walProfile, "wal-sigterm");
+          const exec = await stack.connect(sigtermSession);
+          await (await exec.ensurePage()).goto(`${fixtures.url}/app?before-sigterm=1`);
+          await exec.close();
+          // Give Chrome's SessionService a moment to flush the active tab before SIGTERM.
+          await Bun.sleep(2_500);
+
+          const rootPid = findChromeRootPid(walProfile.userDataDir);
+          expect(rootPid).toBeGreaterThan(0);
+          process.kill(rootPid ?? 0, "SIGTERM");
+          await waitFor(
+            "Chrome SIGTERM exit",
+            () =>
+              !isPidAlive(rootPid ?? 0) &&
+              !existsSync(join(walProfile.userDataDir, "SingletonLock"))
+                ? true
+                : undefined,
+            30_000,
+          );
+          assertZeroSavedTabGroupWal(walProfile.userDataDir, "after_sigterm");
+
+          restoredContext = await relaunchRestoredContext(
+            stack,
+            walProfile.userDataDir,
+            walProfile.extensionId,
+          );
+          await stack.waitReady(walProfile);
+          const restoredWorker = await waitFor("restored worker", () =>
+            restoredContext
+              ?.serviceWorkers()
+              .find((candidate) => candidate.url().includes(walProfile.extensionId)),
+          );
+          const restoredTabs = (await restoredWorker.evaluate(
+            "chrome.tabs.query({}).then((all) => all.map(({ id, groupId, url }) => ({ id, groupId, url })))",
+          )) as { id: number; groupId: number; url: string }[];
+          const restoredGroups = (await restoredWorker.evaluate(
+            "chrome.tabGroups.query({}).then((all) => all.map(({ id, title, color }) => ({ id, title, color })))",
+          )) as { id: number; title: string; color: string }[];
+
+          expect(restoredGroups).toEqual([]);
+          expect((await stack.status(walProfile)).owner_review_groups).toBe(0);
+          const restoredAgentTab = restoredTabs.find(
+            ({ url }) => url === `${fixtures.url}/app?before-sigterm=1`,
+          );
+          expect(restoredAgentTab).toBeDefined();
+          expect(restoredAgentTab?.groupId).toBe(NO_GROUP);
+
+          // Even calling revoke after restart MUST NEVER blindly close the pre-restart restored tab!
+          await stack.cli("revoke", ...stack.targetArgs(walProfile));
+          const tabsAfterRevoke = (await restoredWorker.evaluate(
+            "chrome.tabs.query({}).then((all) => all.map(({ id, groupId, url }) => ({ id, groupId, url })))",
+          )) as { id: number; groupId: number; url: string }[];
+          expect(tabsAfterRevoke.some(({ id }) => id === restoredAgentTab?.id)).toBe(true);
+          assertZeroSavedTabGroupWal(walProfile.userDataDir, "after_sigterm_restore");
+        }
+      } finally {
+        await restoredContext?.close().catch(() => undefined);
+        await walProfile.close().catch(() => undefined);
+      }
+
+      // 7. Browser SIGKILL crash while an ungrouped session + popup are open -> 0 saved_tab_group records!
+      const sigkillProfile = await stack.addProfile("profile-ephemeral-sigkill");
+      try {
+        const session = await stack.open(sigkillProfile, "wal-sigkill");
+        const exec = await stack.connect(session);
+        const agent = await exec.ensurePage();
+        await agent.goto(`${fixtures.url}/popup-test`);
+        await agent.locator("#open-delayed").click();
+        await waitFor("sigkill popup adopted", async () => {
+          const ids = await stack.ownedTabs(session);
+          return ids.length >= 2 ? ids : undefined;
+        });
+        expect(await sigkillProfile.groups()).toEqual([]);
+        await exec.close();
+        await Bun.sleep(1_000);
+
+        const rootPid = findChromeRootPid(sigkillProfile.userDataDir);
+        expect(rootPid).toBeGreaterThan(0);
+        process.kill(rootPid ?? 0, "SIGKILL");
+        await waitFor("Chrome SIGKILL exit", () => (isPidAlive(rootPid ?? 0) ? undefined : true));
+        assertZeroSavedTabGroupWal(sigkillProfile.userDataDir, "after_sigkill");
+      } finally {
+        await sigkillProfile.close().catch(() => undefined);
+      }
+    },
+    LAUNCH_TIMEOUT_MS * 2 + 120_000,
+  );
+
+  test("preserves owner-grouped tabs on move-to-personal-group and supports explicit opt-in useTabGroups via popup toggle", async () => {
+    // 4. Owner move-into-personal-group preservation: tab moved into owner group stays open in owner group.
+    const cleanupOwnerIds: number[] = [];
+    try {
+      const session = await stack.open(chrome, "move-to-group");
+      const exec = await stack.connect(session);
+      const page1 = await exec.ensurePage();
+      await page1.goto(`${fixtures.url}/app?move=keep`);
+      const page2 = await exec.context.newPage();
+      await page2.goto(`${fixtures.url}/app?move=close`);
+      const owned = await waitFor("two ungrouped move-test tabs", async () => {
+        const ids = await stack.ownedTabs(session);
+        return ids.length === 2 ? ids : undefined;
+      });
+      await exec.close();
+
+      const tabsBefore = await chrome.tabs();
+      const movedTabId =
+        tabsBefore.find(
+          ({ id, url }) => owned.includes(id) && url === `${fixtures.url}/app?move=keep`,
+        )?.id ?? 0;
+      const siblingTabId = owned.find((id) => id !== movedTabId) ?? 0;
+      expect(movedTabId).toBeGreaterThan(0);
+      expect(siblingTabId).toBeGreaterThan(0);
+
+      const ownerAnchor = (await chrome.inExtension(
+        `chrome.tabs.create({ url: ${JSON.stringify(`${fixtures.url}/app?owner-group-anchor=1`)}, active: false }).then((t) => t.id)`,
+      )) as number;
+      cleanupOwnerIds.push(ownerAnchor, movedTabId);
+      const personalGroupId = (await chrome.inExtension(
+        `chrome.tabs.group({ tabIds: [${ownerAnchor}, ${movedTabId}] }).then(async (gid) => { await chrome.tabGroups.update(gid, { title: "Personal Work", color: "green" }); return gid; })`,
+      )) as number;
+
+      await waitFor("moved tab released from session ownership", async () => {
+        const ids = await stack.ownedTabs(session);
+        return !ids.includes(movedTabId) ? true : undefined;
+      });
+
+      const closed = await stack.closeSession(chrome, session);
+      expect(closed.closed_tabs).toBe(1);
+      expect(closed.surviving_tabs).toBe(0);
+      await waitFor("sibling tab removed", async () => {
+        const live = new Set((await chrome.tabs()).map(({ id }) => id));
+        return live.has(siblingTabId) ? undefined : true;
+      });
+
+      const liveTabs = await chrome.tabs();
+      expect(liveTabs.find(({ id }) => id === movedTabId)).toEqual({
+        id: movedTabId,
+        groupId: personalGroupId,
+        url: `${fixtures.url}/app?move=keep`,
+      });
+      const liveGroups = await chrome.groups();
+      expect(
+        liveGroups.some(({ id, title }) => id === personalGroupId && title === "Personal Work"),
+      ).toBe(true);
+    } finally {
+      const safeCleanupIds = cleanupOwnerIds.filter((id) => Number.isSafeInteger(id) && id > 0);
+      if (safeCleanupIds.length > 0) {
+        const idsLiteral = safeCleanupIds.map((id) => `${Math.trunc(id)}`).join(", ");
+        await chrome
+          .inExtension(
+            `chrome.tabs.ungroup([${idsLiteral}]).catch(() => undefined).then(() => chrome.tabs.remove([${idsLiteral}]))`,
+          )
+          .catch(() => undefined);
+      }
+    }
+
+    // Explicit opt-in useTabGroups: true via popup #use-tab-groups toggle still groups & ungroups cleanly.
+    await chrome.withPopup(async (popup) => {
+      const toggle = popup.locator("#use-tab-groups");
+      const caveat = popup.locator("#use-tab-groups-caveat");
+      expect(await toggle.isChecked()).toBe(false);
+      expect((await caveat.innerText()).trim().length).toBeGreaterThan(20);
+      await toggle.check();
+      await waitFor("useTabGroups toggle checked", async () =>
+        (await toggle.isChecked()) ? true : undefined,
+      );
+    });
+
+    try {
+      await chrome.inExtension(`(() => {
+        globalThis.optInClosing = [];
+        chrome.tabs.onUpdated.addListener((id, change) => {
+          if (change.groupId === -1) optInClosing.push("ungrouped " + id);
+        });
+        chrome.tabs.onRemoved.addListener((id) => optInClosing.push("removed " + id));
+      })()`);
+      const groupedSession = await stack.open(chrome, "optin-grouped");
+      const [groupedTabId = 0] = await stack.ownedTabs(groupedSession);
+      const groups = await chrome.groups();
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.title).toStartWith("optin-grouped · ");
+      expect(groups[0]?.color).toBe("blue");
+      expect((await chrome.tabs()).find(({ id }) => id === groupedTabId)?.groupId).toBe(
+        groups[0]?.id ?? 0,
+      );
+
+      expect(await stack.closeSession(chrome, groupedSession)).toEqual({
+        type: "session_closed",
+        session_id: groupedSession.sessionId,
+        closed_tabs: 1,
+        surviving_tabs: 0,
+        preserved_tabs: 0,
+      });
+      await expectGone([groupedTabId]);
+      const events = (await chrome.inExtension("optInClosing")) as string[];
+      const ungroupedIdx = events.indexOf(`ungrouped ${groupedTabId}`);
+      expect(ungroupedIdx).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf(`removed ${groupedTabId}`)).toBeGreaterThan(ungroupedIdx);
+    } finally {
+      await chrome.withPopup(async (popup) => {
+        const toggle = popup.locator("#use-tab-groups");
+        if (await toggle.isChecked()) {
+          await toggle.uncheck();
+          await waitFor("useTabGroups toggle unchecked", async () =>
+            (await toggle.isChecked()) ? undefined : true,
+          );
+        }
+      });
+    }
+
+    // Switching back off immediately returns new sessions to ungrouped ephemeral mode.
+    const backUngrouped = await stack.open(chrome, "back-ungrouped");
+    const backTabs = await stack.ownedTabs(backUngrouped);
+    expect(await chrome.groups()).toEqual([]);
+    expect((await stack.closeSession(chrome, backUngrouped)).surviving_tabs).toBe(0);
+    await expectGone(backTabs);
+  }, 90_000);
+
+  // Runs last: enables opt-in useTabGroups to leave an unverified restored owner_review group
+  // behind, then switches back to default ungrouped mode and verifies daemon SIGKILL orphan
+  // reconciliation closes ONLY verified orphans while preserving personal and owner_review tab IDs.
   test("leaves a group without creation-time proof to the owner and preserves it across SIGKILL orphan reconciliation", async () => {
+    await chrome.withPopup(async (popup) => {
+      const toggle = popup.locator("#use-tab-groups");
+      await toggle.check();
+      await waitFor("useTabGroups toggle checked for owner_review test", async () =>
+        (await toggle.isChecked()) ? true : undefined,
+      );
+    });
     const unproven = await stack.open(chrome, "unproven");
     const reviewTabIds = await stack.ownedTabs(unproven);
     expect(reviewTabIds.length).toBeGreaterThan(0);
+    await chrome.withPopup(async (popup) => {
+      const toggle = popup.locator("#use-tab-groups");
+      await toggle.uncheck();
+      await waitFor("useTabGroups toggle unchecked for orphan test", async () =>
+        (await toggle.isChecked()) ? undefined : true,
+      );
+    });
     // Reloading clears `storage.session`, as a browser restart does.
     await chrome.inExtension("void setTimeout(() => chrome.runtime.reload(), 100)");
     await waitFor(

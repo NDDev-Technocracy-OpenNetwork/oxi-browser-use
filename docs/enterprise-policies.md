@@ -115,6 +115,7 @@ Every managed policy payload delivered to `chrome.storage.managed` must strictly
 | `consentRevision` | `integer` | `>= 1` | Accepted consent text revision (must be `>= CONSENT_REVISION`, currently `1`). |
 | `protectedDomains` | `string[]` | Hostnames or `*.domain` | Domains blocked fail-closed from agent navigation, observation, capture, and cookie access. |
 | `allowTaskScopedOwnerTabs` | `boolean` | `true` or `false` (default `false`) | Optional explicit gate for task-scoped borrowing of existing owner tabs (`owner_borrowed`, detach-only). Omitting or setting `false` keeps existing owner tabs unreachable via task-scoped requests; setting `true` or `false` locks the popup toggle (`ownerTabsLocked = true`), while owner pause (`enabled = false`) still disables borrowing immediately. |
+| `useTabGroups` | `boolean` | `true` or `false` (default `false`) | Optional explicit opt-in for placing agent tabs into Chrome tab groups. Omitting or setting `false` keeps ephemeral agent sessions as ungrouped background tabs (`active: false`) with zero Chrome Saved Tab Group persistence/sync shortcuts; setting `true` or `false` locks the popup toggle (`useTabGroupsLocked = true`). |
 
 ### Managed Default Isolated Tab-Group Activation
 
@@ -268,6 +269,7 @@ strict safety-preserving rules:
 | **`telemetryMode`** | `managed.telemetryMode ?? owner.telemetryMode ?? host.telemetryMode ?? "standard"` | Managed policy wins and locks the popup selector (`telemetryLocked = true`). Otherwise owner preference wins over host config and the `"standard"` default. |
 | **`protectedDomains`** | `normalize(managed ∪ owner ∪ host)` | **Strictly additive union.** No layer can remove a domain protected by another layer. Domains are normalized to lowercase punycode, deduplicated, and sorted. |
 | **`allowTaskScopedOwnerTabs`** | `allowed && (managed.allowTaskScopedOwnerTabs ?? owner.allowTaskScopedOwnerTabs)` (default `false`) | Managed policy wins when set (`true` or `false`) and locks the popup toggle (`ownerTabsLocked = true`). Otherwise defaults to `false` unless explicitly enabled by the owner. Because resolution is gated on `allowed`, pausing the extension (`owner.enabled = false`), missing consent, or `managed.enabled = false` immediately disables owner-tab borrowing regardless of `managed.allowTaskScopedOwnerTabs`. |
+| **`useTabGroups`** | `managed.useTabGroups ?? owner.useTabGroups` (default `false`) | Managed policy wins when set (`true` or `false`) and locks the popup toggle (`useTabGroupsLocked = true`). Otherwise defaults to `false` (ephemeral ungrouped background tabs) unless explicitly enabled by the owner. |
 
 ### Fail-Closed Policy Loading
 

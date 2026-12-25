@@ -93,6 +93,7 @@ const BLANK_COMMIT_TIMEOUT_MS = 2_000;
 const BLANK_COMMIT_POLL_MS = 50;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RELOAD_DELAY_MS = 250;
+const SESSION_BADGE_COLOR = "#0b57d0";
 const SHARE_MENU = "share-tab";
 const REVOKE_MENU = "revoke-tab";
 const MAX_LOGIN_AUDIT_ENTRIES = 64;
@@ -489,6 +490,7 @@ export class ExtensionController {
       // Browser UI and extension tabs (such as Ctrl+T chrome://newtab/, about:newtab, or
       // popup.html) are never page-initiated popups of an agent tab.
       if (
+        tab.pinned === true ||
         isRestrictedUrl(tab.pendingUrl ?? "") ||
         isRestrictedUrl(tab.url ?? "") ||
         isBrowserInternalTab(tab)
@@ -1136,7 +1138,9 @@ export class ExtensionController {
       }
       let groupId: number;
       try {
-        ({ groupId } = await this.groups.open(proof, message.groupTitle, message.groupColor));
+        ({ groupId } = await this.groups.open(proof, message.groupTitle, message.groupColor, {
+          useTabGroups: this.settings.useTabGroups,
+        }));
       } catch (error) {
         if (this.groups.hasCleanupBacklog()) {
           await this.syncCleanupRetryAlarm();
@@ -1673,6 +1677,17 @@ export class ExtensionController {
         this.blindLoginTabs.add(targetTabId);
         this.unannouncedBlindTabs.add(targetTabId);
         shieldedTabs.add(targetTabId);
+        await this.waitForBlankCommit(targetTabId);
+      } else {
+        const existing = await this.call(this.api.tabs.get(targetTabId)).catch(() => undefined);
+        if (
+          existing !== undefined &&
+          existing.status === "loading" &&
+          (existing.url === "" || existing.url === "about:blank") &&
+          existing.pendingUrl === "about:blank"
+        ) {
+          await this.waitForBlankCommit(targetTabId);
+        }
       }
 
       const result = await runAuthorizedLogin(request, targetTabId, createdForLogin, {
@@ -2702,6 +2717,7 @@ export class ExtensionController {
     this.supervisor.detach(tabId).catch(logFailure);
     this.reportRemoved(sessionId, tabId);
     this.forgetTab(tabId);
+    this.syncActionBadge().catch(logFailure);
   }
 
   private reportRemoved(sessionId: string, tabId: number): void {
@@ -2729,15 +2745,29 @@ export class ExtensionController {
 
   private async tabUpdated(
     tabId: number,
-    change: { url?: string; title?: string; groupId?: number; status?: string },
+    change: {
+      url?: string;
+      title?: string;
+      groupId?: number;
+      status?: string;
+      readonly pinned?: boolean;
+    },
     tab: ChromeTab,
   ): Promise<void> {
-    if (change.groupId !== undefined) {
+    if (change.pinned === true) {
+      const hadBacklog = this.groups.hasCleanupBacklog();
+      await this.groups.tabPinned(tabId);
+      if (hadBacklog && !this.groups.hasCleanupBacklog()) {
+        await this.clearCleanupRetryAlarm();
+      }
+      this.syncActionBadge().catch(logFailure);
+    } else if (change.groupId !== undefined) {
       const hadBacklog = this.groups.hasCleanupBacklog();
       await this.groups.regrouped(tabId);
       if (hadBacklog && !this.groups.hasCleanupBacklog()) {
         await this.clearCleanupRetryAlarm();
       }
+      this.syncActionBadge().catch(logFailure);
     }
     if (change.url !== undefined) {
       const lease = this.borrowed.byTab(tabId);
@@ -2906,6 +2936,15 @@ export class ExtensionController {
         }
         await this.saveOwner({ allowTaskScopedOwnerTabs: value === true });
         break;
+      case "popup.useTabGroups":
+        if (this.settings.useTabGroupsLocked) {
+          throw new ExtensionError(
+            "invalid_configuration",
+            "tab grouping policy is managed by your organization",
+          );
+        }
+        await this.saveOwner({ useTabGroups: value === true });
+        break;
       case "popup.detachBorrowed":
         if (typeof value !== "string" || value.length === 0) {
           throw new ExtensionError("invalid_message", "missing lease identifier");
@@ -2940,10 +2979,12 @@ export class ExtensionController {
           throw new ExtensionError("invalid_configuration", "there is no active tab");
         }
         await this.shareTab(tab, typeof value === "string" ? value : undefined);
+        this.syncActionBadge().catch(logFailure);
         break;
       }
       case "popup.revoke":
         await this.personal.revoke();
+        this.syncActionBadge().catch(logFailure);
         this.finishUpdateWhenIdle();
         break;
       case "popup.dismissReview":
@@ -2988,6 +3029,8 @@ export class ExtensionController {
       ),
       allowTaskScopedOwnerTabs: settings.allowTaskScopedOwnerTabs,
       ownerTabsLocked: settings.ownerTabsLocked,
+      useTabGroups: settings.useTabGroups,
+      useTabGroupsLocked: settings.useTabGroupsLocked,
       borrowedTabs: this.borrowed.summaries(),
       ownerTabAudit: this.borrowed.auditEntries(10),
     };
@@ -2997,7 +3040,26 @@ export class ExtensionController {
     this.state = state;
   }
 
+  private async syncActionBadge(): Promise<void> {
+    if (this.borrowed.activeCount > 0 || this.personal.sharedTabId !== undefined) {
+      if (this.groups.activeCount === 0) {
+        await this.api.action.setBadgeText({ text: "" }).catch(() => undefined);
+      }
+      return;
+    }
+    const count = this.groups.activeCount;
+    if (count > 0) {
+      await Promise.allSettled([
+        this.api.action.setBadgeBackgroundColor({ color: SESSION_BADGE_COLOR }),
+        this.api.action.setBadgeText({ text: String(count) }),
+      ]);
+    } else {
+      await this.api.action.setBadgeText({ text: "" }).catch(() => undefined);
+    }
+  }
+
   private broadcast(): void {
+    this.syncActionBadge().catch(logFailure);
     // Rejects when no popup is open.
     this.api.runtime.sendMessage({ type: "state.changed" }).catch(() => undefined);
   }

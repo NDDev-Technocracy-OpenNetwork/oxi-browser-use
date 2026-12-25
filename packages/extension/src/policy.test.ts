@@ -395,6 +395,31 @@ describe("settings overlay", () => {
       allowTaskScopedOwnerTabs: false,
     });
   });
+
+  test("defaults useTabGroups to false and lets managed policy lock it", () => {
+    expect(overlaySettings(consented, unmanaged, undefined)).toMatchObject({
+      useTabGroups: false,
+      useTabGroupsLocked: false,
+    });
+    const ownerGrouped = parseOwnerSettings({
+      acceptedConsent: CONSENT_REVISION,
+      useTabGroups: true,
+    });
+    expect(overlaySettings(ownerGrouped, unmanaged, undefined)).toMatchObject({
+      useTabGroups: true,
+      useTabGroupsLocked: false,
+    });
+    const managedOff = parseManagedSettings({ useTabGroups: false });
+    expect(overlaySettings(ownerGrouped, managedOff, undefined)).toMatchObject({
+      useTabGroups: false,
+      useTabGroupsLocked: true,
+    });
+    const managedOn = parseManagedSettings({ useTabGroups: true });
+    expect(overlaySettings(consented, managedOn, undefined)).toMatchObject({
+      useTabGroups: true,
+      useTabGroupsLocked: true,
+    });
+  });
 });
 
 describe("owner-tab origin, prefix, purpose, and TTL validation", () => {

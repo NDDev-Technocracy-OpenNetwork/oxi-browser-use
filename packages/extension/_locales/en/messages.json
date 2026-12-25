@@ -128,6 +128,12 @@
   "allowOwnerTabsLabel": {
     "message": "Allow task-scoped access to existing tabs"
   },
+  "useTabGroupsLabel": {
+    "message": "Group agent tabs in Chrome tab groups"
+  },
+  "useTabGroupsCaveat": {
+    "message": "Off by default. Chrome automatically saves, pins to the Bookmarks Bar, and syncs tab groups, which can leave Saved Tab Group shortcuts after crashes, window closes, or sync conflicts."
+  },
   "borrowedTabsTitle": {
     "message": "Borrowed owner tabs"
   },

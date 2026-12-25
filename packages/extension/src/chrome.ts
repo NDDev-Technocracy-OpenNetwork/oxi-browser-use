@@ -11,6 +11,7 @@ export interface ChromeTab {
   windowId: number;
   groupId: number;
   active: boolean;
+  readonly pinned?: boolean;
   status?: string;
   url?: string;
   pendingUrl?: string;
@@ -98,10 +99,23 @@ export interface ChromeApi {
     }): Promise<number>;
     ungroup(tabIds: number[]): Promise<void>;
     remove(tabIds: number[]): Promise<void>;
-    update(tabId: number, options: { active?: boolean; url?: string }): Promise<unknown>;
+    update(
+      tabId: number,
+      options: { active?: boolean; url?: string; pinned?: boolean },
+    ): Promise<unknown>;
     onCreated: ChromeEvent<[ChromeTab]>;
     onUpdated: ChromeEvent<
-      [number, { url?: string; title?: string; groupId?: number; status?: string }, ChromeTab]
+      [
+        number,
+        {
+          url?: string;
+          title?: string;
+          groupId?: number;
+          status?: string;
+          readonly pinned?: boolean;
+        },
+        ChromeTab,
+      ]
     >;
     onRemoved: ChromeEvent<[number]>;
     onReplaced: ChromeEvent<[number, number]>;

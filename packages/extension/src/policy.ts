@@ -704,6 +704,7 @@ export interface OwnerSettings {
   readonly telemetryMode: TelemetryMode | undefined;
   readonly protectedDomains: readonly string[];
   readonly allowTaskScopedOwnerTabs: boolean;
+  readonly useTabGroups: boolean;
 }
 
 export interface ManagedSettings {
@@ -712,6 +713,7 @@ export interface ManagedSettings {
   readonly consented: boolean;
   readonly protectedDomains: readonly string[];
   readonly allowTaskScopedOwnerTabs: boolean | undefined;
+  readonly useTabGroups: boolean | undefined;
 }
 
 export interface EffectiveSettings {
@@ -726,6 +728,9 @@ export interface EffectiveSettings {
   /** Explicit gate for task-scoped existing owner-tab borrowing (default `false`). */
   readonly allowTaskScopedOwnerTabs: boolean;
   readonly ownerTabsLocked: boolean;
+  /** Explicit opt-in to place agent tabs in Chrome tab groups (default `false`). */
+  readonly useTabGroups: boolean;
+  readonly useTabGroupsLocked: boolean;
 }
 
 export function parseOwnerSettings(raw: unknown): OwnerSettings {
@@ -737,6 +742,7 @@ export function parseOwnerSettings(raw: unknown): OwnerSettings {
     telemetryMode: isTelemetryMode(value.telemetryMode) ? value.telemetryMode : undefined,
     protectedDomains: stringList(value.protectedDomains),
     allowTaskScopedOwnerTabs: value.allowTaskScopedOwnerTabs === true,
+    useTabGroups: value.useTabGroups === true,
   };
 }
 
@@ -752,6 +758,7 @@ export function parseManagedSettings(raw: JsonObject): ManagedSettings {
     protectedDomains: stringList(raw.protectedDomains),
     allowTaskScopedOwnerTabs:
       typeof raw.allowTaskScopedOwnerTabs === "boolean" ? raw.allowTaskScopedOwnerTabs : undefined,
+    useTabGroups: typeof raw.useTabGroups === "boolean" ? raw.useTabGroups : undefined,
   };
 }
 
@@ -788,6 +795,8 @@ export function overlaySettings(
     allowTaskScopedOwnerTabs:
       allowed && (managed.allowTaskScopedOwnerTabs ?? owner.allowTaskScopedOwnerTabs),
     ownerTabsLocked: managed.allowTaskScopedOwnerTabs !== undefined,
+    useTabGroups: managed.useTabGroups ?? owner.useTabGroups,
+    useTabGroupsLocked: managed.useTabGroups !== undefined,
   };
 }
 

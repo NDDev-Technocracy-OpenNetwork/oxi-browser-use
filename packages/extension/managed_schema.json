@@ -29,6 +29,10 @@
     "allowTaskScopedOwnerTabs": {
       "title": "Allow task-scoped borrowing of existing owner tabs",
       "type": "boolean"
+    },
+    "useTabGroups": {
+      "title": "Group agent tabs in Chrome tab groups (default false)",
+      "type": "boolean"
     }
   }
 }

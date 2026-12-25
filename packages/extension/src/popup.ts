@@ -27,6 +27,8 @@ export interface PopupState {
   readonly enforcedDomains: readonly string[];
   readonly allowTaskScopedOwnerTabs: boolean;
   readonly ownerTabsLocked: boolean;
+  readonly useTabGroups: boolean;
+  readonly useTabGroupsLocked: boolean;
   readonly borrowedTabs: readonly BorrowedTabSummary[];
   readonly ownerTabAudit: readonly OwnerTabAuditEntry[];
 }
@@ -109,6 +111,7 @@ function startPopup(api: ChromeApi): void {
   const controls = byId("controls", HTMLElement);
   const enabled = byId("enabled", HTMLInputElement);
   const allowOwnerTabs = byId("allow-owner-tabs", HTMLInputElement);
+  const useTabGroups = byId("use-tab-groups", HTMLInputElement);
   const borrowed = byId("borrowed", HTMLElement);
   const borrowedList = byId("borrowed-list", HTMLUListElement);
   const detachAllBorrowed = byId("detach-all-borrowed", HTMLButtonElement);
@@ -138,6 +141,8 @@ function startPopup(api: ChromeApi): void {
     enabled.disabled = state.enabledLocked;
     allowOwnerTabs.checked = state.allowTaskScopedOwnerTabs;
     allowOwnerTabs.disabled = state.ownerTabsLocked || !state.enabled;
+    useTabGroups.checked = state.useTabGroups;
+    useTabGroups.disabled = state.useTabGroupsLocked;
     borrowed.hidden = !view.showBorrowed;
     borrowedList.replaceChildren(...state.borrowedTabs.map(borrowedItem));
     audit.hidden = !view.showAudit;
@@ -263,6 +268,9 @@ function startPopup(api: ChromeApi): void {
   });
   allowOwnerTabs.addEventListener("change", () => {
     void request("popup.allowOwnerTabs", allowOwnerTabs.checked);
+  });
+  useTabGroups.addEventListener("change", () => {
+    void request("popup.useTabGroups", useTabGroups.checked);
   });
   detachAllBorrowed.addEventListener("click", () => {
     void request("popup.detachAllBorrowed");
