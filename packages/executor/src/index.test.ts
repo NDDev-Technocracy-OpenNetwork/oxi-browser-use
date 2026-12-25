@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   lstatSync,
   mkdirSync,
@@ -15,19 +16,21 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import type { CDPSession, Page } from "playwright-core";
+import type { Browser, BrowserContext, CDPSession, Page } from "playwright-core";
 import {
   assertSandboxedChromiumLaunch,
   buildBadgeOverlayCss,
   buildMinimalExecutorEnv,
   cleanHtmlString,
   computeBadgePlacements,
+  connectSessionOverUnixSocket,
   createSmartDiff,
   EXECUTOR_PROTOCOL_VERSION,
   type ExecutionResponse,
   ExecutionSteps,
   ExecutorEngine,
-  type ExecutorSession,
+  ExecutorSession,
+  type ExecutorSessionCloseOptions,
   filterLinesWithContext,
   foldConsecutiveLines,
   formatAccessibilitySnapshot,
@@ -42,6 +45,7 @@ import {
   renderSemanticTreeToCleanHtml,
   renderSemanticTreeToMarkdown,
   resolveContainedArtifactPath,
+  runCliMain,
   runNdjsonLoop,
   type SemanticElementNode,
   type SnapshotResult,
@@ -51,6 +55,8 @@ import {
   UnixCdpWebSocketTransport,
   validateSessionToken,
   validateUnixSocketPath,
+  WS_CLOSE_ABNORMAL_SESSION,
+  WS_CLOSE_NORMAL,
 } from "./index.ts";
 import { translateCandidatesToDocument, writeFileNoFollow } from "./visual.ts";
 
@@ -471,6 +477,787 @@ describe("UnixCdpWebSocketTransport over AF_UNIX", () => {
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+interface CapturedCloseFrame {
+  readonly fin: boolean;
+  readonly masked: boolean;
+  readonly payload: Buffer;
+  readonly code: number | null;
+  readonly reasonBytes: Buffer;
+  readonly reason: string;
+}
+
+interface MockUnixWsServer {
+  readonly dir: string;
+  readonly socketPath: string;
+  readonly closeFrames: CapturedCloseFrame[];
+  waitForCloseFrame(timeoutMs?: number): Promise<CapturedCloseFrame>;
+  sendRawFrame(frame: Buffer): void;
+  close(): Promise<void>;
+}
+
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+async function startMockUnixWsServer(options?: {
+  readonly onUpgrade?: (socket: Socket) => void;
+  readonly onTextMessage?: (text: string, socket: Socket) => void;
+}): Promise<MockUnixWsServer> {
+  const dir = mkdtempSync(join(tmpdir(), "oxi-ws-close-"));
+  const socketPath = join(dir, "cdp.sock");
+  const closeFrames: CapturedCloseFrame[] = [];
+  const activeSockets = new Set<Socket>();
+  let latestSocket: Socket | null = null;
+  let closeWaiter: ((frame: CapturedCloseFrame) => void) | null = null;
+
+  const server = createServer((socket: Socket) => {
+    activeSockets.add(socket);
+    latestSocket = socket;
+    socket.on("close", () => {
+      activeSockets.delete(socket);
+    });
+    let upgraded = false;
+    let buf: Buffer = Buffer.alloc(0);
+
+    socket.on("data", (chunk: Buffer) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const end = buf.indexOf("\r\n\r\n");
+        if (end === -1) {
+          return;
+        }
+        const headers = buf.subarray(0, end).toString("utf8");
+        buf = buf.subarray(end + 4);
+        const keyMatch = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(headers);
+        const wsKey = keyMatch?.[1]?.trim() ?? "";
+        const accept = createHash("sha1")
+          .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+          .digest("base64");
+        socket.write(
+          [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Accept: ${accept}`,
+            "",
+            "",
+          ].join("\r\n"),
+        );
+        upgraded = true;
+        options?.onUpgrade?.(socket);
+      }
+
+      while (buf.length >= 2) {
+        const firstByte = buf[0] ?? 0;
+        const secondByte = buf[1] ?? 0;
+        const fin = (firstByte & 0x80) !== 0;
+        const opcode = firstByte & 0x0f;
+        const masked = (secondByte & 0x80) !== 0;
+        let payloadLen = secondByte & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (buf.length < 4) {
+            break;
+          }
+          payloadLen = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (buf.length < 10) {
+            break;
+          }
+          payloadLen = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + payloadLen) {
+          break;
+        }
+        let payload: Buffer;
+        if (masked) {
+          const mask = buf.subarray(offset, offset + 4);
+          const raw = buf.subarray(offset + 4, offset + 4 + payloadLen);
+          payload = Buffer.allocUnsafe(payloadLen);
+          for (let i = 0; i < payloadLen; i += 1) {
+            payload[i] = (raw[i] ?? 0) ^ (mask[i & 3] ?? 0);
+          }
+        } else {
+          payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
+        }
+        buf = buf.subarray(offset + maskLen + payloadLen);
+
+        if (opcode === 0x8) {
+          const code = payload.length >= 2 ? payload.readUInt16BE(0) : null;
+          const reasonBytes =
+            payload.length >= 2 ? Buffer.from(payload.subarray(2)) : Buffer.alloc(0);
+          const reason = strictUtf8Decoder.decode(reasonBytes);
+          const captured: CapturedCloseFrame = {
+            fin,
+            masked,
+            payload,
+            code,
+            reasonBytes,
+            reason,
+          };
+          closeFrames.push(captured);
+          const waiter = closeWaiter;
+          closeWaiter = null;
+          waiter?.(captured);
+        } else if (opcode === 0x1) {
+          options?.onTextMessage?.(payload.toString("utf8"), socket);
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+  return {
+    dir,
+    socketPath,
+    closeFrames,
+    waitForCloseFrame(timeoutMs = 5_000): Promise<CapturedCloseFrame> {
+      const existing = closeFrames[0];
+      if (existing !== undefined) {
+        return Promise.resolve(existing);
+      }
+      return new Promise<CapturedCloseFrame>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          closeWaiter = null;
+          reject(new Error(`timed out waiting for WebSocket close frame after ${timeoutMs}ms`));
+        }, timeoutMs);
+        closeWaiter = (frame: CapturedCloseFrame) => {
+          clearTimeout(timer);
+          resolve(frame);
+        };
+      });
+    },
+    sendRawFrame(frame: Buffer): void {
+      if (latestSocket === null) {
+        throw new Error("no active client socket connected");
+      }
+      latestSocket.write(frame);
+    },
+    async close(): Promise<void> {
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function handleMinimalCdpHandshakeMessage(text: string, socket: Socket): void {
+  const msg = JSON.parse(text) as { readonly id?: number; readonly method?: string };
+  if (typeof msg.id !== "number") {
+    return;
+  }
+  let result: Record<string, unknown> = {};
+  if (msg.method === "Browser.getVersion") {
+    result = {
+      protocolVersion: "1.3",
+      product: "Chrome/130.0.0.0",
+      revision: "@mock",
+      userAgent: "MockBrowser/1.0",
+      jsVersion: "13.0",
+    };
+  } else if (msg.method === "Target.getBrowserContexts") {
+    result = { browserContextIds: [] };
+  }
+  const reply = JSON.stringify({ id: msg.id, result });
+  socket.write(encodeServerWsFrame(0x1, Buffer.from(reply, "utf8")));
+}
+
+function createTransportBackedSession(
+  transport: UnixCdpWebSocketTransport,
+  artifactsDir: string,
+): ExecutorSession {
+  const mockPage = {
+    isClosed: () => false,
+    on: () => {},
+    once: () => {},
+    url: () => "about:blank",
+  } as unknown as Page;
+  const mockContext = {
+    pages: () => [mockPage],
+    newPage: async () => mockPage,
+    on: () => {},
+  } as unknown as BrowserContext;
+  const mockBrowser = {
+    close: async () => {
+      // Simulate Playwright's browser.close() calling transport.close() with no arguments.
+      transport.close();
+    },
+  } as unknown as Browser;
+
+  return new ExecutorSession({
+    browser: mockBrowser,
+    context: mockContext,
+    page: mockPage,
+    artifactsDir,
+    closeHook: async (closeOptions?: ExecutorSessionCloseOptions) => {
+      const closeCode =
+        closeOptions?.closeCode ??
+        (closeOptions?.abnormal === true ? WS_CLOSE_ABNORMAL_SESSION : WS_CLOSE_NORMAL);
+      const closeReason = closeOptions?.reason ?? "session closed";
+      if (closeCode !== WS_CLOSE_NORMAL) {
+        transport.close(closeReason, closeCode);
+        await transport.waitForCloseFlush();
+        await mockBrowser.close().catch(() => {});
+        return;
+      }
+      transport.setPendingClose(closeCode, closeReason);
+      try {
+        await mockBrowser.close();
+      } finally {
+        transport.close(closeReason, closeCode);
+        await transport.waitForCloseFlush();
+      }
+    },
+  });
+}
+
+describe("RFC 6455 close status codes, ExecutorSession.close & CLI lifecycle cleanup", () => {
+  const testSessionPathId = "a".repeat(32);
+
+  test("default transport.close('done') sends masked 0x8 frame with big-endian 1000 + 'done'", async () => {
+    const server = await startMockUnixWsServer();
+    try {
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: server.socketPath,
+        requestPath: `/session/${testSessionPathId}`,
+      });
+      await transport.connect(5_000);
+      transport.close("done");
+      await transport.waitForCloseFlush();
+
+      const frame = await server.waitForCloseFrame();
+      expect(frame.fin).toBe(true);
+      expect(frame.masked).toBe(true);
+      expect(frame.code).toBe(WS_CLOSE_NORMAL);
+      expect(frame.code).toBe(1000);
+      expect(frame.reason).toBe("done");
+      expect(frame.payload).toEqual(
+        Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from("done")]),
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("transport.close() with no arguments still sends explicit 2-byte big-endian 1000 payload", async () => {
+    const server = await startMockUnixWsServer();
+    try {
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: server.socketPath,
+        requestPath: `/session/${testSessionPathId}`,
+      });
+      await transport.connect(5_000);
+      transport.close();
+      await transport.waitForCloseFlush();
+
+      const frame = await server.waitForCloseFrame();
+      expect(frame.masked).toBe(true);
+      expect(frame.code).toBe(1000);
+      expect(frame.reason).toBe("");
+      expect(frame.payload).toEqual(Buffer.from([0x03, 0xe8]));
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("transport.close('aborted', WS_CLOSE_ABNORMAL_SESSION) sends masked 0x8 frame with big-endian 4000 + 'aborted'", async () => {
+    const server = await startMockUnixWsServer();
+    try {
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: server.socketPath,
+        requestPath: `/session/${testSessionPathId}`,
+      });
+      await transport.connect(5_000);
+      transport.close("aborted", WS_CLOSE_ABNORMAL_SESSION);
+      await transport.waitForCloseFlush();
+
+      const frame = await server.waitForCloseFrame();
+      expect(frame.fin).toBe(true);
+      expect(frame.masked).toBe(true);
+      expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+      expect(frame.code).toBe(4000);
+      expect(frame.reason).toBe("aborted");
+      expect(frame.payload).toEqual(
+        Buffer.concat([Buffer.from([0x0f, 0xa0]), Buffer.from("aborted")]),
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("truncates long ASCII and multi-byte UTF-8 close reasons safely to <= 125 total payload bytes", async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly input: string;
+      readonly expectedReason: string;
+      readonly expectedTotalBytes: number;
+    }[] = [
+      {
+        label: "ASCII > 123 bytes",
+        input: "a".repeat(200),
+        expectedReason: "a".repeat(123),
+        expectedTotalBytes: 125,
+      },
+      {
+        label: "2-byte UTF-8 straddling byte 123",
+        input: `${"a".repeat(122)}é-tail`,
+        expectedReason: "a".repeat(122),
+        expectedTotalBytes: 124,
+      },
+      {
+        label: "3-byte UTF-8 repeated",
+        input: "中".repeat(50),
+        expectedReason: "中".repeat(41),
+        expectedTotalBytes: 125,
+      },
+      {
+        label: "4-byte emoji straddling byte 123",
+        input: `${"a".repeat(121)}🚀tail`,
+        expectedReason: "a".repeat(121),
+        expectedTotalBytes: 123,
+      },
+      {
+        label: "4-byte emoji repeated",
+        input: "🚀".repeat(40),
+        expectedReason: "🚀".repeat(30),
+        expectedTotalBytes: 122,
+      },
+    ];
+
+    for (const tc of cases) {
+      const server = await startMockUnixWsServer();
+      try {
+        const transport = new UnixCdpWebSocketTransport({
+          socketPath: server.socketPath,
+          requestPath: `/session/${testSessionPathId}`,
+        });
+        await transport.connect(5_000);
+        transport.close(tc.input, WS_CLOSE_ABNORMAL_SESSION);
+        await transport.waitForCloseFlush();
+
+        const frame = await server.waitForCloseFrame();
+        expect(frame.masked).toBe(true);
+        expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+        expect(frame.payload.length).toBeLessThanOrEqual(125);
+        expect(frame.payload.length).toBe(tc.expectedTotalBytes);
+        expect(frame.reasonBytes.length).toBeLessThanOrEqual(123);
+        expect(frame.reason).toBe(tc.expectedReason);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  test("malformed JSON from server causes transport to close with code 4000", async () => {
+    const server = await startMockUnixWsServer({
+      onUpgrade: (socket) => {
+        socket.write(encodeServerWsFrame(0x1, Buffer.from("{malformed-json", "utf8")));
+      },
+    });
+    try {
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: server.socketPath,
+        requestPath: `/session/${testSessionPathId}`,
+      });
+      await transport.connect(5_000);
+
+      const frame = await server.waitForCloseFrame();
+      await transport.waitForCloseFlush();
+      expect(frame.masked).toBe(true);
+      expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+      expect(frame.reason).toContain("malformed JSON");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("oversized frame header from server causes transport to close with code 4000", async () => {
+    const oversizedHeader = Buffer.alloc(10);
+    oversizedHeader[0] = 0x81; // FIN + text frame
+    oversizedHeader[1] = 127; // 64-bit extended payload length
+    oversizedHeader.writeBigUInt64BE(BigInt(64 * 1024 * 1024 + 1), 2);
+
+    const server = await startMockUnixWsServer({
+      onUpgrade: (socket) => {
+        socket.write(oversizedHeader);
+      },
+    });
+    try {
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: server.socketPath,
+        requestPath: `/session/${testSessionPathId}`,
+      });
+      await transport.connect(5_000);
+
+      const frame = await server.waitForCloseFrame();
+      await transport.waitForCloseFlush();
+      expect(frame.masked).toBe(true);
+      expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+      expect(frame.reason).toContain("exceeds size limit");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("connectSessionOverUnixSocket delivers close code 4000 on abnormal close and defaults to 1000 on plain close()", async () => {
+    const abnormalServer = await startMockUnixWsServer({
+      onTextMessage: handleMinimalCdpHandshakeMessage,
+    });
+    const normalServer = await startMockUnixWsServer({
+      onTextMessage: handleMinimalCdpHandshakeMessage,
+    });
+    try {
+      const abnormalSession = await connectSessionOverUnixSocket({
+        socketPath: abnormalServer.socketPath,
+        sessionToken: testSessionPathId,
+        artifactsDir: join(abnormalServer.dir, "artifacts"),
+        timeoutMs: 5_000,
+      });
+      await abnormalSession.close({ abnormal: true, reason: "signal" });
+
+      const abnormalFrame = await abnormalServer.waitForCloseFrame();
+      expect(abnormalFrame.masked).toBe(true);
+      expect(abnormalFrame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+      expect(abnormalFrame.reason).toBe("signal");
+      expect(abnormalServer.closeFrames).toHaveLength(1);
+
+      const normalSession = await connectSessionOverUnixSocket({
+        socketPath: normalServer.socketPath,
+        sessionToken: testSessionPathId,
+        artifactsDir: join(normalServer.dir, "artifacts"),
+        timeoutMs: 5_000,
+      });
+      await normalSession.close();
+
+      const normalFrame = await normalServer.waitForCloseFrame();
+      expect(normalFrame.masked).toBe(true);
+      expect(normalFrame.code).toBe(WS_CLOSE_NORMAL);
+      expect(normalFrame.reason).toBe("session closed");
+      expect(normalServer.closeFrames).toHaveLength(1);
+    } finally {
+      await abnormalServer.close();
+      await normalServer.close();
+    }
+  });
+
+  test("runCliMain defaults to close code 4000 on normal EOF, honors --keep-session and OXI_BROWSER_USE_KEEP_SESSION=1 with 1000, and cleans up signal listeners", async () => {
+    const scenarios: readonly {
+      readonly label: string;
+      readonly argv: readonly string[];
+      readonly env: Readonly<Record<string, string | undefined>>;
+      readonly expectedCode: number;
+      readonly expectedReason: string;
+    }[] = [
+      {
+        label: "default EOF auto-cleanup",
+        argv: [],
+        env: {},
+        expectedCode: WS_CLOSE_ABNORMAL_SESSION,
+        expectedReason: "executor_exit",
+      },
+      {
+        label: "explicit --keep-session flag",
+        argv: ["--keep-session"],
+        env: {},
+        expectedCode: WS_CLOSE_NORMAL,
+        expectedReason: "session_kept",
+      },
+      {
+        label: "explicit OXI_BROWSER_USE_KEEP_SESSION=1 env",
+        argv: [],
+        env: { OXI_BROWSER_USE_KEEP_SESSION: "1" },
+        expectedCode: WS_CLOSE_NORMAL,
+        expectedReason: "session_kept",
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const server = await startMockUnixWsServer();
+      const signals = new EventEmitter();
+      const input = new PassThrough();
+      const output = new PassThrough();
+      try {
+        const artifactsDir = join(server.dir, "artifacts");
+        input.end(`${JSON.stringify({ shutdown: true })}\n`);
+        const exitCode = await runCliMain({
+          argv: [
+            "--cdp-socket",
+            server.socketPath,
+            "--session-token",
+            testSessionPathId,
+            "--artifacts-dir",
+            artifactsDir,
+            ...sc.argv,
+          ],
+          env: sc.env,
+          stdin: input,
+          stdout: output,
+          signalTarget: signals,
+          connectUnixSocket: async (opts) => {
+            const transport = new UnixCdpWebSocketTransport({
+              socketPath: opts.socketPath,
+              requestPath: `/session/${opts.sessionToken}`,
+            });
+            await transport.connect(5_000);
+            return createTransportBackedSession(transport, opts.artifactsDir);
+          },
+        });
+
+        expect(exitCode).toBe(0);
+        const frame = await server.waitForCloseFrame();
+        expect(frame.code).toBe(sc.expectedCode);
+        expect(frame.reason).toBe(sc.expectedReason);
+        expect(signals.listenerCount("SIGINT")).toBe(0);
+        expect(signals.listenerCount("SIGTERM")).toBe(0);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  test("runCliMain closes session with code 4000 on runNdjsonLoop exception even with --keep-session", async () => {
+    const server = await startMockUnixWsServer();
+    const signals = new EventEmitter();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    try {
+      const artifactsDir = join(server.dir, "artifacts");
+      await expect(
+        runCliMain({
+          argv: [
+            "--cdp-socket",
+            server.socketPath,
+            "--session-token",
+            testSessionPathId,
+            "--artifacts-dir",
+            artifactsDir,
+            "--keep-session",
+          ],
+          env: {},
+          stdin: input,
+          stdout: output,
+          signalTarget: signals,
+          connectUnixSocket: async (opts) => {
+            const transport = new UnixCdpWebSocketTransport({
+              socketPath: opts.socketPath,
+              requestPath: `/session/${opts.sessionToken}`,
+            });
+            await transport.connect(5_000);
+            return createTransportBackedSession(transport, opts.artifactsDir);
+          },
+          runLoop: async () => {
+            throw new Error("simulated loop failure");
+          },
+        }),
+      ).rejects.toThrow("simulated loop failure");
+
+      const frame = await server.waitForCloseFrame();
+      expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+      expect(frame.reason).toBe("executor_error");
+      expect(signals.listenerCount("SIGINT")).toBe(0);
+      expect(signals.listenerCount("SIGTERM")).toBe(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("runCliMain aborts active execution, emits close code 4000, and returns 130/143 on SIGINT/SIGTERM", async () => {
+    const signalCases: readonly {
+      readonly signal: "SIGINT" | "SIGTERM";
+      readonly expectedExit: number;
+    }[] = [
+      { signal: "SIGINT", expectedExit: 130 },
+      { signal: "SIGTERM", expectedExit: 143 },
+    ];
+
+    for (const tc of signalCases) {
+      const server = await startMockUnixWsServer();
+      const signals = new EventEmitter();
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let observedSignalAborted = false;
+      try {
+        const artifactsDir = join(server.dir, "artifacts");
+        const holder: { session: ExecutorSession | null } = { session: null };
+        const mainPromise = runCliMain({
+          argv: [
+            "--cdp-socket",
+            server.socketPath,
+            "--session-token",
+            testSessionPathId,
+            "--artifacts-dir",
+            artifactsDir,
+            "--keep-session",
+          ],
+          env: {},
+          stdin: input,
+          stdout: output,
+          signalTarget: signals,
+          connectUnixSocket: async (opts) => {
+            const transport = new UnixCdpWebSocketTransport({
+              socketPath: opts.socketPath,
+              requestPath: `/session/${opts.sessionToken}`,
+            });
+            await transport.connect(5_000);
+            holder.session = createTransportBackedSession(transport, opts.artifactsDir);
+            return holder.session;
+          },
+        });
+
+        // Wait for the ready banner so the loop and signal listeners are active.
+        await new Promise<void>((resolve) => {
+          output.once("data", () => resolve());
+        });
+        expect(signals.listenerCount("SIGINT")).toBe(1);
+        expect(signals.listenerCount("SIGTERM")).toBe(1);
+
+        // Start a long-running execution that records abort state onto persistent session.state.
+        input.write(
+          `${JSON.stringify({
+            id: "hang-on-signal",
+            timeout_ms: 10_000,
+            code: `
+              state.started = true;
+              signal.addEventListener("abort", () => { state.abortedBySignal = true; }, { once: true });
+              await new Promise((resolve) => setTimeout(resolve, 10_000));
+              return "unreachable";
+            `,
+          })}\n`,
+        );
+
+        // Wait until the snippet has entered execution before sending the signal.
+        const deadline = Date.now() + 3_000;
+        while (holder.session?.state.started !== true && Date.now() < deadline) {
+          await Bun.sleep(10);
+        }
+        expect(holder.session?.state.started).toBe(true);
+
+        signals.emit(tc.signal);
+        const exitCode = await mainPromise;
+        observedSignalAborted = holder.session?.state.abortedBySignal === true;
+
+        expect(exitCode).toBe(tc.expectedExit);
+        expect(observedSignalAborted).toBe(true);
+        const frame = await server.waitForCloseFrame();
+        expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+        expect(frame.reason).toBe("signal");
+        expect(signals.listenerCount("SIGINT")).toBe(0);
+        expect(signals.listenerCount("SIGTERM")).toBe(0);
+      } finally {
+        input.end();
+        await server.close();
+      }
+    }
+  });
+
+  test("CLI subprocess delivers close code 4000 on default EOF and SIGINT/SIGTERM, and 1000 with --keep-session", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const cliEntry = join(import.meta.dir, "index.ts");
+    const cases: readonly {
+      readonly label: string;
+      readonly extraArgs: readonly string[];
+      readonly trigger: "eof" | "SIGINT" | "SIGTERM";
+      readonly expectedExit: number;
+      readonly expectedCode: number;
+      readonly expectedReason: string;
+    }[] = [
+      {
+        label: "default EOF",
+        extraArgs: [],
+        trigger: "eof",
+        expectedExit: 0,
+        expectedCode: WS_CLOSE_ABNORMAL_SESSION,
+        expectedReason: "executor_exit",
+      },
+      {
+        label: "--keep-session EOF",
+        extraArgs: ["--keep-session"],
+        trigger: "eof",
+        expectedExit: 0,
+        expectedCode: WS_CLOSE_NORMAL,
+        expectedReason: "session_kept",
+      },
+      {
+        label: "real SIGINT",
+        extraArgs: ["--keep-session"],
+        trigger: "SIGINT",
+        expectedExit: 130,
+        expectedCode: WS_CLOSE_ABNORMAL_SESSION,
+        expectedReason: "signal",
+      },
+      {
+        label: "real SIGTERM",
+        extraArgs: ["--keep-session"],
+        trigger: "SIGTERM",
+        expectedExit: 143,
+        expectedCode: WS_CLOSE_ABNORMAL_SESSION,
+        expectedReason: "signal",
+      },
+    ];
+
+    for (const tc of cases) {
+      const server = await startMockUnixWsServer({
+        onTextMessage: handleMinimalCdpHandshakeMessage,
+      });
+      try {
+        const proc = Bun.spawn(
+          [
+            process.execPath,
+            "run",
+            cliEntry,
+            "--cdp-socket",
+            server.socketPath,
+            "--session-token",
+            testSessionPathId,
+            "--artifacts-dir",
+            join(server.dir, "artifacts"),
+            ...tc.extraArgs,
+          ],
+          {
+            stdin: "pipe",
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+
+        // Wait for the ready NDJSON line so the CLI has connected and installed signal handlers.
+        const reader = proc.stdout.getReader();
+        let readyBuf = "";
+        while (!readyBuf.includes("\n")) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          readyBuf += new TextDecoder().decode(value);
+        }
+        reader.releaseLock();
+        expect(readyBuf).toContain('"ready":true');
+
+        if (tc.trigger === "eof") {
+          proc.stdin.end();
+        } else {
+          proc.kill(tc.trigger);
+        }
+
+        const exitCode = await proc.exited;
+        const frame = await server.waitForCloseFrame();
+        expect(exitCode).toBe(tc.expectedExit);
+        expect(frame.masked).toBe(true);
+        expect(frame.code).toBe(tc.expectedCode);
+        expect(frame.reason).toBe(tc.expectedReason);
+      } finally {
+        await server.close();
+      }
     }
   });
 });

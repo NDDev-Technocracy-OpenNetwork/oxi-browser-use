@@ -26,8 +26,31 @@ import {
 
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+const MAX_WS_CLOSE_REASON_BYTES = 123;
+const WS_CLOSE_FLUSH_TIMEOUT_MS = 250;
 const DEFAULT_LOG_CAPACITY = 500;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+
+/** RFC 6455 normal closure status code (`1000`): daemon preserves the session for reuse. */
+export const WS_CLOSE_NORMAL = 1000;
+
+/**
+ * RFC 6455 application-defined abnormal session closure status code (`4000`):
+ * maps to `RelayEnd::Cancelled` in the daemon, triggering immediate verified tab cleanup.
+ */
+export const WS_CLOSE_ABNORMAL_SESSION = 4000;
+
+export interface ExecutorSessionCloseOptions {
+  /**
+   * When `true`, emit `WS_CLOSE_ABNORMAL_SESSION` (`4000`) on the underlying CDP WebSocket
+   * transport so the daemon observes `RelayEnd::Cancelled` and immediately closes agent tabs.
+   */
+  readonly abnormal?: boolean;
+  /** Optional explicit RFC 6455 close status code (overrides `abnormal` when provided). */
+  readonly closeCode?: number;
+  /** Optional UTF-8 close reason (safely truncated to <= 123 bytes per RFC 6455 section 5.5). */
+  readonly reason?: string;
+}
 
 export type SupportedSandboxChannel = "chrome-beta" | "chrome" | "chromium" | "msedge";
 
@@ -159,6 +182,55 @@ function parseHttpUpgradeResponse(headerText: string, expectedAccept: string): v
   }
 }
 
+function isValidWireCloseCode(code: number): boolean {
+  return (
+    Number.isInteger(code) &&
+    code >= 1000 &&
+    code <= 4999 &&
+    code !== 1004 &&
+    code !== 1005 &&
+    code !== 1006 &&
+    code !== 1015
+  );
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): Buffer {
+  if (maxBytes <= 0 || input.length === 0) {
+    return Buffer.alloc(0);
+  }
+  const full = Buffer.from(input, "utf8");
+  if (full.length <= maxBytes) {
+    return full;
+  }
+  // Walk back past UTF-8 continuation bytes (0b10xxxxxx) so multi-byte characters are never split.
+  let end = maxBytes;
+  while (end > 0 && ((full[end] ?? 0) & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return full.subarray(0, end);
+}
+
+function encodeCloseFramePayload(closeCode: number, reason?: string): Buffer {
+  const effectiveCode = isValidWireCloseCode(closeCode) ? closeCode : WS_CLOSE_ABNORMAL_SESSION;
+  const reasonBytes =
+    reason !== undefined && reason.length > 0
+      ? truncateUtf8Bytes(scrubSensitiveText(reason), MAX_WS_CLOSE_REASON_BYTES)
+      : Buffer.alloc(0);
+  const payload = Buffer.allocUnsafe(2 + reasonBytes.length);
+  payload.writeUInt16BE(effectiveCode, 0);
+  if (reasonBytes.length > 0) {
+    reasonBytes.copy(payload, 2);
+  }
+  return payload;
+}
+
+function resolveSessionCloseCode(options?: ExecutorSessionCloseOptions): number {
+  if (options?.closeCode !== undefined) {
+    return options.closeCode;
+  }
+  return options?.abnormal === true ? WS_CLOSE_ABNORMAL_SESSION : WS_CLOSE_NORMAL;
+}
+
 function encodeClientWebSocketFrame(opcode: number, payload: Buffer): Buffer {
   const maskKey = randomBytes(4);
   const len = payload.length;
@@ -209,6 +281,9 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
   private fragmentedOpcode: number | null = null;
   private readonly pendingOutbound: object[] = [];
   private expectedAccept = "";
+  private pendingCloseCode: number | undefined;
+  private pendingCloseReason: string | undefined;
+  private closeFlushPromise: Promise<void> = Promise.resolve();
 
   onmessage?: (message: object) => void;
   onclose?: (reason?: string) => void;
@@ -216,6 +291,22 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
   constructor(options: { readonly socketPath: string; readonly requestPath: string }) {
     this.socketPath = options.socketPath;
     this.requestPath = options.requestPath;
+  }
+
+  /**
+   * Configure the default status code and reason used when `close()` is called without arguments
+   * (for example by Playwright's `browser.close()`).
+   */
+  setPendingClose(closeCode: number, reason?: string): void {
+    this.pendingCloseCode = closeCode;
+    this.pendingCloseReason = reason;
+  }
+
+  /**
+   * Wait for any outbound WebSocket close frame written during `close()` to flush to the socket.
+   */
+  async waitForCloseFlush(): Promise<void> {
+    await this.closeFlushPromise;
   }
 
   /**
@@ -233,7 +324,7 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          this.close("CDP Unix socket handshake timed out");
+          this.close("CDP Unix socket handshake timed out", WS_CLOSE_ABNORMAL_SESSION);
           rejectConnect(new Error(`CDP Unix socket handshake timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
@@ -250,7 +341,7 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          this.close(err.message);
+          this.close(err.message, WS_CLOSE_ABNORMAL_SESSION);
           rejectConnect(err);
         }
       };
@@ -329,25 +420,52 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
     this.socket.write(encodeClientWebSocketFrame(0x1, payload));
   }
 
-  close(reason?: string): void {
+  close(reason?: string, closeCode?: number): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
     const sock = this.socket;
     this.socket = null;
+    const effectiveCode = closeCode ?? this.pendingCloseCode ?? WS_CLOSE_NORMAL;
+    const effectiveReason = reason ?? this.pendingCloseReason;
     if (sock !== null && !sock.destroyed) {
       if (this.upgraded) {
-        try {
-          sock.write(encodeClientWebSocketFrame(0x8, Buffer.alloc(0)));
-        } catch {
-          // Best-effort WebSocket close frame.
-        }
+        this.closeFlushPromise = new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = (): void => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (!sock.destroyed) {
+              sock.destroy();
+            }
+            resolve();
+          };
+          const timer = setTimeout(finish, WS_CLOSE_FLUSH_TIMEOUT_MS);
+          timer.unref();
+          sock.once("error", finish);
+          sock.once("close", finish);
+          try {
+            const payload = encodeCloseFramePayload(effectiveCode, effectiveReason);
+            sock.write(encodeClientWebSocketFrame(0x8, payload));
+            sock.end(finish);
+            sock.unref();
+          } catch {
+            finish();
+          }
+        });
+      } else {
+        sock.end();
+        sock.destroy();
+        this.closeFlushPromise = Promise.resolve();
       }
-      sock.end();
-      sock.destroy();
+    } else {
+      this.closeFlushPromise = Promise.resolve();
     }
-    this.onclose?.(reason);
+    this.onclose?.(effectiveReason);
   }
 
   private flushPendingOutbound(): void {
@@ -394,7 +512,7 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
         }
         const bigLen = this.receiveBuffer.readBigUInt64BE(2);
         if (bigLen > BigInt(MAX_WS_MESSAGE_BYTES)) {
-          this.close("CDP WebSocket frame exceeds size limit");
+          this.close("CDP WebSocket frame exceeds size limit", WS_CLOSE_ABNORMAL_SESSION);
           return;
         }
         payloadLength = Number(bigLen);
@@ -402,7 +520,7 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
       }
 
       if (payloadLength > MAX_WS_MESSAGE_BYTES) {
-        this.close("CDP WebSocket frame exceeds size limit");
+        this.close("CDP WebSocket frame exceeds size limit", WS_CLOSE_ABNORMAL_SESSION);
         return;
       }
 
@@ -442,8 +560,16 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
       return;
     }
     if (opcode === 0x8) {
-      // Close
-      this.close("peer sent WebSocket close frame");
+      // Close: echo a valid peer close status code, default to 1000 for empty close frames,
+      // and report abnormal closure if the peer sent a malformed 1-byte or invalid status payload.
+      let echoCode = WS_CLOSE_NORMAL;
+      if (payload.length === 1) {
+        echoCode = WS_CLOSE_ABNORMAL_SESSION;
+      } else if (payload.length >= 2) {
+        const peerCode = payload.readUInt16BE(0);
+        echoCode = isValidWireCloseCode(peerCode) ? peerCode : WS_CLOSE_ABNORMAL_SESSION;
+      }
+      this.close("peer sent WebSocket close frame", echoCode);
       return;
     }
 
@@ -461,7 +587,10 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
       this.fragmentedChunks.push(payload);
       const total = this.fragmentedChunks.reduce((acc, part) => acc + part.length, 0);
       if (total > MAX_WS_MESSAGE_BYTES) {
-        this.close("fragmented CDP WebSocket message exceeds size limit");
+        this.close(
+          "fragmented CDP WebSocket message exceeds size limit",
+          WS_CLOSE_ABNORMAL_SESSION,
+        );
         return;
       }
       if (fin) {
@@ -484,7 +613,7 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
         this.onmessage?.(parsed);
       }
     } catch {
-      this.close("malformed JSON payload received on CDP WebSocket");
+      this.close("malformed JSON payload received on CDP WebSocket", WS_CLOSE_ABNORMAL_SESSION);
     }
   }
 }
@@ -628,8 +757,11 @@ export class ExecutorSession {
   readonly bridge: SessionBridge;
   readonly cdpSessions = new WeakMap<Page, CDPSession>();
   private currentPage: Page | null;
-  private readonly closeHook: (() => Promise<void>) | undefined;
+  private readonly closeHook:
+    | ((options?: ExecutorSessionCloseOptions) => Promise<void>)
+    | undefined;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(options: {
     readonly browser: Browser;
@@ -637,7 +769,7 @@ export class ExecutorSession {
     readonly page: Page | null;
     readonly artifactsDir: string;
     readonly bridge?: SessionBridge;
-    readonly closeHook?: () => Promise<void>;
+    readonly closeHook?: (options?: ExecutorSessionCloseOptions) => Promise<void>;
   }) {
     this.browser = options.browser;
     this.context = options.context;
@@ -697,16 +829,20 @@ export class ExecutorSession {
     return this.closed;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
+  async close(options?: ExecutorSessionCloseOptions): Promise<void> {
+    if (this.closePromise !== null) {
+      await this.closePromise;
       return;
     }
     this.closed = true;
-    if (this.closeHook !== undefined) {
-      await this.closeHook();
-    } else {
-      await this.browser.close();
-    }
+    this.closePromise = (async () => {
+      if (this.closeHook !== undefined) {
+        await this.closeHook(options);
+      } else {
+        await this.browser.close();
+      }
+    })();
+    await this.closePromise;
   }
 }
 
@@ -736,11 +872,27 @@ export async function connectSessionOverUnixSocket(
     page: firstPage,
     artifactsDir: options.artifactsDir,
     ...(options.bridge !== undefined ? { bridge: options.bridge } : {}),
-    closeHook: async () => {
+    closeHook: async (closeOptions?: ExecutorSessionCloseOptions) => {
+      const closeCode = resolveSessionCloseCode(closeOptions);
+      const closeReason = closeOptions?.reason ?? "session closed";
+      if (closeCode !== WS_CLOSE_NORMAL) {
+        // Send the non-normal close code first so Playwright's browser.close() cannot emit
+        // a normal 1000 close frame ahead of it and the daemon triggers immediate cleanup.
+        transport.close(closeReason, closeCode);
+        await transport.waitForCloseFlush();
+        try {
+          await browser.close();
+        } catch {
+          // Best-effort Playwright teardown after transport termination.
+        }
+        return;
+      }
+      transport.setPendingClose(closeCode, closeReason);
       try {
         await browser.close();
       } finally {
-        transport.close("session closed");
+        transport.close(closeReason, closeCode);
+        await transport.waitForCloseFlush();
       }
     },
   };
