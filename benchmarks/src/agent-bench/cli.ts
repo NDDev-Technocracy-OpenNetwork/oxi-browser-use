@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve as resolvePath } from "node:path";
 import { launchArmBridge } from "./bridges.ts";
 import {
   buildAgentBenchComparisonReport,
@@ -54,6 +54,85 @@ function isBridgeArm(value: string): value is AgentBenchBridgeArm {
 
 function isBenchArm(value: string): value is AgentBenchArm {
   return (AGENT_BENCH_ARMS as readonly string[]).includes(value);
+}
+
+function resolveCanonicalPath(targetPath: string): string {
+  const abs = resolvePath(targetPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const trailing: string[] = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    trailing.unshift(basename(cursor));
+    cursor = parent;
+  }
+  try {
+    return join(realpathSync(cursor), ...trailing);
+  } catch {
+    return abs;
+  }
+}
+
+function isSameOrInsidePath(candidate: string, container: string): boolean {
+  const rel = relative(container, candidate);
+  return rel === "" || (!rel.startsWith("..") && rel !== ".." && !rel.startsWith("/"));
+}
+
+/**
+ * Verify strict filesystem isolation between an agent workspace and `ground-truth.json` (plus
+ * any configured private state directory). Returns an error message when violated, or `null`.
+ */
+export function validateGroundTruthIsolation(options: {
+  readonly workspaceDir: string;
+  readonly groundTruthPath?: string;
+  readonly privateStateDir?: string;
+}): string | null {
+  const wsReal = resolveCanonicalPath(options.workspaceDir);
+  const wsParent = dirname(wsReal);
+
+  if (options.privateStateDir !== undefined && options.privateStateDir.trim().length > 0) {
+    const privReal = resolveCanonicalPath(options.privateStateDir);
+    if (
+      privReal === wsReal ||
+      privReal === wsParent ||
+      isSameOrInsidePath(privReal, wsReal) ||
+      isSameOrInsidePath(wsReal, privReal)
+    ) {
+      return `private state directory (${privReal}) must be strictly isolated from agent workspace (${wsReal}) and its immediate parent (${wsParent})`;
+    }
+  }
+
+  if (options.groundTruthPath !== undefined && options.groundTruthPath.trim().length > 0) {
+    const gtReal = resolveCanonicalPath(options.groundTruthPath);
+    const gtDir = dirname(gtReal);
+    if (isSameOrInsidePath(gtReal, wsReal)) {
+      return `ground-truth.json (${gtReal}) must not reside inside agent workspace (${wsReal}); store it under a separate --private-state directory`;
+    }
+    if (gtDir === wsParent) {
+      return `ground-truth.json (${gtReal}) must not reside in the immediate parent directory (${wsParent}) of agent workspace (${wsReal}); store it under a separate --private-state directory`;
+    }
+  }
+
+  const wsGt = join(wsReal, "ground-truth.json");
+  if (existsSync(wsGt)) {
+    return `ground-truth.json (${wsGt}) found inside agent workspace (${wsReal}); move it to an isolated --private-state directory`;
+  }
+
+  const parentGt = join(wsParent, "ground-truth.json");
+  if (existsSync(parentGt)) {
+    return `ground-truth.json (${parentGt}) found in the immediate parent directory (${wsParent}) of agent workspace (${wsReal}); move it to an isolated --private-state directory`;
+  }
+
+  return null;
 }
 
 /**
@@ -225,14 +304,13 @@ export function buildToolGuideMarkdown(arm: AgentBenchArm, toolCmd: string): str
       "",
       "1. Inspect available helpers:",
       `   \`${toolCmd} --action tools\``,
-      "2. Execute a JavaScript snippet (put code in a temp `.js` file and pass `--code-file` to avoid shell quoting issues):",
+      "2. Execute a JavaScript snippet via `--code-file`:",
       `   \`${toolCmd} --action execute --code-file step.js\``,
       "",
       "## Key Tips",
       "- `page`, `context`, and `state` persist across calls.",
-      "- Use `await snapshot()`, `refToLocator(ref)`, `await getPageMarkdown()`, `await getLatestLogs()`, `await getCDPSession()`, and `await waitForPageLoad()`.",
-      '- For `T6`, set viewport `800x600` (`await page.setViewportSize({ width: 800, height: 600 })` plus CDP `Emulation.setDeviceMetricsOverride` for `deviceScaleFactor: 2`), scroll to `y=180`, and capture with `await screenshotWithAccessibilityLabels({ outputPath: "t6-visual.png" })` or `await captureCleanScreenshot({ outputPath: "t6-visual.png" })`.',
-      "- Any saved PNG appears in `savedImages[].path` in the JSON response — inspect that image file directly to read visual-only canvas text.",
+      "- Available helpers: `snapshot()`, `refToLocator(ref)`, `getPageMarkdown()`, `getCleanHTML()`, `captureCleanScreenshot({ outputPath })`, `screenshotWithAccessibilityLabels({ outputPath })`, `getLatestLogs()`, `waitForPageLoad()`, `getCDPSession()`.",
+      "- Screenshots saved into the artifacts directory are automatically returned in `savedImages[].path` in the JSON response for visual inspection.",
       "- Do NOT manually close tabs/popups before finishing `T10`.",
       "",
     ].join("\n");
@@ -273,7 +351,7 @@ export function buildToolGuideMarkdown(arm: AgentBenchArm, toolCmd: string): str
     `   \`${toolCmd} --action call_tool --name <tool_name> --args-file args.json\``,
     "",
     "## Key Tips",
-    "- Any image returned by an MCP screenshot tool is automatically saved to disk and listed in `savedImages[].path` in the JSON response — inspect that image file directly to read visual-only canvas content in `T6`.",
+    "- Any image returned by an MCP screenshot tool is automatically saved to disk and listed in `savedImages[].path` in the JSON response for visual inspection.",
     "- Do NOT manually close tabs/popups before finishing `T10`.",
     "",
   ].join("\n");
@@ -284,17 +362,27 @@ export interface PrepareWorkspaceOptions {
   readonly outDir: string;
   readonly primaryUrl: string;
   readonly toolCmd: string;
+  readonly privateStateDir?: string;
 }
 
 /**
  * Create a blind agent workspace containing `TASK.md`, `TOOL_GUIDE.md`, and `artifacts/`
- * with zero ground-truth leakage.
+ * with zero ground-truth leakage, refusing if `ground-truth.json` sits inside or directly
+ * above the workspace directory.
  */
 export function prepareAgentBenchWorkspace(options: PrepareWorkspaceOptions): {
   readonly taskPath: string;
   readonly toolGuidePath: string;
   readonly artifactsDir: string;
 } {
+  const isolationError = validateGroundTruthIsolation({
+    workspaceDir: options.outDir,
+    ...(options.privateStateDir !== undefined ? { privateStateDir: options.privateStateDir } : {}),
+  });
+  if (isolationError !== null) {
+    throw new Error(isolationError);
+  }
+
   mkdirSync(options.outDir, { recursive: true });
   const artifactsDir = join(options.outDir, "artifacts");
   mkdirSync(artifactsDir, { recursive: true });
@@ -333,9 +421,13 @@ function parseTelemetryNdjson(filePath: string): BridgeTelemetryEvent[] {
 
 async function runServeCommand(args: readonly string[]): Promise<number> {
   const seedRaw = readFlag(args, "--seed") ?? "202604";
-  const outStateDir = readFlag(args, "--out-state");
-  if (outStateDir === undefined || outStateDir.trim().length === 0) {
-    process.stderr.write("error: serve requires --out-state <dir>\n");
+  // Keep private state (`ground-truth.json`, `ledger.json`) in a dedicated host-isolated
+  // directory outside any agent workspace or workspace parent directory.
+  const privateStateDir = readFlag(args, "--private-state") ?? readFlag(args, "--out-state");
+  if (privateStateDir === undefined || privateStateDir.trim().length === 0) {
+    process.stderr.write(
+      "error: serve requires --private-state <dir> (or legacy --out-state <dir>)\n",
+    );
     return 2;
   }
   const seed = Number.parseInt(seedRaw, 10);
@@ -343,9 +435,13 @@ async function runServeCommand(args: readonly string[]): Promise<number> {
     process.stderr.write(`error: invalid --seed "${seedRaw}"\n`);
     return 2;
   }
+  const crossSiteHost = readFlag(args, "--cross-site-host");
 
-  mkdirSync(outStateDir, { recursive: true });
-  const handle = startAgentBenchServer({ seed });
+  mkdirSync(privateStateDir, { recursive: true, mode: 0o700 });
+  const handle = startAgentBenchServer({
+    seed,
+    ...(crossSiteHost !== undefined ? { crossSiteHost } : {}),
+  });
 
   const endpoints = {
     seed: handle.seed,
@@ -354,20 +450,20 @@ async function runServeCommand(args: readonly string[]): Promise<number> {
     adminUrl: handle.adminUrl,
     startedAt: new Date().toISOString(),
   };
-  writeFileSync(join(outStateDir, "endpoints.json"), `${JSON.stringify(endpoints, null, 2)}\n`);
+  writeFileSync(join(privateStateDir, "endpoints.json"), `${JSON.stringify(endpoints, null, 2)}\n`);
   writeFileSync(
-    join(outStateDir, "ground-truth.json"),
+    join(privateStateDir, "ground-truth.json"),
     `${JSON.stringify(handle.groundTruth, null, 2)}\n`,
     { mode: 0o600 },
   );
   writeFileSync(
-    join(outStateDir, "ORBIT_TASK.md"),
+    join(privateStateDir, "ORBIT_TASK.md"),
     buildBlindTaskMarkdown(handle.primaryUrl, true),
   );
 
   const dumpLedger = (): void => {
     writeFileSync(
-      join(outStateDir, "ledger.json"),
+      join(privateStateDir, "ledger.json"),
       `${JSON.stringify(handle.getLedgerSnapshot(), null, 2)}\n`,
       { mode: 0o600 },
     );
@@ -470,6 +566,7 @@ function runPrepareWorkspaceCommand(args: readonly string[]): number {
   }
   const outDir = readFlag(args, "--out");
   const primaryUrl = readFlag(args, "--primary-url");
+  const privateStateDir = readFlag(args, "--private-state") ?? readFlag(args, "--out-state");
   const toolCmd =
     readFlag(args, "--tool-cmd") ??
     "bun run benchmarks/src/agent-bench/client.ts --socket <socket>";
@@ -478,14 +575,56 @@ function runPrepareWorkspaceCommand(args: readonly string[]): number {
     return 2;
   }
 
-  const created = prepareAgentBenchWorkspace({ arm: armRaw, outDir, primaryUrl, toolCmd });
+  const isolationError = validateGroundTruthIsolation({
+    workspaceDir: outDir,
+    ...(privateStateDir !== undefined ? { privateStateDir } : {}),
+  });
+  if (isolationError !== null) {
+    process.stderr.write(`error: ${isolationError}\n`);
+    return 2;
+  }
+
+  const created = prepareAgentBenchWorkspace({
+    arm: armRaw,
+    outDir,
+    primaryUrl,
+    toolCmd,
+    ...(privateStateDir !== undefined ? { privateStateDir } : {}),
+  });
   process.stdout.write(`${JSON.stringify(created, null, 2)}\n`);
   return 0;
 }
 
+function parseScopedFlags(values: readonly string[]): {
+  readonly defaultValue?: string;
+  readonly byArm: Map<AgentBenchArm, string>;
+} {
+  let defaultValue: string | undefined;
+  const byArm = new Map<AgentBenchArm, string>();
+  for (const entry of values) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) {
+      const lhs = entry.slice(0, eq).trim();
+      const rhs = entry.slice(eq + 1).trim();
+      if (isBenchArm(lhs) && rhs.length > 0) {
+        byArm.set(lhs, rhs);
+        continue;
+      }
+    }
+    if (entry.trim().length > 0) {
+      defaultValue = entry.trim();
+    }
+  }
+  return { ...(defaultValue !== undefined ? { defaultValue } : {}), byArm };
+}
+
 function runGradeCommand(args: readonly string[]): number {
-  const defaultGtPath = readFlag(args, "--ground-truth");
-  const defaultLedgerPath = readFlag(args, "--ledger");
+  const privateStateSpecs = parseScopedFlags([
+    ...readAllFlags(args, "--out-state"),
+    ...readAllFlags(args, "--private-state"),
+  ]);
+  const gtSpecs = parseScopedFlags(readAllFlags(args, "--ground-truth"));
+  const ledgerSpecs = parseScopedFlags(readAllFlags(args, "--ledger"));
   const outJsonPath = readFlag(args, "--out-json");
   const outMdPath = readFlag(args, "--out-md");
   const armDirSpecs = readAllFlags(args, "--arm-dir");
@@ -495,6 +634,7 @@ function runGradeCommand(args: readonly string[]): number {
     return 2;
   }
 
+  const seenLedgers = new Map<string, string>();
   const armReports: ArmGradeReport[] = [];
   for (const spec of armDirSpecs) {
     const eq = spec.indexOf("=");
@@ -511,12 +651,39 @@ function runGradeCommand(args: readonly string[]): number {
       return 2;
     }
 
-    const gtPath = existsSync(join(armDir, "ground-truth.json"))
-      ? join(armDir, "ground-truth.json")
-      : defaultGtPath;
-    const ledgerPath = existsSync(join(armDir, "ledger.json"))
-      ? join(armDir, "ledger.json")
-      : defaultLedgerPath;
+    const nestedWorkspaceDir = join(armDir, "workspace");
+    const nestedAnswersPath = join(nestedWorkspaceDir, "answers.json");
+    const directAnswersPath = join(armDir, "answers.json");
+    const usesNestedWorkspace =
+      existsSync(nestedAnswersPath) ||
+      (!existsSync(directAnswersPath) && existsSync(nestedWorkspaceDir));
+    const agentWorkspaceDir = usesNestedWorkspace ? nestedWorkspaceDir : armDir;
+    const answersPath = usesNestedWorkspace ? nestedAnswersPath : directAnswersPath;
+
+    const armPrivateStateDir = privateStateSpecs.byArm.get(armRaw);
+    const defaultPrivateStateDir = privateStateSpecs.defaultValue;
+
+    const gtPath =
+      armPrivateStateDir !== undefined
+        ? join(armPrivateStateDir, "ground-truth.json")
+        : gtSpecs.byArm.get(armRaw) !== undefined
+          ? gtSpecs.byArm.get(armRaw)
+          : existsSync(join(armDir, "ground-truth.json"))
+            ? join(armDir, "ground-truth.json")
+            : defaultPrivateStateDir !== undefined
+              ? join(defaultPrivateStateDir, "ground-truth.json")
+              : gtSpecs.defaultValue;
+
+    const ledgerPath =
+      armPrivateStateDir !== undefined
+        ? join(armPrivateStateDir, "ledger.json")
+        : ledgerSpecs.byArm.get(armRaw) !== undefined
+          ? ledgerSpecs.byArm.get(armRaw)
+          : existsSync(join(armDir, "ledger.json"))
+            ? join(armDir, "ledger.json")
+            : defaultPrivateStateDir !== undefined
+              ? join(defaultPrivateStateDir, "ledger.json")
+              : ledgerSpecs.defaultValue;
 
     if (gtPath === undefined || !existsSync(gtPath)) {
       process.stderr.write(`error: ground-truth.json not found for arm "${armRaw}"\n`);
@@ -527,9 +694,25 @@ function runGradeCommand(args: readonly string[]): number {
       return 2;
     }
 
-    const answersPath = existsSync(join(armDir, "answers.json"))
-      ? join(armDir, "answers.json")
-      : join(armDir, "workspace", "answers.json");
+    const isolationError = validateGroundTruthIsolation({
+      workspaceDir: agentWorkspaceDir,
+      groundTruthPath: gtPath,
+    });
+    if (isolationError !== null) {
+      process.stderr.write(`error: arm "${armRaw}": ${isolationError}\n`);
+      return 2;
+    }
+
+    const realLedgerPath = realpathSync(ledgerPath);
+    const sharedWithArm = seenLedgers.get(realLedgerPath);
+    if (sharedWithArm !== undefined) {
+      process.stderr.write(
+        `error: arms "${sharedWithArm}" and "${armRaw}" share the same ledger.json (${realLedgerPath}); each arm requires an isolated server run with its own ledger.json\n`,
+      );
+      return 2;
+    }
+    seenLedgers.set(realLedgerPath, armRaw);
+
     const answers: AgentBenchAnswers = existsSync(answersPath)
       ? parseJsonFile<AgentBenchAnswers>(answersPath)
       : {};
