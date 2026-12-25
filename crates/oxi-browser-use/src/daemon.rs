@@ -411,23 +411,21 @@ impl SessionEntry {
         lock(&self.login_barrier).blind_login_active
     }
 
-    fn is_cdp_event_blocked(&self, tab_id: i64) -> bool {
+    fn is_cdp_event_blocked(&self, _tab_id: i64) -> bool {
         let barrier = lock(&self.login_barrier);
-        barrier.blind_login_active || barrier.pending_login_handoff_tabs.contains(&tab_id)
+        barrier.blind_login_active || !barrier.pending_login_handoff_tabs.is_empty()
     }
 
-    fn cdp_barrier(&self, tab_id: Option<i64>) -> Option<Refusal> {
+    fn cdp_barrier(&self, _tab_id: Option<i64>) -> Option<Refusal> {
         let barrier = lock(&self.login_barrier);
         if barrier.blind_login_active {
             return Some(Refusal::UnauthorizedCaller {
                 reason: "session is in secret-isolated authorized login".to_owned(),
             });
         }
-        if let Some(tid) = tab_id
-            && barrier.pending_login_handoff_tabs.contains(&tid)
-        {
+        if !barrier.pending_login_handoff_tabs.is_empty() {
             return Some(Refusal::UnauthorizedCaller {
-                reason: "tab is awaiting owner login handoff".to_owned(),
+                reason: "session is awaiting owner login handoff".to_owned(),
             });
         }
         None
@@ -2467,5 +2465,104 @@ fn sanitize_detach_reason(raw: &str) -> String {
         "normal".to_owned()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxi_browser_use_contract::BrowserChannel;
+
+    fn test_session_entry() -> SessionEntry {
+        SessionEntry {
+            id: "s-barrier-test".to_owned(),
+            key: RegistrationKey {
+                browser: BrowserChannel::Chrome,
+                profile: "Default".to_owned(),
+                install_id: "inst-1".to_owned(),
+            },
+            label: "login-test".to_owned(),
+            caller: TaskIdentity {
+                caller_device: "local".to_owned(),
+                agent_id: "agent-1".to_owned(),
+                task_id: "task-1".to_owned(),
+                scoped_ci_task: false,
+            },
+            endpoint: Arc::new(CdpEndpoint::new("0123456789abcdef0123456789abcdef")),
+            socket: PathBuf::from("/tmp/unused-test-cdp.sock"),
+            ledger: Mutex::new(OwnedSession::new(
+                "s-barrier-test",
+                Generation::from_digest(&"a".repeat(64)),
+            )),
+            relay: Mutex::default(),
+            last_activity: Mutex::new(Instant::now()),
+            lifecycle: Mutex::default(),
+            permit: Mutex::default(),
+            stop: watch::Sender::new(false),
+            cleanup: tokio::sync::Mutex::default(),
+            borrowed: Mutex::default(),
+            detached: Mutex::default(),
+            login_barrier: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn pending_login_handoff_enforces_session_wide_cdp_and_event_barrier() {
+        let entry = test_session_entry();
+
+        // Initially unblocked for browser-level commands, primary tab, and sibling tabs.
+        assert!(entry.cdp_barrier(None).is_none());
+        assert!(entry.cdp_barrier(Some(101)).is_none());
+        assert!(entry.cdp_barrier(Some(202)).is_none());
+        assert!(!entry.is_cdp_event_blocked(101));
+        assert!(!entry.is_cdp_event_blocked(202));
+
+        // While blind login is active, all commands and events are blocked session-wide.
+        {
+            let guard = entry.begin_blind_login();
+            assert!(guard.is_ok());
+            assert!(matches!(
+                entry.cdp_barrier(None),
+                Some(Refusal::UnauthorizedCaller { .. })
+            ));
+            assert!(matches!(
+                entry.cdp_barrier(Some(202)),
+                Some(Refusal::UnauthorizedCaller { .. })
+            ));
+            assert!(entry.is_cdp_event_blocked(202));
+
+            // Transition into pending owner login handoff for tab 101 before dropping guard.
+            lock(&entry.login_barrier)
+                .pending_login_handoff_tabs
+                .insert(101);
+        }
+
+        // After blind login ends, pending_login_handoff_tabs MUST STILL block the ENTIRE session:
+        // browser-level commands (None -> Target.createTarget), the handoff tab (101), AND sibling tabs (202).
+        assert!(!entry.is_blind_login_active());
+        assert!(matches!(
+            entry.cdp_barrier(None),
+            Some(Refusal::UnauthorizedCaller { .. })
+        ));
+        assert!(matches!(
+            entry.cdp_barrier(Some(101)),
+            Some(Refusal::UnauthorizedCaller { .. })
+        ));
+        assert!(matches!(
+            entry.cdp_barrier(Some(202)),
+            Some(Refusal::UnauthorizedCaller { .. })
+        ));
+        assert!(entry.is_cdp_event_blocked(101));
+        assert!(entry.is_cdp_event_blocked(202));
+
+        // Clearing the last pending handoff tab lifts the session-wide barrier cleanly.
+        lock(&entry.login_barrier)
+            .pending_login_handoff_tabs
+            .remove(&101);
+        assert!(entry.cdp_barrier(None).is_none());
+        assert!(entry.cdp_barrier(Some(101)).is_none());
+        assert!(entry.cdp_barrier(Some(202)).is_none());
+        assert!(!entry.is_cdp_event_blocked(101));
+        assert!(!entry.is_cdp_event_blocked(202));
     }
 }

@@ -379,7 +379,13 @@ interface AuthFixtures {
   readonly multiPosts: { username: string; password: string }[];
   readonly onepagePosts: { username: string; password: string }[];
   readonly exfilBeacons: string[];
-  readonly consentClicks: { routine: number; material: number; ambiguous: number };
+  readonly consentClicks: {
+    routine: number;
+    material: number;
+    ambiguous: number;
+    overlay: number;
+    unmatched: number;
+  };
   stop(): Promise<void>;
 }
 
@@ -397,7 +403,8 @@ function startAuthFixtures(): AuthFixtures {
   const multiPosts: { username: string; password: string }[] = [];
   const onepagePosts: { username: string; password: string }[] = [];
   const exfilBeacons: string[] = [];
-  const consentClicks = { routine: 0, material: 0, ambiguous: 0 };
+  const consentClicks = { routine: 0, material: 0, ambiguous: 0, overlay: 0, unmatched: 0 };
+  let multiOriginRef = "";
 
   const soloServer = Bun.serve({
     hostname: "127.0.0.1",
@@ -518,8 +525,40 @@ document.getElementById("popup-form").addEventListener("submit", async (ev) => {
           consentClicks.material += 1;
         } else if (kind === "ambiguous") {
           consentClicks.ambiguous += 1;
+        } else if (kind === "overlay") {
+          consentClicks.overlay += 1;
+        } else if (kind === "unmatched") {
+          consentClicks.unmatched += 1;
         }
         return new Response("ok");
+      }
+      if (pathname === "/auth/consent-overlay") {
+        return authHtml(
+          "Overlay Consent",
+          `<section role="dialog" aria-label="Session confirmation" style="position:relative">
+  <h2>Session confirmation</h2>
+  <p>Keep this browser session active.</p>
+  <button id="overlay-continue" type="button" onclick="fetch('/auth/consent-clicked?kind=overlay',{method:'POST'})">Continue</button>
+  <div id="clickjack-cover" style="position:fixed;inset:0;opacity:0;z-index:9999"></div>
+</section>`,
+        );
+      }
+      if (pathname === "/dashboard/opaque-iframe") {
+        return authHtml(
+          "Opaque Iframe Dashboard",
+          `<h1>Workspace Dashboard</h1>
+<iframe src="${multiOriginRef}/auth/onepage" width="320" height="220"></iframe>`,
+        );
+      }
+      if (pathname === "/dashboard/inline-consent") {
+        return authHtml(
+          "Inline Unmatched Consent",
+          `<section>
+  <h2>Workspace Permission Request</h2>
+  <p>Approve external connector access to this workspace.</p>
+  <button type="button" onclick="fetch('/auth/consent-clicked?kind=unmatched',{method:'POST'})">Approve</button>
+</section>`,
+        );
       }
       if (pathname === "/auth/consent-material") {
         return authHtml(
@@ -637,6 +676,8 @@ document.getElementById("popup-form").addEventListener("submit", async (ev) => {
       return authHtml("Not Found", "<p>Unknown route</p>");
     },
   });
+
+  multiOriginRef = `http://127.0.0.1:${multiServer.port}`;
 
   const freshServer = Bun.serve({
     hostname: "127.0.0.1",
@@ -2163,7 +2204,8 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
 
       // 5. 1-page multi-account mismatch BEFORE 2-step (so Chrome's most-recently-added default is
       //    synth-alice, while account_hint requests synth-bob) -> fail-closed account_picker_required,
-      //    HandoffCard rendered, raw CDP blocked while handoff pending, 0 wrong-password POSTs!
+      //    HandoffCard rendered, raw CDP blocked SESSION-WIDE (handoff tab, sibling tab, AND
+      //    Target.createTarget) while handoff pending, 0 wrong-password POSTs!
       {
         const session = await stack.open(chrome, "login-mismatch");
         const [tabId = 0] = await stack.ownedTabs(session);
@@ -2178,6 +2220,24 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
             spy.events.find((ev) => ev.method === "Target.attachedToTarget"),
           );
           const sid = String((isObject(attached.params) ? attached.params.sessionId : "") ?? "");
+
+          // Open a sibling tab in the SAME session BEFORE login so we prove the session-wide barrier.
+          const createdSibling = await spy.send("Target.createTarget", {
+            url: `${auth.multiOrigin}/dashboard`,
+          });
+          expect(createdSibling.error).toBeUndefined();
+          const siblingAttach = await waitFor("sibling tab attach", () =>
+            spy.events.find(
+              (ev) =>
+                ev.method === "Target.attachedToTarget" &&
+                isObject(ev.params) &&
+                String(ev.params.sessionId ?? "") !== sid,
+            ),
+          );
+          const siblingSid = String(
+            (isObject(siblingAttach.params) ? siblingAttach.params.sessionId : "") ?? "",
+          );
+          expect(siblingSid.length).toBeGreaterThan(0);
 
           const mismatchStarted = performance.now();
           const mismatch = await stack.cli(
@@ -2214,11 +2274,28 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
           )) as number;
           expect(cardCount).toBe(1);
 
-          // Raw CDP remains blocked while handoff is pending!
+          // Raw CDP remains blocked SESSION-WIDE while handoff is pending:
+          // handoff tab, sibling tab, AND Target.createTarget are ALL refused!
+          const tabsBeforeBlockedCreate = (await stack.ownedTabs(session)).length;
           const blocked = await spy.send("Runtime.evaluate", { expression: "1 + 1" }, sid);
           expect(isObject(blocked.error) ? blocked.error.data : undefined).toBe(
             "unauthorized_caller",
           );
+          const blockedSibling = await spy.send(
+            "Page.navigate",
+            { url: `${auth.multiOrigin}/auth/onepage` },
+            siblingSid,
+          );
+          expect(isObject(blockedSibling.error) ? blockedSibling.error.data : undefined).toBe(
+            "unauthorized_caller",
+          );
+          const blockedCreate = await spy.send("Target.createTarget", {
+            url: `${auth.multiOrigin}/auth/onepage`,
+          });
+          expect(isObject(blockedCreate.error) ? blockedCreate.error.data : undefined).toBe(
+            "unauthorized_caller",
+          );
+          expect((await stack.ownedTabs(session)).length).toBe(tabsBeforeBlockedCreate);
         } finally {
           await spy.close().catch(() => undefined);
           const owned = await stack.ownedTabs(session);
@@ -2439,6 +2516,86 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
             consent_accepted: false,
           });
           expect(auth.consentClicks.ambiguous).toBe(0);
+
+          // 8c. Transparent (opacity: 0) clickjacking overlay covering granted consent button -> fail closed, 0 clicks!
+          const overlayStarted = performance.now();
+          const overlay = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            auth.soloOrigin,
+            "--login-url",
+            `${auth.soloOrigin}/auth/consent-overlay`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Overlay hit-test guard",
+            "--routine-consent-json",
+            benignGrant,
+            ...stack.targetArgs(chrome),
+          );
+          recordLogin("mocked_overlay_consent_blocked", "mocked_gate", overlayStarted);
+          expect(overlay).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "material_consent_required",
+            consent_accepted: false,
+          });
+          expect(auth.consentClicks.overlay).toBe(0);
+
+          // 8d. Unmatched inline permission prompt on authenticated_url_prefix -> fail closed, 0 clicks!
+          const inlineStarted = performance.now();
+          const inlineUnmatched = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            auth.soloOrigin,
+            "--login-url",
+            `${auth.soloOrigin}/dashboard/inline-consent`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Inline unmatched consent guard",
+            ...stack.targetArgs(chrome),
+          );
+          recordLogin("mocked_inline_unmatched_consent_blocked", "mocked_gate", inlineStarted);
+          expect(inlineUnmatched).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "material_consent_required",
+            consent_accepted: false,
+          });
+          expect(auth.consentClicks.unmatched).toBe(0);
+
+          // 8e. Cross-origin / opaque iframe embedded on authenticated_url_prefix -> fail closed!
+          const opaqueStarted = performance.now();
+          const opaqueIframe = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            auth.soloOrigin,
+            "--login-url",
+            `${auth.soloOrigin}/dashboard/opaque-iframe`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--timeout-ms",
+            "1500",
+            "--purpose",
+            "Opaque cross-origin iframe guard",
+            ...stack.targetArgs(chrome),
+          );
+          recordLogin("mocked_opaque_iframe_blocked", "mocked_gate", opaqueStarted);
+          expect(opaqueIframe).toMatchObject({
+            outcome: "owner_handoff_required",
+            autofill_used: false,
+          });
 
           // 9. Mocked MFA/OTP prompt -> fail closed user_presence_or_mfa_required + HandoffCard!
           const mfaStarted = performance.now();

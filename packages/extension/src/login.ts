@@ -78,9 +78,15 @@ export interface ConsentGateProbe {
   readonly buttons: readonly ConsentButtonProbe[];
 }
 
+export interface PostHandoffScope {
+  readonly canonicalOrigin: string;
+  readonly normalizedAuthPrefix: string;
+}
+
 export interface LoginPageProbe {
   readonly readyState: string;
   readonly anyPasswordInputCount: number;
+  readonly opaqueIframeCount: number;
   readonly visiblePassword: PasswordFieldProbe | null;
   readonly visibleUsername: UsernameFieldProbe | null;
   readonly submitButton: Point | null;
@@ -212,6 +218,159 @@ export function safeHandoffMessage(reason: AuthorizedLoginHandoffReason): string
 }
 
 /**
+ * Shared JS helper snippet for checking whether an `<iframe>` is same-origin and inspectable,
+ * or opaque / cross-origin / sandboxed.
+ */
+const SAME_ORIGIN_IFRAME_HELPER = `
+  const isSameOriginFrameDoc = (iframe, doc) => {
+    if (!doc || typeof doc.querySelectorAll !== "function") return false;
+    if (typeof iframe.hasAttribute === "function" && iframe.hasAttribute("sandbox")) {
+      const tokens = String(iframe.getAttribute("sandbox") || "")
+        .toLowerCase()
+        .split(/\\s+/);
+      if (!tokens.includes("allow-same-origin")) return false;
+    }
+    const topHref = String(document.location?.href || "");
+    const topOrigin = String(document.location?.origin || "");
+    const src = String(iframe.getAttribute?.("src") || "").trim();
+    if (
+      src !== "" &&
+      src.toLowerCase() !== "about:blank" &&
+      topOrigin &&
+      topOrigin !== "null" &&
+      typeof URL === "function"
+    ) {
+      try {
+        const parsedSrc = new URL(src, topHref || topOrigin);
+        if (parsedSrc.origin !== topOrigin) return false;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const frameOrigin = String(doc.location?.origin || "");
+      const frameHref = String(doc.location?.href || "");
+      const isBlank = frameHref === "about:blank" || frameHref === "about:srcdoc";
+      if (
+        topOrigin &&
+        topOrigin !== "null" &&
+        frameOrigin &&
+        !isBlank &&
+        frameOrigin !== topOrigin
+      ) {
+        return false;
+      }
+      void doc.readyState;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+`;
+
+/**
+ * Shared JS helper snippet for deep `elementFromPoint` hit-testing across open `shadowRoot`s
+ * and same-origin iframes only, stopping immediately at any cross-origin/opaque iframe or
+ * zero-opacity element/ancestor.
+ */
+const DEEP_HIT_TEST_HELPER = `
+  const isZeroOpacity = (el) => {
+    const style = el?.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    if (!style) return false;
+    const op = Number.parseFloat(style.opacity);
+    return style.opacity === "0" || (Number.isFinite(op) && op === 0);
+  };
+  const hasZeroOpacityInChain = (el) => {
+    let cur = el;
+    for (let i = 0; i < 64 && cur; i += 1) {
+      if (cur.nodeType === 1 || typeof cur.getBoundingClientRect === "function") {
+        if (isZeroOpacity(cur)) return true;
+      }
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else if (cur.parentNode && cur.parentNode.host) {
+        cur = cur.parentNode.host;
+      } else {
+        break;
+      }
+    }
+    return false;
+  };
+  const isSameOrContained = (container, node) => {
+    let cur = node;
+    for (let i = 0; i < 64 && cur; i += 1) {
+      if (cur === container) return true;
+      if (typeof container.contains === "function" && container.contains(cur)) return true;
+      if (cur.parentNode) {
+        cur = cur.parentNode;
+      } else if (cur.host) {
+        cur = cur.host;
+      } else {
+        break;
+      }
+    }
+    return false;
+  };
+  const deepHitTest = (x, y) => {
+    if (typeof document.elementFromPoint !== "function") {
+      return { hit: null, blocked: true, reason: "no_element_from_point" };
+    }
+    let curRoot = document;
+    let curX = x;
+    let curY = y;
+    let hit = null;
+    const visited = new Set();
+    for (let depth = 0; depth < 32; depth += 1) {
+      if (typeof curRoot.elementFromPoint !== "function") {
+        return { hit: null, blocked: true, reason: "no_element_from_point" };
+      }
+      const next = curRoot.elementFromPoint(curX, curY);
+      if (!next) {
+        return { hit: null, blocked: true, reason: "no_hit" };
+      }
+      if (hasZeroOpacityInChain(next)) {
+        return { hit: null, blocked: true, reason: "transparent_overlay" };
+      }
+      if (next.tagName === "IFRAME") {
+        let frameDoc = null;
+        try {
+          frameDoc = next.contentDocument;
+        } catch {
+          frameDoc = null;
+        }
+        if (!isSameOriginFrameDoc(next, frameDoc) || visited.has(frameDoc)) {
+          return { hit: null, blocked: true, reason: "opaque_iframe" };
+        }
+        visited.add(frameDoc);
+        const rect = next.getBoundingClientRect();
+        curX -= rect.left;
+        curY -= rect.top;
+        curRoot = frameDoc;
+        hit = null;
+        continue;
+      }
+      hit = next;
+      if (next.shadowRoot && typeof next.shadowRoot.elementFromPoint === "function") {
+        if (visited.has(next.shadowRoot)) {
+          break;
+        }
+        visited.add(next.shadowRoot);
+        const inner = next.shadowRoot.elementFromPoint(curX, curY);
+        if (inner && inner !== next) {
+          if (hasZeroOpacityInChain(inner)) {
+            return { hit: null, blocked: true, reason: "transparent_overlay" };
+          }
+          curRoot = next.shadowRoot;
+          continue;
+        }
+      }
+      break;
+    }
+    return { hit, blocked: hit === null, reason: hit === null ? "no_hit" : "ok" };
+  };
+`;
+
+/**
  * Self-contained non-secret DOM probe expression evaluated via Runtime.evaluate on an isolated
  * internal debugger session.
  *
@@ -220,12 +379,15 @@ export function safeHandoffMessage(reason: AuthorizedLoginHandoffReason): string
  * `el.matches(":-webkit-autofill")` and geometry on password fields.
  */
 export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
+  ${SAME_ORIGIN_IFRAME_HELPER}
+  ${DEEP_HIT_TEST_HELPER}
   const isVisible = (el) => {
     if (!el || typeof el.getBoundingClientRect !== "function") return false;
     const style = el.ownerDocument?.defaultView?.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
       return false;
     }
+    if (hasZeroOpacityInChain(el)) return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
@@ -272,6 +434,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   const roots = [{ root: document, ox: 0, oy: 0 }];
   const seenRoots = new Set([document]);
   let anyPasswordInputCount = 0;
+  let opaqueIframeCount = 0;
   let visiblePassword = null;
   let visiblePasswordForm = null;
   let visibleUsername = null;
@@ -285,7 +448,9 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   const MFA_TEXT_RE = /\\b(two[- ]?factor|multi[- ]?factor|one[- ]?time[- ]?(code|passcode|password)|verification[- ]?code|authenticator[- ]?app|enter[- ]+(the[- ]+)?(6[- ]?digit|security)[- ]?code|security[- ]?key|passkey|webauthn|biometric|touch[- ]?id|face[- ]?id|verify[- ]+you[- ]+are[- ]+human|complete[- ]+(the[- ]+)?captcha|i'?m[- ]+not[- ]+a[- ]+robot)\\b/i;
   const CAPTCHA_RE = /recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha|captcha/i;
   const REJECT_RE = /\\b(invalid (credentials|password|username|email|login)|incorrect (password|username|credentials)|wrong password|authentication failed|login failed|sign[- ]?in failed|account locked|too many attempts)\\b/i;
-  const CONSENT_CUE_RE = /\\b(consent|permission|authorize|authorization|confirm|confirmation|agree|accept|allow|dismiss|terms of service|terms and conditions|privacy policy|legal agreement|binding contract|payment|billing|credit card|debit card|purchase|buy now|subscribe|subscription|fee|fees|charge|charges|invoice|wire transfer|bank transfer|transfer funds|delete account|permanently delete|erase|irreversible|admin access|full access|grant admin|write access|manage account|authorize app|access your data|keep this browser session|continue to workspace|session confirm)\\b/i;
+  const CONSENT_CUE_RE = /\\b(consent|permissions?|authoriz(e|ation)|authoris(e|ation)|terms of service|terms and conditions|privacy policy|cookie policy|legal agreement|user agreement|binding contract|accept terms|agree to terms|i agree|i accept|accept (and|&) continue|agree (and|&) continue|approve(?!d\\b)|approval|grant(ed)? (access|admin|permission)|payment|billing|credit card|debit card|purchase|buy now|subscribe|subscription|fees?|charges?|invoice|wire transfer|bank transfer|transfer funds|delete account|permanently delete|erase|irreversible|admin access|full access|write access|manage account|authorize app|access your data|access your account|requesting access|wants to access|would like to access|keep this browser session|continue to workspace|session confirm(ation)?|confirm (workspace|access|sign[- ]?in|login|authorization|permission|consent|billing|payment|purchase)|trust this device|remember this device|stay signed in|keep me signed in|policy agreement|privacy notice|data sharing)\\b/i;
+  const CONSENT_ATTR_RE = /(consent|authoriz|permission|policy|agreement|approval)/i;
+  const CONSENT_BUTTON_RE = /\\b(accept|agree|approve|authorize|authorise|grant|allow access|consent|subscribe|buy now|confirm purchase|confirm billing|confirm payment|stay signed in|trust device)\\b/i;
   const SECRET_INPUT_RE = /\\b(pass(word|wd|code|phrase)?|pwd|secret|token|pin|cvv|cvc|ssn|otp|2fa|mfa|totp|security[-_ ]?code)\\b/i;
   const USER_HINT_RE = /user|email|login|account|identifier|handle/i;
   const SUBMIT_LABEL_RE = /\\b(sign[- ]?in|log[- ]?in|next|continue|submit|proceed)\\b/i;
@@ -306,16 +471,22 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
 
   const extractButtons = (container, ox, oy) => {
     const out = [];
+    const rawLabels = [];
     const candidates = container.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]');
     for (const btn of candidates) {
       if (!isVisible(btn)) continue;
       if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
       const label = buttonLabelOf(btn);
       if (!label) continue;
+      rawLabels.push(label);
       const pt = centerOf(btn, ox, oy);
+      const hitResult = deepHitTest(pt.x, pt.y);
+      if (hitResult.blocked || !hitResult.hit || !isSameOrContained(btn, hitResult.hit)) {
+        continue;
+      }
       out.push({ label, x: pt.x, y: pt.y });
     }
-    return out;
+    return { buttons: out, rawCount: rawLabels.length, rawLabels };
   };
 
   for (let i = 0; i < roots.length; i += 1) {
@@ -331,14 +502,19 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
         if (isVisible(el) && (CAPTCHA_RE.test(src) || CAPTCHA_RE.test(title))) {
           mfaDetected = true;
         }
+        let doc = null;
         try {
-          const doc = el.contentDocument;
-          if (doc && !seenRoots.has(doc)) {
-            const rect = el.getBoundingClientRect();
-            seenRoots.add(doc);
-            roots.push({ root: doc, ox: ox + rect.left, oy: oy + rect.top });
-          }
-        } catch {}
+          doc = el.contentDocument;
+        } catch {
+          doc = null;
+        }
+        if (!isSameOriginFrameDoc(el, doc)) {
+          opaqueIframeCount += 1;
+        } else if (doc && !seenRoots.has(doc)) {
+          const rect = el.getBoundingClientRect();
+          seenRoots.add(doc);
+          roots.push({ root: doc, ox: ox + rect.left, oy: oy + rect.top });
+        }
       }
     }
 
@@ -432,10 +608,14 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     if (modalConsent === null) {
       for (const dialog of root.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open], [data-consent], [data-testid*="consent" i]')) {
         if (!isVisible(dialog)) continue;
-        const buttons = extractButtons(dialog, ox, oy);
+        const extracted = extractButtons(dialog, ox, oy);
         const text = String(dialog.innerText || dialog.textContent || "").replace(/\\s+/g, " ").trim();
-        if (buttons.length > 0 && text.length > 0) {
-          modalConsent = { isModal: true, containerText: text.slice(0, 2000), buttons };
+        if (extracted.rawCount > 0 && text.length > 0) {
+          modalConsent = {
+            isModal: true,
+            containerText: text.slice(0, 2000),
+            buttons: extracted.buttons,
+          };
           break;
         }
       }
@@ -443,19 +623,44 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   }
 
   if (modalConsent === null && visiblePassword === null && visibleUsername === null && !mfaDetected) {
-    const container = document.querySelector("form, main, section") || document.body;
-    if (container && isVisible(container)) {
-      const text = String(container.innerText || container.textContent || "").replace(/\\s+/g, " ").trim();
-      const buttons = extractButtons(container, 0, 0);
-      if (buttons.length > 0 && CONSENT_CUE_RE.test(text)) {
-        pageConsent = { isModal: false, containerText: text.slice(0, 2000), buttons };
+    for (const { root, ox, oy } of roots) {
+      const candidates = [
+        ...root.querySelectorAll("form, section"),
+        ...root.querySelectorAll("main"),
+      ];
+      if (root.body) candidates.push(root.body);
+      for (const container of candidates) {
+        if (!isVisible(container)) continue;
+        const extracted = extractButtons(container, ox, oy);
+        if (extracted.rawCount === 0) continue;
+        const text = String(container.innerText || container.textContent || "").replace(/\\s+/g, " ").trim();
+        const attrHint = [
+          container.getAttribute?.("id") || "",
+          container.getAttribute?.("class") || "",
+          container.getAttribute?.("aria-label") || "",
+          container.getAttribute?.("data-testid") || "",
+        ].join(" ");
+        const hasCue =
+          CONSENT_CUE_RE.test(text) ||
+          CONSENT_ATTR_RE.test(attrHint) ||
+          extracted.rawLabels.some((lbl) => CONSENT_BUTTON_RE.test(lbl));
+        if (hasCue && text.length > 0) {
+          pageConsent = {
+            isModal: false,
+            containerText: text.slice(0, 2000),
+            buttons: extracted.buttons,
+          };
+          break;
+        }
       }
+      if (pageConsent !== null) break;
     }
   }
 
   return {
     readyState: String(document.readyState || "complete"),
     anyPasswordInputCount,
+    opaqueIframeCount,
     visiblePassword,
     visibleUsername,
     submitButton,
@@ -466,13 +671,16 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
 })()`;
 
 /**
- * Quick non-secret check whether a tab currently has ANY password input (including open shadow DOM
- * and same-origin iframes). Used when `HandoffRequests` reports `user_done` on a pending handoff tab.
+ * Quick non-secret check whether a tab currently has ANY password input or uninspectable
+ * cross-origin / opaque iframe (including open shadow DOM and same-origin iframes).
+ * Used when `HandoffRequests` reports `user_done` on a pending handoff tab.
  */
 export const NON_SECRET_PASSWORD_PRESENCE_EXPRESSION = `(() => {
+  ${SAME_ORIGIN_IFRAME_HELPER}
   const roots = [document];
   const seen = new Set([document]);
   let count = 0;
+  let opaqueIframeCount = 0;
   for (let i = 0; i < roots.length; i += 1) {
     const root = roots[i];
     for (const input of root.querySelectorAll("input")) {
@@ -486,18 +694,99 @@ export const NON_SECRET_PASSWORD_PRESENCE_EXPRESSION = `(() => {
         roots.push(el.shadowRoot);
       }
       if (el.tagName === "IFRAME") {
+        let doc = null;
         try {
-          const doc = el.contentDocument;
-          if (doc && !seen.has(doc)) {
-            seen.add(doc);
-            roots.push(doc);
-          }
-        } catch {}
+          doc = el.contentDocument;
+        } catch {
+          doc = null;
+        }
+        if (!isSameOriginFrameDoc(el, doc)) {
+          opaqueIframeCount += 1;
+        } else if (doc && !seen.has(doc)) {
+          seen.add(doc);
+          roots.push(doc);
+        }
       }
     }
   }
-  return { readyState: String(document.readyState || "complete"), anyPasswordInputCount: count };
+  return {
+    readyState: String(document.readyState || "complete"),
+    anyPasswordInputCount: count,
+    opaqueIframeCount,
+  };
 })()`;
+
+/**
+ * Build a click-time non-secret hit-test verification expression evaluated immediately before
+ * dispatching a trusted mouse click on an explicitly granted routine consent button.
+ */
+export function buildConsentHitTestExpression(
+  x: number,
+  y: number,
+  expectedButtonLabel: string,
+): string {
+  const safeX = JSON.stringify(x);
+  const safeY = JSON.stringify(y);
+  const safeExpected = JSON.stringify(normalizeVisibleText(expectedButtonLabel));
+  return `/* oxi-consent-hit-test */ (() => {
+  ${SAME_ORIGIN_IFRAME_HELPER}
+  ${DEEP_HIT_TEST_HELPER}
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    if (hasZeroOpacityInChain(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const isButtonEl = (el) => {
+    if (!el || !el.tagName) return false;
+    if (el.tagName === "BUTTON") return true;
+    if (el.tagName === "INPUT") {
+      const t = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
+      return t === "submit" || t === "button";
+    }
+    return String(el.getAttribute?.("role") || "").toLowerCase() === "button";
+  };
+  const buttonLabelOf = (el) => {
+    if (el.tagName === "INPUT") {
+      return String(el.getAttribute("value") || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    }
+    return String(el.innerText || el.textContent || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+  };
+  const hitResult = deepHitTest(${safeX}, ${safeY});
+  if (hitResult.blocked || !hitResult.hit || hitResult.hit.tagName === "IFRAME") {
+    return { ok: false, reason: hitResult.reason || "blocked", label: "" };
+  }
+  let btn = null;
+  let cur = hitResult.hit;
+  for (let i = 0; i < 32 && cur; i += 1) {
+    if (isButtonEl(cur)) {
+      btn = cur;
+      break;
+    }
+    if (cur.parentElement) {
+      cur = cur.parentElement;
+    } else if (cur.parentNode && cur.parentNode.host) {
+      cur = cur.parentNode.host;
+    } else {
+      break;
+    }
+  }
+  if (!btn || !isVisible(btn) || btn.disabled || btn.getAttribute?.("aria-disabled") === "true") {
+    return { ok: false, reason: "not_clickable_button", label: "" };
+  }
+  const label = buttonLabelOf(btn);
+  const normalized = label.replace(/\\s+/g, " ").trim().toLowerCase();
+  return {
+    ok: normalized.length > 0 && normalized === ${safeExpected},
+    reason: normalized === ${safeExpected} ? "ok" : "label_mismatch",
+    label,
+  };
+})()`;
+}
 
 const SELECT_NON_PASSWORD_USERNAME_EXPRESSION = `(() => {
   const active = document.activeElement;
@@ -559,7 +848,7 @@ function parseProbe(raw: unknown): LoginPageProbe {
         buttons.push({ label: item.label, x: item.x, y: item.y });
       }
     }
-    if (buttons.length > 0) {
+    if (cg.containerText.length > 0) {
       consentGate = {
         isModal: cg.isModal === true,
         containerText: cg.containerText,
@@ -571,9 +860,17 @@ function parseProbe(raw: unknown): LoginPageProbe {
   return {
     readyState: typeof raw.readyState === "string" ? raw.readyState : "loading",
     anyPasswordInputCount:
-      typeof raw.anyPasswordInputCount === "number" && raw.anyPasswordInputCount >= 0
+      typeof raw.anyPasswordInputCount === "number" &&
+      Number.isFinite(raw.anyPasswordInputCount) &&
+      raw.anyPasswordInputCount >= 0
         ? raw.anyPasswordInputCount
-        : 0,
+        : 1,
+    opaqueIframeCount:
+      typeof raw.opaqueIframeCount === "number" &&
+      Number.isFinite(raw.opaqueIframeCount) &&
+      raw.opaqueIframeCount >= 0
+        ? raw.opaqueIframeCount
+        : 1,
     visiblePassword,
     visibleUsername,
     submitButton: parsePoint(raw.submitButton),
@@ -600,13 +897,15 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Probe whether a tab is currently safe to release from `pendingLoginHandoffTabs`
- * (non-protected/non-restricted, `readyState === "complete"`, and zero `input[type="password"]`).
+ * (non-protected/non-restricted, matching expected post-auth scope when provided,
+ * `readyState === "complete"`, zero `input[type="password"]`, and zero opaque/cross-origin iframes).
  */
 export async function isTabSafePostHandoff(
   api: ChromeApi,
   tabId: number,
   protectedDomains: readonly string[],
   detachStrict: (id: number) => Promise<void>,
+  scope?: PostHandoffScope,
 ): Promise<boolean> {
   const tab = await withTimeout(api.tabs.get(tabId), ATTACH_TIMEOUT_MS, "tab lookup").catch(
     () => undefined,
@@ -616,6 +915,12 @@ export async function isTabSafePostHandoff(
   }
   const url = tab.url || tab.pendingUrl || "";
   if (url === "" || isRestrictedUrl(url) || isUrlProtected(url, protectedDomains)) {
+    return false;
+  }
+  if (
+    scope !== undefined &&
+    !matchesOwnerTabUrl(url, scope.canonicalOrigin, scope.normalizedAuthPrefix, protectedDomains)
+  ) {
     return false;
   }
   if (tab.status === "loading") {
@@ -641,7 +946,11 @@ export async function isTabSafePostHandoff(
     if (!isObject(val)) {
       return false;
     }
-    return val.readyState === "complete" && val.anyPasswordInputCount === 0;
+    return (
+      val.readyState === "complete" &&
+      val.anyPasswordInputCount === 0 &&
+      val.opaqueIframeCount === 0
+    );
   } catch {
     return false;
   } finally {
@@ -916,42 +1225,44 @@ export async function runAuthorizedLogin(
     return buildReport(tabId, "owner_handoff_required", reason, settledUrl);
   };
 
-  const effectiveConsentGate = (url: string, probe: LoginPageProbe): ConsentGateProbe | null => {
-    if (probe.consentGate === null) {
-      return null;
+  const verifyConsentClickTarget = async (
+    tabId: number,
+    x: number,
+    y: number,
+    expectedButtonLabel: string,
+  ): Promise<boolean> => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return false;
     }
-    const onAuthDest = matchesOwnerTabUrl(
-      url,
-      canonicalOrigin,
-      normalizedAuthPrefix,
-      deps.protectedDomains,
+    await ensureAttached(tabId);
+    const response = await withTimeout(
+      deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+        expression: buildConsentHitTestExpression(x, y, expectedButtonLabel),
+        returnByValue: true,
+      }),
+      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+      "consent click hit-test",
     );
-    if (onAuthDest && !probe.consentGate.isModal) {
-      const hasMaterialTerm =
-        containsMaterialConsentTerm(probe.consentGate.containerText) ||
-        probe.consentGate.buttons.some((button) => containsMaterialConsentTerm(button.label));
-      const normalizedContainer = normalizeVisibleText(probe.consentGate.containerText);
-      const hasMatchingGrant = grants.some((grant) => {
-        const expected = normalizeVisibleText(grant.expected_prompt_text);
-        return (
-          grant.origin === canonicalOrigin &&
-          expected.length > 0 &&
-          normalizedContainer.includes(expected)
-        );
-      });
-      if (!hasMaterialTerm && !hasMatchingGrant) {
-        return null;
-      }
+    const val = isObject(response) && isObject(response.result) ? response.result.value : undefined;
+    if (!isObject(val) || val.ok !== true || typeof val.label !== "string") {
+      return false;
     }
-    return probe.consentGate;
+    if (normalizeVisibleText(val.label) !== normalizeVisibleText(expectedButtonLabel)) {
+      return false;
+    }
+    if (containsMaterialConsentTerm(val.label)) {
+      return false;
+    }
+    return true;
   };
 
   const isVerifiedSafeAuthenticated = (url: string, probe: LoginPageProbe): boolean =>
     matchesOwnerTabUrl(url, canonicalOrigin, normalizedAuthPrefix, deps.protectedDomains) &&
     probe.readyState === "complete" &&
     probe.anyPasswordInputCount === 0 &&
+    probe.opaqueIframeCount === 0 &&
     !probe.mfaDetected &&
-    effectiveConsentGate(url, probe) === null;
+    probe.consentGate === null;
 
   const inspectConsentAndMaybeClick = async (
     tabId: number,
@@ -962,7 +1273,7 @@ export async function runAuthorizedLogin(
     | { readonly status: "clicked" }
     | { readonly status: "handoff"; readonly result: LoginRunResult }
   > => {
-    const gate = effectiveConsentGate(url, probe);
+    const gate = probe.consentGate;
     if (gate === null) {
       return { status: "none" };
     }
@@ -976,6 +1287,18 @@ export async function runAuthorizedLogin(
     }
     const key = `${tabId}:${evalResult.grant.scope}:${evalResult.grant.button_label.toLowerCase()}`;
     if (handledConsentKeys.has(key)) {
+      return {
+        status: "handoff",
+        result: await finishHandoff(tabId, "material_consent_required", url),
+      };
+    }
+    const hitVerified = await verifyConsentClickTarget(
+      tabId,
+      evalResult.button.x,
+      evalResult.button.y,
+      evalResult.grant.button_label,
+    ).catch(() => false);
+    if (!hitVerified) {
       return {
         status: "handoff",
         result: await finishHandoff(tabId, "material_consent_required", url),
@@ -1152,9 +1475,10 @@ export async function runAuthorizedLogin(
       }
 
       // Never release agent CDP if authenticated_url_prefix still carries a password input
+      // or an uninspectable cross-origin / opaque iframe.
       if (
         matchesOwnerTabUrl(url, canonicalOrigin, normalizedAuthPrefix, deps.protectedDomains) &&
-        probe.anyPasswordInputCount > 0 &&
+        (probe.anyPasswordInputCount > 0 || probe.opaqueIframeCount > 0) &&
         passwordSubmitted
       ) {
         return await finishHandoff(primaryTabId, "login_rejected", url);

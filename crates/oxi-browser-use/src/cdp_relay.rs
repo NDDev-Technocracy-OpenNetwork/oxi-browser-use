@@ -225,7 +225,8 @@ impl RelayEngine {
         };
         let params = object_or_empty(message.get("params").cloned().unwrap_or_default());
 
-        // Session-wide barrier (e.g. secret-isolated authorized login) blocks EVERY CDP command.
+        // Session-wide barrier (e.g. secret-isolated authorized login or pending login owner
+        // handoff) blocks EVERY CDP command, including Target.createTarget and sibling tabs.
         if let Some(refusal) = barrier(None) {
             out.push(self.refused(&id, session, method, &refusal));
             return out;
@@ -2013,7 +2014,10 @@ where
                 detail,
             } => observer.on_diagnostic(event, page_url.as_deref(), &detail),
             to_browser @ RelayOutput::ToBrowser { tag, tab_id, .. } => {
-                let sent = if let Some(refusal) = observer.cdp_barrier(tab_id) {
+                let sent = if let Some(refusal) = observer
+                    .cdp_barrier(None)
+                    .or_else(|| tab_id.and_then(|id| observer.cdp_barrier(Some(id))))
+                {
                     Err(refusal)
                 } else {
                     forward_to_browser(engine, to_browser, link, replies).await
@@ -3149,11 +3153,13 @@ mod tests {
         let sid1 = attach(&mut engine, "T1");
         let sid2 = attach(&mut engine, "T2");
 
-        // 1. Session-wide barrier refuses every command (including browser-level and attached tabs).
+        // 1. Session-wide barrier refuses every command (including Target.createTarget,
+        //    browser-level discovery, and attached sibling tabs).
         for payload in [
             json!({"id": 10, "method": "Target.getTargetInfo", "params": {"targetId": "T1"}}),
-            json!({"id": 11, "sessionId": sid1, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
-            json!({"id": 12, "sessionId": sid2, "method": "Network.enable", "params": {}}),
+            json!({"id": 11, "method": "Target.createTarget", "params": {"url": "https://a.example/login"}}),
+            json!({"id": 12, "sessionId": sid1, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+            json!({"id": 13, "sessionId": sid2, "method": "Network.enable", "params": {}}),
         ] {
             let outputs = engine.on_executor_message_with_barrier(
                 &payload.to_string(),
@@ -3161,7 +3167,7 @@ mod tests {
                 |tab| {
                     if tab.is_none() {
                         Some(Refusal::UnauthorizedCaller {
-                            reason: "session is in secret-isolated authorized login".to_owned(),
+                            reason: "session is awaiting owner login handoff".to_owned(),
                         })
                     } else {
                         None
@@ -3172,7 +3178,7 @@ mod tests {
             assert_eq!(error_data(&outputs).as_deref(), Some("unauthorized_caller"));
         }
 
-        // 2. Per-tab handoff barrier refuses commands targeting tab 1 while allowing tab 2.
+        // 2. Per-tab barrier refuses commands targeting tab 1 while allowing tab 2.
         let blocked_t1 = engine.on_executor_message_with_barrier(
             &json!({"id": 20, "sessionId": sid1, "method": "Runtime.evaluate", "params": {"expression": "1"}}).to_string(),
             Instant::now(),
@@ -3199,5 +3205,45 @@ mod tests {
             },
         );
         assert_eq!(browser_commands(&allowed_t2).len(), 1);
+    }
+
+    #[test]
+    fn unannounced_popup_requires_created_event_to_register_in_relay() {
+        let mut engine = engine();
+        send(
+            &mut engine,
+            json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}),
+        );
+
+        let popup = TabInfo {
+            tab_id: 99,
+            target_id: "T99".into(),
+            url: "https://a.example/dashboard".into(),
+            title: "Dashboard".into(),
+        };
+
+        // Updated alone for an unknown popup tab is ignored by the relay.
+        let ignored = engine.on_browser_input(RelayInput::Tab {
+            event: TabEventKind::Updated,
+            tab: popup.clone(),
+            shared: false,
+        });
+        assert!(executor_messages(&ignored).is_empty());
+
+        // Created registers the previously suppressed popup and auto-attaches it.
+        let registered = engine.on_browser_input(RelayInput::Tab {
+            event: TabEventKind::Created,
+            tab: popup,
+            shared: false,
+        });
+        assert_eq!(executor_messages(&registered).len(), 1);
+        assert_eq!(
+            executor_messages(&registered)[0]["method"],
+            "Target.attachedToTarget"
+        );
+        assert_eq!(
+            executor_messages(&registered)[0]["params"]["targetInfo"]["targetId"],
+            "T99"
+        );
     }
 }
