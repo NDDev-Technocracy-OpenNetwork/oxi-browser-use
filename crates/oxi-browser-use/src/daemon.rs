@@ -34,7 +34,7 @@ use crate::cleanup::{
 };
 use crate::config::{HostConfig, LOCAL_DEVICE};
 use crate::diagnostics::{DiagnosticJournal, unix_ms};
-use crate::error::{HostError, unavailable};
+use crate::error::{HostError, refusal_code, unavailable};
 use crate::handoff::{
     AdmissionPermit, BinaryWatch, HandoffGate, HandoffGuard, HandoffScope, RegistrationKey,
 };
@@ -698,14 +698,13 @@ impl Inner {
     }
 
     /// Stop sessions whose browser connection is gone. Agent tabs are verified on reconnect;
-    /// borrowed owner tabs are strictly detached and never scheduled for tab deletion.
+    /// borrowed owner tabs sever their CDP socket immediately while keeping detach unconfirmed
+    /// and retryable until the extension explicitly confirms detachment.
     fn suspend_sessions(&self, key: &RegistrationKey) {
-        let now = unix_ms(SystemTime::now());
         for entry in self.sessions_of(key) {
-            if let Some(lease) = lock(&entry.borrowed).clone() {
-                self.record_audit_detach(key, &lease.lease_id, now, "host_disconnected");
+            if entry.is_borrowed() {
+                lock(&entry.ledger).phase = SessionPhase::Closing;
                 entry.stop.send_replace(true);
-                lock(&self.sessions).remove(&entry.id);
                 lock(&entry.permit).take();
                 remove_session_dir(&entry.socket);
                 continue;
@@ -1389,15 +1388,23 @@ impl Inner {
         let key = self.resolve_profile_key(target)?;
         let entries = if let Some(link) = self.link(&key) {
             let req_id = format!("audit-{}", random_hex(6).map_err(HostError::into_refusal)?);
-            match link.owner_tab_audit(&req_id, limit).await {
+            // Request unfiltered bounded entries when scoping a CI task so filtering runs
+            // before truncating to `max_entries`.
+            let ext_limit = if caller.scoped_ci_task { None } else { limit };
+            match link.owner_tab_audit(&req_id, ext_limit).await {
                 Ok(mut ext_entries) => {
+                    if caller.scoped_ci_task {
+                        ext_entries.retain(|entry| {
+                            entry.task_id == caller.task_id && entry.agent_id == caller.agent_id
+                        });
+                    }
                     ext_entries.truncate(max_entries);
                     ext_entries
                 }
-                Err(_) => self.cached_audit(&key, max_entries),
+                Err(_) => self.cached_audit(&key, caller, max_entries),
             }
         } else {
-            self.cached_audit(&key, max_entries)
+            self.cached_audit(&key, caller, max_entries)
         };
         let ok: Result<(), Refusal> = Ok(());
         self.metadata(&key, "owner_tab_audit", started, 0, &ok);
@@ -1429,13 +1436,23 @@ impl Inner {
         }
     }
 
-    fn cached_audit(&self, key: &RegistrationKey, max_entries: usize) -> Vec<OwnerTabAuditEntry> {
+    fn cached_audit(
+        &self,
+        key: &RegistrationKey,
+        caller: &TaskIdentity,
+        max_entries: usize,
+    ) -> Vec<OwnerTabAuditEntry> {
         lock(&self.profiles)
             .get(key)
             .map(|profile| {
                 profile
                     .owner_tab_audit
                     .iter()
+                    .filter(|entry| {
+                        !caller.scoped_ci_task
+                            || (entry.task_id == caller.task_id
+                                && entry.agent_id == caller.agent_id)
+                    })
                     .take(max_entries)
                     .cloned()
                     .collect()
@@ -1509,6 +1526,10 @@ impl Inner {
     }
 
     /// Strictly detach `chrome.debugger` from an `owner_borrowed` tab without EVER closing it.
+    ///
+    /// Fails closed with [`Refusal::CleanupUnconfirmed`] whenever extension detachment cannot be
+    /// confirmed: severs the local CDP socket immediately, leaves audit `detached_at == None`,
+    /// and retains the closing entry so the caller can retry once the extension recovers.
     async fn detach_borrowed_session(
         self: &Arc<Self>,
         entry: &Arc<SessionEntry>,
@@ -1527,31 +1548,46 @@ impl Inner {
             ledger.phase = SessionPhase::Closing;
             ledger.clone()
         };
+        // Sever the agent's local CDP socket immediately so no further CDP commands can run.
         entry.stop.send_replace(true);
-        let reply = match self.link(&entry.key) {
-            Some(link) => match link
+        remove_session_dir(&entry.socket);
+        let outcome = match self.link(&entry.key) {
+            Some(link) => link
                 .detach_owner_tab(&lease.lease_id, &snapshot, reason)
                 .await
-            {
-                Ok(reply) => reply,
-                Err(Refusal::UnauthorizedCaller { reason }) => {
-                    return Err(Refusal::UnauthorizedCaller { reason });
-                }
-                Err(_) => OwnerTabDetachReply {
-                    lease_id: lease.lease_id.clone(),
-                    session_id: entry.id.clone(),
-                    tab_id: lease.tab_id,
-                    tab_preserved: true,
-                    reason: reason.to_owned(),
-                },
-            },
-            None => OwnerTabDetachReply {
-                lease_id: lease.lease_id.clone(),
-                session_id: entry.id.clone(),
-                tab_id: lease.tab_id,
-                tab_preserved: true,
-                reason: reason.to_owned(),
-            },
+                .map_err(|err| match err {
+                    Refusal::UnauthorizedCaller { reason } => {
+                        Err(Refusal::UnauthorizedCaller { reason })
+                    }
+                    other => Ok(refusal_code(&other)),
+                }),
+            None => Err(Ok("extension_disconnected")),
+        };
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(Err(unauth)) => return Err(unauth),
+            Err(Ok(detail)) => {
+                let refusal = Refusal::CleanupUnconfirmed { surviving_tabs: 1 };
+                let recorded: Result<(), Refusal> = Err(refusal.clone());
+                tracing::warn!(
+                    session_id = %entry.id,
+                    lease_id = %lease.lease_id,
+                    detail,
+                    "borrowed owner tab detach unconfirmed"
+                );
+                self.metadata(&entry.key, "detach_owner_tab", started, 1, &recorded);
+                self.detail(
+                    entry,
+                    "detach_owner_tab",
+                    &json!({
+                        "lease_id": lease.lease_id,
+                        "reason": reason,
+                        "outcome": "cleanup_unconfirmed",
+                        "detail": detail,
+                    }),
+                );
+                return Err(refusal);
+            }
         };
         let now = unix_ms(SystemTime::now());
         self.record_audit_detach(&entry.key, &reply.lease_id, now, &reply.reason);

@@ -56,12 +56,15 @@ interface Fixtures {
   readonly beacons: string[];
   /** Pages served under the protected name of this server. */
   readonly protectedLoads: { count: number };
+  /** Cross-origin iframe documents served by this server. */
+  readonly iframeSecretLoads: { count: number };
   stop(): Promise<void>;
 }
 
 function startFixtures(): Fixtures {
   const beacons: string[] = [];
   const protectedLoads = { count: 0 };
+  const iframeSecretLoads = { count: 0 };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -74,6 +77,13 @@ function startFixtures(): Fixtures {
       }
       if (pathname === "/redirect") {
         return Response.redirect(`http://localhost:${port}/app`);
+      }
+      if (pathname === "/redirect-owner") {
+        return Response.redirect(`http://127.0.0.1:${port}/owner`);
+      }
+      if (pathname === "/iframe-secret") {
+        iframeSecretLoads.count += 1;
+        return page("Cross-origin iframe", "<h1>Cross-Origin Secret Token 9482</h1>");
       }
       if (pathname === "/owner") {
         return page("Owner page", "<h1>Private notes of the owner</h1>");
@@ -90,6 +100,7 @@ function startFixtures(): Fixtures {
     url: `http://127.0.0.1:${server.port}`,
     beacons,
     protectedLoads,
+    iframeSecretLoads,
     stop: () => server.stop(true),
   };
 }
@@ -761,18 +772,111 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       await waitNoSessions();
       await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
 
-      // 10. Metadata-only audit trail is readable via CLI and omits page content/cookies/paths.
+      // 10. HTTP 302 redirect escape guard: a planted Page.addScriptToEvaluateOnNewDocument
+      //     must NEVER run in an off-origin document reached via server redirect, while the
+      //     owner's tab smoothly completes navigation and the lease detaches cleanly.
+      const leaseRedirect = await attach();
+      const execRedirect = await stack.connect(toOpenedSession(leaseRedirect));
+      const beaconTarget = `${fixtures.url}/beacon?from=`;
+      const beaconsStart = fixtures.beacons.length;
+      await execRedirect.context.addInitScript((target) => {
+        void fetch(target + encodeURIComponent(location.href), { mode: "no-cors" });
+      }, beaconTarget);
+      const redirAgent = await execRedirect.ensurePage();
+      await redirAgent.goto(`${widgetOrigin}/app?same=1`);
+      await waitFor("init script on allowed origin", () =>
+        fixtures.beacons.slice(beaconsStart).some((from) => from.startsWith(widgetOrigin))
+          ? true
+          : undefined,
+      );
+      const afterAllowedBeacons = fixtures.beacons.length;
+      await redirAgent.evaluate('location.href = "/redirect-owner"').catch(() => undefined);
+      await waitFor("owner tab redirected cleanly", async () => {
+        const live = (await chrome.tabs()).find(({ id }) => id === borrowedTabId);
+        return live?.url === `${fixtures.url}/owner` ? true : undefined;
+      });
+      await waitNoSessions();
+      await execRedirect.close().catch(() => undefined);
+      await Bun.sleep(300);
+      const offOriginBeacons = fixtures.beacons
+        .slice(afterAllowedBeacons)
+        .filter((from) => !from.startsWith(widgetOrigin));
+      expect(offOriginBeacons).toEqual([]);
+      await assertOwnerBorrowedAlive(`${fixtures.url}/owner`);
+      await borrowedPage.goto(`${widgetOrigin}/app`);
+
+      // 11. Cross-origin iframe isolation & Network.loadNetworkResource origin boundary:
+      //     a cross-origin iframe inside a borrowed tab is isolated and unreadable while
+      //     the allowed-origin main page remains fully usable.
+      const leaseIframe = await attach();
+      const execIframe = await stack.connect(toOpenedSession(leaseIframe));
+      const iframeAgent = await execIframe.ensurePage();
+      const iframeCdp = await execIframe.context.newCDPSession(iframeAgent);
+      await expect(
+        iframeCdp.send("Network.loadNetworkResource", {
+          frameId: "",
+          url: `${fixtures.url}/owner`,
+          options: { disableCache: false, includeCredentials: false },
+        }),
+      ).rejects.toThrow();
+
+      const beforeIframeLoads = fixtures.iframeSecretLoads.count;
+      await iframeAgent.evaluate((src) => {
+        const frame = document.createElement("iframe");
+        frame.src = src;
+        document.body.append(frame);
+      }, `${fixtures.url}/iframe-secret`);
+      await waitFor("cross-origin iframe loaded in Chrome", () =>
+        fixtures.iframeSecretLoads.count > beforeIframeLoads ? true : undefined,
+      );
+      await Bun.sleep(300);
+
+      // Main page stays attached, responsive, and never exposes cross-origin iframe content.
+      expect(await iframeAgent.title()).toBe("Agent app");
+      const iframeSnap = await captureAccessibilitySnapshot(iframeAgent, {
+        cdpSessions: execIframe.cdpSessions,
+      });
+      expect(iframeSnap.fullText).toContain("Save order");
+      expect(iframeSnap.fullText).not.toContain("Cross-Origin Secret Token 9482");
+      const foreignFrames = iframeAgent
+        .frames()
+        .filter(
+          (frame) => frame.url().includes("127.0.0.1") || frame.url().includes("iframe-secret"),
+        );
+      expect(foreignFrames).toEqual([]);
+
+      // Main page interaction continues working after cross-origin iframe isolation.
+      await iframeAgent.locator("#name").fill("Grace");
+      await iframeAgent.getByRole("button", { name: "Save order" }).click();
+      expect(await iframeAgent.locator("output").textContent()).toBe("Saved Grace");
+
+      await execIframe.close();
+      const detachedIframe = await stack.cli(
+        "session",
+        "detach",
+        String(leaseIframe.lease_id),
+        "--digest",
+        String(leaseIframe.recovery_digest),
+        ...stack.targetArgs(chrome),
+      );
+      expect(detachedIframe.tab_preserved).toBe(true);
+      await waitNoSessions();
+      await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
+
+      // 12. Metadata-only audit trail is readable via CLI and omits page content/cookies/paths.
       const audit = await stack.cli("session", "audit", ...stack.targetArgs(chrome));
       const entries = objects(audit.entries);
-      expect(entries.length).toBeGreaterThanOrEqual(5);
-      for (const entry of entries.slice(0, 5)) {
+      expect(entries.length).toBeGreaterThanOrEqual(7);
+      for (const entry of entries.slice(0, 7)) {
         expect(entry.origin).toBe(widgetOrigin);
         expect(entry.purpose).toBe("Verify order button");
         expect(typeof entry.granted_at).toBe("number");
         expect(typeof entry.detached_at).toBe("number");
       }
+      expect(entries.some((entry) => entry.reason === "origin_changed")).toBe(true);
       const auditText = JSON.stringify(audit);
       expect(auditText).not.toContain("Private notes");
+      expect(auditText).not.toContain("Cross-Origin Secret Token 9482");
       expect(auditText).not.toContain("visited=yes");
       expect(auditText).not.toContain("/owner");
     } finally {

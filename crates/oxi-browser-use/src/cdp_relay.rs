@@ -51,6 +51,7 @@ struct RuntimeState {
 #[derive(Debug)]
 struct ChildTarget {
     tab_id: i64,
+    parent_child: Option<String>,
     target_id: String,
     url: String,
 }
@@ -381,6 +382,30 @@ impl RelayEngine {
                     page_url: Some(target_url.to_owned()),
                     detail: json!({"tab_id": tab_id}),
                 });
+                self.forward(command, upstream, method, CommandKind::Forward, out);
+            }
+            "Network.loadNetworkResource" if self.options.borrowed_origin.is_some() => {
+                let target_url = command
+                    .params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let allowed = self
+                    .options
+                    .borrowed_origin
+                    .as_deref()
+                    .is_some_and(|origin| url_matches_allowed_origin(target_url, origin));
+                if !allowed {
+                    out.push(self.refused(
+                        &command.id,
+                        command.session.clone(),
+                        method,
+                        &Refusal::UnauthorizedCaller {
+                            reason: "request_outside_allowed_origin".to_owned(),
+                        },
+                    ));
+                    return;
+                }
                 self.forward(command, upstream, method, CommandKind::Forward, out);
             }
             "Target.setAutoAttach" => {
@@ -902,41 +927,83 @@ impl RelayEngine {
         }
         self.track_page_state(&source, method, &params);
         if method == "Page.frameNavigated"
-            && source.child.is_none()
-            && params.pointer("/frame/parentId").is_none_or(Value::is_null)
             && let Some(allowed_origin) = &self.options.borrowed_origin
             && let Some(url) = params.pointer("/frame/url").and_then(Value::as_str)
             && !url.is_empty()
         {
-            if is_protected_page(url, &self.options.protected_domains) {
-                self.remove_tab(source.tab_id, out);
-                out.push(RelayOutput::DetachBorrowed {
-                    tab_id: source.tab_id,
-                    reason: "protected_domain",
-                });
-                return;
-            }
-            if !url_matches_allowed_origin(url, allowed_origin) {
-                self.remove_tab(source.tab_id, out);
-                out.push(RelayOutput::DetachBorrowed {
-                    tab_id: source.tab_id,
-                    reason: "origin_changed",
-                });
+            if let Some(child_sid) = source.child.as_deref() {
+                if is_protected_page(url, &self.options.protected_domains)
+                    || !url_matches_allowed_origin(url, allowed_origin)
+                {
+                    if let Some(child) = self.children.remove(child_sid) {
+                        if let Some(upstream) = self.sessions.remove(child_sid) {
+                            self.runtime.remove(&upstream);
+                        }
+                        let parent = Upstream {
+                            tab_id: source.tab_id,
+                            child: child.parent_child,
+                        };
+                        out.push(untracked(
+                            &parent,
+                            "Target.detachFromTarget",
+                            json!({"sessionId": child_sid}),
+                        ));
+                        self.broadcast(
+                            &parent,
+                            "Target.detachedFromTarget",
+                            &json!({"sessionId": child_sid, "targetId": child.target_id}),
+                            out,
+                        );
+                    }
+                    return;
+                }
+            } else if params.pointer("/frame/parentId").is_none_or(Value::is_null) {
+                if is_protected_page(url, &self.options.protected_domains) {
+                    self.remove_tab(source.tab_id, out);
+                    out.push(RelayOutput::DetachBorrowed {
+                        tab_id: source.tab_id,
+                        reason: "protected_domain",
+                    });
+                    return;
+                }
+                if !url_matches_allowed_origin(url, allowed_origin) {
+                    self.remove_tab(source.tab_id, out);
+                    out.push(RelayOutput::DetachBorrowed {
+                        tab_id: source.tab_id,
+                        reason: "origin_changed",
+                    });
+                    return;
+                }
+            } else if url != "about:blank"
+                && (is_protected_page(url, &self.options.protected_domains)
+                    || !url_matches_allowed_origin(url, allowed_origin))
+            {
+                // Cross-origin or protected subframe on the main target: suppress without
+                // disrupting the main borrowed tab.
                 return;
             }
         }
         // Context events race with `Page.frameNavigated`, so a new context is judged by its own
         // origin and the end of a context is always reported.
-        let hidden = match method {
-            "Target.detachedFromTarget"
-            | "Runtime.executionContextDestroyed"
-            | "Runtime.executionContextsCleared" => false,
-            "Runtime.executionContextCreated" => params
-                .pointer("/context/origin")
-                .and_then(Value::as_str)
-                .is_some_and(|origin| is_protected_page(origin, &self.options.protected_domains)),
-            _ => self.is_protected(&source),
-        };
+        let hidden =
+            match method {
+                "Target.detachedFromTarget"
+                | "Runtime.executionContextDestroyed"
+                | "Runtime.executionContextsCleared" => false,
+                "Runtime.executionContextCreated" => {
+                    params
+                        .pointer("/context/origin")
+                        .and_then(Value::as_str)
+                        .is_some_and(|origin| {
+                            is_protected_page(origin, &self.options.protected_domains)
+                                || (!origin.is_empty()
+                                    && self.options.borrowed_origin.as_deref().is_some_and(
+                                        |allowed| !url_matches_allowed_origin(origin, allowed),
+                                    ))
+                        })
+                }
+                _ => self.is_protected(&source),
+            };
         if hidden {
             return;
         }
@@ -952,6 +1019,7 @@ impl RelayEngine {
                 let sid = text("/sessionId");
                 let child = ChildTarget {
                     tab_id: source.tab_id,
+                    parent_child: source.child.clone(),
                     target_id: text("/targetInfo/targetId"),
                     url: text("/targetInfo/url"),
                 };
@@ -959,13 +1027,27 @@ impl RelayEngine {
                     tab_id: source.tab_id,
                     child: Some(sid.clone()),
                 };
-                if is_protected_page(&child.url, &self.options.protected_domains) {
+                let outside_borrowed = self
+                    .options
+                    .borrowed_origin
+                    .as_deref()
+                    .is_some_and(|allowed| !url_matches_allowed_origin(&child.url, allowed));
+                if is_protected_page(&child.url, &self.options.protected_domains)
+                    || outside_borrowed
+                {
                     // Hidden from the executor, but it must not stay paused.
                     out.push(untracked(
                         &upstream,
                         "Runtime.runIfWaitingForDebugger",
                         json!({}),
                     ));
+                    if outside_borrowed {
+                        out.push(untracked(
+                            &source,
+                            "Target.detachFromTarget",
+                            json!({"sessionId": sid}),
+                        ));
+                    }
                     return;
                 }
                 self.children.insert(sid.clone(), child);
@@ -2168,7 +2250,50 @@ mod tests {
         assert!(browser_commands(&prot).is_empty());
         assert_eq!(error_data(&prot).as_deref(), Some("protected_domain"));
 
-        // 4. Main-frame navigation away from allowed_origin triggers immediate DetachBorrowed.
+        // 4. Network.loadNetworkResource stays allowed on allowed_origin and refused off-origin or protected.
+        let load_ok = send(
+            &mut engine,
+            json!({
+                "id": 6,
+                "sessionId": sid,
+                "method": "Network.loadNetworkResource",
+                "params": {"frameId": "main", "url": "https://a.example/data.json", "options": {}}
+            }),
+        );
+        assert_eq!(browser_commands(&load_ok).len(), 1);
+        let load_off = send(
+            &mut engine,
+            json!({
+                "id": 7,
+                "sessionId": sid,
+                "method": "Network.loadNetworkResource",
+                "params": {"frameId": "main", "url": "https://other.example/secret.json", "options": {}}
+            }),
+        );
+        assert!(browser_commands(&load_off).is_empty());
+        assert_eq!(
+            error_data(&load_off).as_deref(),
+            Some("unauthorized_caller")
+        );
+        assert!(
+            executor_messages(&load_off)[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("request_outside_allowed_origin")
+        );
+        let load_prot = send(
+            &mut engine,
+            json!({
+                "id": 8,
+                "sessionId": sid,
+                "method": "Network.loadNetworkResource",
+                "params": {"frameId": "main", "url": "https://bank.example/secret", "options": {}}
+            }),
+        );
+        assert!(browser_commands(&load_prot).is_empty());
+        assert_eq!(error_data(&load_prot).as_deref(), Some("protected_domain"));
+
+        // 5. Main-frame navigation away from allowed_origin triggers immediate DetachBorrowed.
         let drift = browser_event(
             &mut engine,
             "Page.frameNavigated",
@@ -2181,5 +2306,153 @@ mod tests {
                 reason: "origin_changed"
             }
         )));
+    }
+
+    #[test]
+    fn borrowed_owner_tab_isolates_cross_origin_child_targets_and_contexts() {
+        let mut engine = borrowed_engine();
+        let sid = attach(&mut engine, "T1");
+
+        // Enable Runtime on the main borrowed tab so context events are checked.
+        send(
+            &mut engine,
+            json!({"id": 1, "sessionId": sid, "method": "Runtime.enable", "params": {}}),
+        );
+
+        // 1. Cross-origin (and empty-URL) child target attach is resumed + detached, never registered/broadcast.
+        for (child_sid, url) in [
+            ("foreign-1", "https://other.example/embed"),
+            ("empty-1", ""),
+        ] {
+            let outputs = browser_event(
+                &mut engine,
+                "Target.attachedToTarget",
+                json!({
+                    "sessionId": child_sid,
+                    "targetInfo": {
+                        "targetId": format!("frame-{child_sid}"),
+                        "type": "iframe",
+                        "url": url
+                    }
+                }),
+            );
+            assert!(executor_messages(&outputs).is_empty(), "{child_sid}");
+            assert!(
+                outputs.iter().any(|o| matches!(
+                    o,
+                    RelayOutput::ToBrowser {
+                        tab_id: Some(1),
+                        child: Some(c),
+                        method,
+                        ..
+                    } if c == child_sid && method == "Runtime.runIfWaitingForDebugger"
+                )),
+                "{child_sid} must be resumed"
+            );
+            assert!(
+                outputs.iter().any(|o| matches!(
+                    o,
+                    RelayOutput::ToBrowser {
+                        tab_id: Some(1),
+                        child: None,
+                        method,
+                        params,
+                        ..
+                    } if method == "Target.detachFromTarget" && params["sessionId"] == child_sid
+                )),
+                "{child_sid} must be detached"
+            );
+            // Attempting to send commands to the blocked child session fails as unknown session.
+            let attempt = send(
+                &mut engine,
+                json!({"id": 2, "sessionId": child_sid, "method": "Runtime.evaluate"}),
+            );
+            assert!(browser_commands(&attempt).is_empty());
+            assert_eq!(executor_messages(&attempt)[0]["error"]["code"], -32001);
+        }
+
+        // 2. Runtime.executionContextCreated with off-origin or opaque origin is suppressed;
+        //    allowed origin and empty isolated-world origin pass.
+        for (origin, visible) in [
+            ("https://other.example", false),
+            ("null", false),
+            ("https://bank.example", false),
+            ("https://a.example", true),
+            ("", true),
+        ] {
+            let outputs = browser_event(
+                &mut engine,
+                "Runtime.executionContextCreated",
+                json!({"context": {"id": 10, "origin": origin}}),
+            );
+            assert_eq!(
+                !executor_messages(&outputs).is_empty(),
+                visible,
+                "origin={origin:?}"
+            );
+        }
+
+        // 3. Same-origin child target attaches cleanly, then is detached when navigating off-origin
+        //    WITHOUT detaching the main borrowed tab.
+        let same_attach = browser_event(
+            &mut engine,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "same-1",
+                "targetInfo": {
+                    "targetId": "frame-same-1",
+                    "type": "iframe",
+                    "url": "https://a.example/widget"
+                }
+            }),
+        );
+        assert_eq!(executor_messages(&same_attach).len(), 1);
+        assert_eq!(
+            executor_messages(&same_attach)[0]["method"],
+            "Target.attachedToTarget"
+        );
+
+        let child_drift = engine.on_browser_input(RelayInput::Event {
+            tab_id: 1,
+            child: Some("same-1".into()),
+            method: "Page.frameNavigated".into(),
+            params: json!({"frame": {"id": "frame-same-1", "url": "https://other.example/secret"}}),
+        });
+        assert!(
+            !child_drift
+                .iter()
+                .any(|o| matches!(o, RelayOutput::DetachBorrowed { .. })),
+            "child drift must NOT detach the main borrowed tab"
+        );
+        assert!(child_drift.iter().any(|o| matches!(
+            o,
+            RelayOutput::ToBrowser {
+                tab_id: Some(1),
+                child: None,
+                method,
+                params,
+                ..
+            } if method == "Target.detachFromTarget" && params["sessionId"] == "same-1"
+        )));
+        assert_eq!(
+            executor_messages(&child_drift)
+                .iter()
+                .filter(|m| m["method"] == "Target.detachedFromTarget"
+                    && m["params"]["sessionId"] == "same-1")
+                .count(),
+            1
+        );
+
+        // Child session is removed, while main borrowed tab stays completely usable.
+        let stale_child = send(
+            &mut engine,
+            json!({"id": 3, "sessionId": "same-1", "method": "Runtime.evaluate"}),
+        );
+        assert_eq!(executor_messages(&stale_child)[0]["error"]["code"], -32001);
+        let main_ok = send(
+            &mut engine,
+            json!({"id": 4, "sessionId": sid, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+        );
+        assert_eq!(browser_commands(&main_ok).len(), 1);
     }
 }

@@ -50,6 +50,10 @@ struct BrowserState {
     owner_tab_detaches: Vec<(String, String)>,
     owner_tab_audit: Vec<OwnerTabAuditEntry>,
     allow_owner_tabs: bool,
+    /// When true, drop `owner_tab_detach` requests without answering to simulate timeout.
+    drop_owner_tab_detach: bool,
+    /// When set, answer `owner_tab_detach` with this wire error code.
+    fail_owner_tab_detach_code: Option<String>,
     hello_acks: usize,
     policy_modes: Vec<String>,
 }
@@ -251,6 +255,18 @@ impl FakeBrowser {
             "owner_tab_detach" => {
                 let lease_id = text("lease_id");
                 let reason = text("reason");
+                if state.drop_owner_tab_detach {
+                    return None;
+                }
+                if let Some(code) = state.fail_owner_tab_detach_code.clone() {
+                    return Some(json!({
+                        "type": "owner_tab_detached",
+                        "lease_id": lease_id,
+                        "session_id": session,
+                        "tab_id": 2,
+                        "error": {"code": code, "message": "debugger detach unconfirmed"},
+                    }));
+                }
                 state
                     .owner_tab_detaches
                     .push((lease_id.clone(), reason.clone()));
@@ -1323,5 +1339,260 @@ async fn owner_tab_borrow_enforces_least_data_never_close_and_audit() {
     assert_eq!(entries.len(), 4);
     assert!(entries.iter().all(|e| e.origin == "https://app.example"));
     assert!(entries.iter().all(|e| e.detached_at.is_some()));
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn owner_tab_detach_fails_closed_until_confirmed_and_ci_audit_is_scoped() {
+    let host = Host::start("owndet", |options| {
+        options.timing.reply_timeout = Duration::from_millis(250);
+    });
+    let browser = FakeBrowser::default();
+    {
+        let mut st = browser.state();
+        st.allow_owner_tabs = true;
+        st.tabs.insert(2, None);
+        st.tab_urls
+            .insert(2, "https://app.example/dashboard".into());
+    }
+    let connection = browser.connect(&host, "chrome", "Default", "i").await;
+
+    let attach_req =
+        |task_id: &str, agent_id: &str, scoped_ci_task: bool| Request::AttachOwnerTab {
+            request: OwnerTabRequest {
+                target: chrome(),
+                task_id: task_id.into(),
+                agent_id: agent_id.into(),
+                allowed_origin: "https://app.example".into(),
+                url_prefix: None,
+                tab_id: None,
+                purpose: "Inspect dashboard".into(),
+                lease_ttl_secs: 60,
+            },
+            caller: TaskIdentity {
+                caller_device: "local".into(),
+                agent_id: agent_id.into(),
+                task_id: task_id.into(),
+                scoped_ci_task,
+            },
+        };
+
+    // 1. Attach for CI task A, then detach cleanly so we have a completed entry for task A.
+    let Reply::OwnerTabAttached(lease_a) = host
+        .send(attach_req("ci-task-a", "ci-agent-a", true))
+        .await
+        .expect("attach task A")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    host.send(Request::DetachOwnerTab {
+        target: chrome(),
+        caller: TaskIdentity {
+            caller_device: "local".into(),
+            agent_id: "ci-agent-a".into(),
+            task_id: "ci-task-a".into(),
+            scoped_ci_task: true,
+        },
+        lease_id: lease_a.lease_id.clone(),
+        recovery_digest: lease_a.recovery_digest.clone(),
+        reason: "normal".into(),
+    })
+    .await
+    .expect("detach task A");
+
+    // 2. Attach for CI task B and connect an executor.
+    let Reply::OwnerTabAttached(lease_b) = host
+        .send(attach_req("ci-task-b", "ci-agent-b", true))
+        .await
+        .expect("attach task B")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    let opened_b = Opened {
+        id: lease_b.session_id.clone(),
+        digest: lease_b.recovery_digest.clone(),
+    };
+    let mut executor = host.executor(&opened_b).await;
+    let cdp_socket = host.paths.session_dir(&lease_b.session_id).join("cdp.sock");
+    assert!(cdp_socket.exists());
+
+    // 3. Defense-in-depth CI audit scoping in daemon: CI task B sees ONLY its own entry,
+    //    even with limit=1 when task A exists (and task A sees only task A).
+    let ci_b_caller = TaskIdentity {
+        caller_device: "local".into(),
+        agent_id: "ci-agent-b".into(),
+        task_id: "ci-task-b".into(),
+        scoped_ci_task: true,
+    };
+    let Reply::OwnerTabAudit { entries: b_entries } = host
+        .send(Request::OwnerTabAudit {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            limit: Some(1),
+        })
+        .await
+        .expect("audit B")
+    else {
+        panic!("expected owner_tab_audit");
+    };
+    assert_eq!(b_entries.len(), 1);
+    assert_eq!(b_entries[0].lease_id, lease_b.lease_id);
+    assert_eq!(b_entries[0].detached_at, None);
+
+    let ci_a_caller = TaskIdentity {
+        caller_device: "local".into(),
+        agent_id: "ci-agent-a".into(),
+        task_id: "ci-task-a".into(),
+        scoped_ci_task: true,
+    };
+    let Reply::OwnerTabAudit { entries: a_entries } = host
+        .send(Request::OwnerTabAudit {
+            target: chrome(),
+            caller: ci_a_caller.clone(),
+            limit: Some(1),
+        })
+        .await
+        .expect("audit A")
+    else {
+        panic!("expected owner_tab_audit");
+    };
+    assert_eq!(a_entries.len(), 1);
+    assert_eq!(a_entries[0].lease_id, lease_a.lease_id);
+
+    // 4. Timed-out extension detach MUST return CleanupUnconfirmed, close the CDP socket,
+    //    leave audit detached_at == None, and stay retryable.
+    browser.state().drop_owner_tab_detach = true;
+    let timed_out = host
+        .send(Request::DetachOwnerTab {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            lease_id: lease_b.lease_id.clone(),
+            recovery_digest: lease_b.recovery_digest.clone(),
+            reason: "normal".into(),
+        })
+        .await;
+    assert_eq!(
+        timed_out,
+        Err(Refusal::CleanupUnconfirmed { surviving_tabs: 1 })
+    );
+    // Agent's CDP socket was severed immediately.
+    assert!(!cdp_socket.exists());
+    while executor.next().await.is_some() {}
+    assert!(matches!(
+        host.host(HostRequest::CdpEndpoint {
+            session_id: lease_b.session_id.clone(),
+            recovery_digest: lease_b.recovery_digest.clone(),
+        })
+        .await,
+        Err(Refusal::BrowserUnavailable { .. })
+    ));
+
+    // Extension reporting cleanup_unconfirmed also returns CleanupUnconfirmed & preserves audit.
+    browser.state().drop_owner_tab_detach = false;
+    browser.state().fail_owner_tab_detach_code = Some("cleanup_unconfirmed".into());
+    let unconfirmed = host
+        .send(Request::DetachOwnerTab {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            lease_id: lease_b.lease_id.clone(),
+            recovery_digest: lease_b.recovery_digest.clone(),
+            reason: "normal".into(),
+        })
+        .await;
+    assert_eq!(
+        unconfirmed,
+        Err(Refusal::CleanupUnconfirmed { surviving_tabs: 1 })
+    );
+    let Reply::OwnerTabAudit {
+        entries: still_open,
+    } = host
+        .send(Request::OwnerTabAudit {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            limit: Some(10),
+        })
+        .await
+        .expect("audit while unconfirmed")
+    else {
+        panic!("expected owner_tab_audit");
+    };
+    assert_eq!(still_open.len(), 1);
+    assert_eq!(still_open[0].detached_at, None);
+
+    // 5. Disconnect the extension: detach STILL returns CleanupUnconfirmed (never fabricated!)
+    //    and cached audit remains scoped & unconfirmed (detached_at == None).
+    browser.state().fail_owner_tab_detach_code = None;
+    connection.disconnect();
+    for _ in 0..400 {
+        if host.targets().await.iter().all(|t| !t.ready) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let disconnected = host
+        .send(Request::DetachOwnerTab {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            lease_id: lease_b.lease_id.clone(),
+            recovery_digest: lease_b.recovery_digest.clone(),
+            reason: "normal".into(),
+        })
+        .await;
+    assert_eq!(
+        disconnected,
+        Err(Refusal::CleanupUnconfirmed { surviving_tabs: 1 })
+    );
+    let Reply::OwnerTabAudit { entries: cached_b } = host
+        .send(Request::OwnerTabAudit {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            limit: Some(10),
+        })
+        .await
+        .expect("cached audit while disconnected")
+    else {
+        panic!("expected owner_tab_audit");
+    };
+    assert_eq!(cached_b.len(), 1);
+    assert_eq!(cached_b[0].lease_id, lease_b.lease_id);
+    assert_eq!(cached_b[0].detached_at, None);
+
+    // 6. Reconnect extension and retry detach -> now confirms cleanly and updates audit!
+    let _reconnected = browser.connect(&host, "chrome", "Default", "i").await;
+    let confirmed = host
+        .send(Request::DetachOwnerTab {
+            target: chrome(),
+            caller: ci_b_caller.clone(),
+            lease_id: lease_b.lease_id.clone(),
+            recovery_digest: lease_b.recovery_digest.clone(),
+            reason: "normal".into(),
+        })
+        .await
+        .expect("retry detach after reconnect succeeds");
+    assert_eq!(
+        confirmed,
+        Reply::OwnerTabDetached {
+            lease_id: lease_b.lease_id.clone(),
+            session_id: lease_b.session_id.clone(),
+            tab_id: 2,
+            tab_preserved: true,
+            reason: "normal".into(),
+        }
+    );
+    assert_eq!(browser.tab_ids(), [2]);
+
+    let Reply::OwnerTabAudit { entries: final_b } = host
+        .send(Request::OwnerTabAudit {
+            target: chrome(),
+            caller: ci_b_caller,
+            limit: Some(10),
+        })
+        .await
+        .expect("final audit B")
+    else {
+        panic!("expected owner_tab_audit");
+    };
+    assert_eq!(final_b.len(), 1);
+    assert!(final_b[0].detached_at.is_some());
     host.stop().await;
 }

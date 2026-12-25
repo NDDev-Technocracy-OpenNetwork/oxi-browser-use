@@ -905,6 +905,7 @@ export class OwnerBorrowedRegistry {
     leaseOrSessionId: string,
     reason: string,
     proof?: OwnershipProof,
+    beforeDetach?: (lease: BorrowedOwnerTab) => Promise<void>,
   ): Promise<{ lease: BorrowedOwnerTab; tabPreserved: boolean } | undefined> {
     return this.exclusive(async () => {
       const lease = this.leases.get(leaseOrSessionId) ?? this.bySession(leaseOrSessionId);
@@ -919,6 +920,9 @@ export class OwnerBorrowedRegistry {
         if (!valid) {
           throw new ExtensionError("unauthorized_caller", "recovery digest mismatch");
         }
+      }
+      if (beforeDetach !== undefined) {
+        await beforeDetach(lease);
       }
       const tabPreserved = await this.finalizeDetach(lease, reason);
       await this.syncAlarm();
