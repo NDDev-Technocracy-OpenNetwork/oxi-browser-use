@@ -1,0 +1,47 @@
+# GitHub cancels a hosted job if no runner is acquired within 15 minutes. The job ends with
+# conclusion "cancelled" and zero executed steps, marking the whole workflow run failed even
+# though no code ran. This workflow automatically reruns failed/cancelled jobs (and their
+# dependent jobs, such as Release publication) only when every unfinished job was cancelled
+# with zero steps.
+#
+# Runs where any job failed after starting or ended for any other reason are left untouched.
+name: Retry unassigned runner
+
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-unassigned-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry jobs that never acquired a runner
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Rerun unassigned jobs if no real failure occurred
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs_file="${RUNNER_TEMP}/jobs.json"
+          gh api "${RUN}/jobs?per_page=100" > "${jobs_file}"
+          unfinished='[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]'
+          unassigned='.conclusion == "cancelled" and (.steps | length) == 0'
+          if ! jq -e "${unfinished} | length > 0 and all(.[]; ${unassigned})" "${jobs_file}" >/dev/null; then
+            echo "Workflow run did not fail solely from unassigned runner cancellations. Nothing to do."
+            exit 0
+          fi
+          echo "Retrying unassigned runner cancellation(s):"
+          jq -r "${unfinished}"'[] | "  - \(.name) (job \(.id))"' "${jobs_file}"
+          gh api -X POST "${RUN}/rerun-failed-jobs"
