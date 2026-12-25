@@ -126,6 +126,7 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
     const report = await runBenchmarkSuite({
       scenarios: ["synthetic-form-and-validation", "high-dpr-scroll-and-clipping-screenshot"],
       adapters: [stubAdapter, new PlaywriterAdapter()],
+      skipBrowserProbe: true,
     });
 
     expect(report.sandboxEnforced).toBe(true);

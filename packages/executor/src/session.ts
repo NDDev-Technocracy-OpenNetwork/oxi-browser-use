@@ -68,6 +68,8 @@ export interface IsolatedLaunchOptions {
   readonly autoDetectChannel?: boolean;
   /** Additional safe Chromium launch arguments (sandbox-weakening flags are rejected). */
   readonly args?: readonly string[];
+  /** Launch timeout per browser candidate in milliseconds (default 12_000). */
+  readonly launchTimeoutMs?: number;
   /** Optional explicit artifact directory (otherwise a fresh temp directory is created and cleaned up). */
   readonly artifactsDir?: string;
   /** Viewport preset for the initial isolated context. */
@@ -814,6 +816,7 @@ export async function launchIsolatedSandboxedBrowser(
       browser = await chromium.launch({
         headless,
         chromiumSandbox: true,
+        timeout: options.launchTimeoutMs ?? 12_000,
         ...(candidate.channel !== undefined ? { channel: candidate.channel } : {}),
         ...(candidate.executablePath !== undefined
           ? { executablePath: candidate.executablePath }

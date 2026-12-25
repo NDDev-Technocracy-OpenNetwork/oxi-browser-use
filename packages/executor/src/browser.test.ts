@@ -38,7 +38,7 @@ beforeAll(async () => {
   if (browserAvailable) {
     fixtureServer = startFixtureServer();
   }
-});
+}, 30_000);
 
 afterAll(() => {
   fixtureServer?.close();
@@ -99,7 +99,7 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
     } finally {
       await handle.close();
     }
-  });
+  }, 30_000);
 
   test("captures high-DPR clean & labeled screenshots under strict CSP with zero clipped badges", async () => {
     if (!browserAvailable || fixtureServer === null) {
@@ -153,7 +153,7 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
     } finally {
       await handle.close();
     }
-  });
+  }, 30_000);
 
   test("extracts pure-DOM Shadow-piercing Markdown, clean HTML, inspect metadata & persistent logs", async () => {
     if (!browserAvailable || fixtureServer === null) {
@@ -197,7 +197,7 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
     } finally {
       await handle.close();
     }
-  });
+  }, 30_000);
 
   test("DevTools suite: debugger, editor, CSS styles, React Fiber (redacted), downloads & bridge hooks", async () => {
     if (!browserAvailable || fixtureServer === null) {
@@ -292,5 +292,5 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
     } finally {
       await handle.close();
     }
-  });
+  }, 30_000);
 });

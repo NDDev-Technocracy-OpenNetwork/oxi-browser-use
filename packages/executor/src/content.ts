@@ -240,6 +240,40 @@ function normalizeInlineWhitespace(text: string): string {
   return text.replace(/\u00a0/g, " ").replace(/[ \t\r\n]+/g, " ");
 }
 
+function trimEdgeNewlines(input: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end && input.charCodeAt(start) === 10) {
+    start += 1;
+  }
+  while (end > start && input.charCodeAt(end - 1) === 10) {
+    end -= 1;
+  }
+  return input.slice(start, end);
+}
+
+function normalizeMarkdownLines(input: string): string {
+  const rawLines = input.split("\n");
+  const out: string[] = [];
+  let consecutiveBlanks = 0;
+  for (const rawLine of rawLines) {
+    const trimmedRight = rawLine.trimEnd();
+    if (trimmedRight.length === 0) {
+      consecutiveBlanks += 1;
+      if (consecutiveBlanks <= 1 && out.length > 0) {
+        out.push("");
+      }
+    } else {
+      consecutiveBlanks = 0;
+      out.push(trimmedRight);
+    }
+  }
+  while (out.length > 0 && out.at(-1) === "") {
+    out.pop();
+  }
+  return out.join("\n").trim();
+}
+
 function resolveHref(rawHref: string, baseUrl?: string): string | null {
   const trimmed = rawHref.trim();
   if (
@@ -587,7 +621,7 @@ function renderBlocks(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
       }
       case "pre": {
         flushInline();
-        const rawCode = extractRawText(node).replace(/^\n+|\n+$/g, "");
+        const rawCode = trimEdgeNewlines(extractRawText(node));
         if (rawCode.length > 0) {
           ctx.codeBlocks += 1;
           const lang = detectCodeLanguage(node);
@@ -723,10 +757,7 @@ export function renderSemanticTreeToMarkdown(
   const targetRoot =
     options.mainContentOnly !== false ? (findPrimaryContentNode(root) ?? root) : root;
 
-  let markdown = renderBlocks(targetRoot.children, ctx)
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  let markdown = normalizeMarkdownLines(renderBlocks(targetRoot.children, ctx));
 
   if (options.maxChars !== undefined && markdown.length > options.maxChars) {
     const marker = "\n\n...[truncated]";
@@ -801,20 +832,134 @@ export function renderSemanticTreeToCleanHtml(node: SemanticDomNode, depth = 0):
   return `${indent}<${node.tag}${attrSuffix}>\n${renderedChildren.join("\n")}\n${indent}</${node.tag}>`;
 }
 
+const RAW_HTML_SKIP_TAGS = new Set<string>(["script", "style", "noscript", "template", "svg"]);
+
+function parseAllowedTagAttributes(rawAttrs: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const len = rawAttrs.length;
+  while (i < len) {
+    while (i < len && /\s/.test(rawAttrs[i] ?? "")) {
+      i += 1;
+    }
+    if (i >= len || rawAttrs[i] === "/") {
+      break;
+    }
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(rawAttrs[i] ?? "")) {
+      i += 1;
+    }
+    const name = rawAttrs.slice(nameStart, i).toLowerCase();
+    while (i < len && /\s/.test(rawAttrs[i] ?? "")) {
+      i += 1;
+    }
+    let value = "";
+    let hasValue = false;
+    if (rawAttrs[i] === "=") {
+      hasValue = true;
+      i += 1;
+      while (i < len && /\s/.test(rawAttrs[i] ?? "")) {
+        i += 1;
+      }
+      const quote = rawAttrs[i];
+      if (quote === '"' || quote === "'") {
+        i += 1;
+        const valStart = i;
+        const endQuote = rawAttrs.indexOf(quote, i);
+        if (endQuote === -1) {
+          value = rawAttrs.slice(valStart);
+          i = len;
+        } else {
+          value = rawAttrs.slice(valStart, endQuote);
+          i = endQuote + 1;
+        }
+      } else {
+        const valStart = i;
+        while (i < len && !/[\s>]/.test(rawAttrs[i] ?? "")) {
+          i += 1;
+        }
+        value = rawAttrs.slice(valStart, i);
+      }
+    }
+    if (name.length > 0 && (CLEAN_HTML_ALLOWED_ATTRS.has(name) || name.startsWith("aria-"))) {
+      out.push(hasValue ? `${name}="${escapeHtmlAttr(value)}"` : name);
+    }
+  }
+  return out.length > 0 ? ` ${out.join(" ")}` : "";
+}
+
 /**
- * Lightweight string-level HTML cleaner for offline/static baselines and HTML hygiene.
+ * Single-pass linear HTML cleaner removing comments, non-semantic blocks (`script`, `style`,
+ * `noscript`, `template`, `svg`), and non-allowlisted attributes without regex backtracking.
  */
 export function cleanHtmlString(rawHtml: string): string {
-  return rawHtml
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(
-      /\s+(?:style|onclick|onload|onerror|onmouseover|data-reactid|data-v-[a-z0-9]+)="[^"]*"/gi,
-      "",
-    )
-    .replace(/\s{2,}/g, " ")
-    .replace(/>\s+</g, ">\n<")
-    .trim();
+  const chunks: string[] = [];
+  const lower = rawHtml.toLowerCase();
+  const len = rawHtml.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = rawHtml.indexOf("<", i);
+    if (lt === -1) {
+      chunks.push(rawHtml.slice(i));
+      break;
+    }
+    if (lt > i) {
+      chunks.push(rawHtml.slice(i, lt));
+    }
+
+    // HTML comment: skip cleanly until closing "-->" or EOF.
+    if (rawHtml.startsWith("<!--", lt)) {
+      const endComment = rawHtml.indexOf("-->", lt + 4);
+      i = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+
+    // Doctype or processing instruction: preserve or skip cleanly.
+    if (rawHtml.startsWith("<!", lt) || rawHtml.startsWith("<?", lt)) {
+      const gt = rawHtml.indexOf(">", lt + 2);
+      i = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    const gt = rawHtml.indexOf(">", lt + 1);
+    if (gt === -1) {
+      break;
+    }
+
+    const inside = rawHtml.slice(lt + 1, gt).trim();
+    const isClosing = inside.startsWith("/");
+    const body = isClosing ? inside.slice(1).trim() : inside;
+    const spaceIdx = body.search(/[\s/]/);
+    const tagName = (spaceIdx === -1 ? body : body.slice(0, spaceIdx)).toLowerCase();
+
+    if (!isClosing && RAW_HTML_SKIP_TAGS.has(tagName)) {
+      const closeMarker = `</${tagName}`;
+      const closeIdx = lower.indexOf(closeMarker, gt + 1);
+      if (closeIdx === -1) {
+        i = len;
+      } else {
+        const closeGt = rawHtml.indexOf(">", closeIdx + closeMarker.length);
+        i = closeGt === -1 ? len : closeGt + 1;
+      }
+      continue;
+    }
+
+    if (tagName.length > 0 && /^[a-z][a-z0-9-]*$/.test(tagName)) {
+      if (isClosing) {
+        chunks.push(`</${tagName}>`);
+      } else {
+        const selfClosing = body.endsWith("/");
+        const rawAttrs =
+          spaceIdx === -1 ? "" : body.slice(spaceIdx, selfClosing ? body.length - 1 : body.length);
+        const safeAttrs = parseAllowedTagAttributes(rawAttrs);
+        chunks.push(`<${tagName}${safeAttrs}${selfClosing ? " /" : ""}>`);
+      }
+    }
+    i = gt + 1;
+  }
+
+  return normalizeMarkdownLines(chunks.join("").replace(/[ \t]{2,}/g, " "));
 }
 
 async function captureSemanticDomTree(

@@ -1071,6 +1071,8 @@ export interface RunBenchmarksOptions {
   readonly tools?: readonly BenchmarkToolId[];
   readonly iterations?: number;
   readonly adapters?: readonly BenchmarkToolAdapter[];
+  /** Skip probing for a local browser binary (useful when running custom mock adapters). */
+  readonly skipBrowserProbe?: boolean;
 }
 
 /**
@@ -1097,7 +1099,10 @@ export async function runBenchmarkSuite(
       ? allAdapters.filter((a) => options.tools?.includes(a.tool))
       : allAdapters;
 
-  const browserProbe = await probeSandboxedBrowserAvailability();
+  const browserProbe =
+    options.skipBrowserProbe === true
+      ? ({ available: false, reason: "browser probe skipped by caller" } as const)
+      : await probeSandboxedBrowserAvailability();
   const browserChannel = browserProbe.available ? browserProbe.channel : null;
 
   const server: FixtureServer = startFixtureServer();

@@ -603,32 +603,118 @@ if (target) {
 `;
 }
 
+const STATIC_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+function decodeHtmlEntitiesOnce(input: string): string {
+  return input.replace(
+    /&(?:amp|lt|gt|quot|#39);/g,
+    (entity) => STATIC_HTML_ENTITIES[entity] ?? entity,
+  );
+}
+
+const STATIC_SKIP_SECTIONS = new Set<string>([
+  "script",
+  "style",
+  "noscript",
+  "template",
+  "svg",
+  "header",
+  "footer",
+  "nav",
+  "aside",
+  "head",
+]);
+
 /**
- * Static HTML-string-only baseline simulating what a string-based HTML->Markdown library
- * (without live Shadow DOM piercing or computed CSS visibility) extracts from raw HTML.
+ * Single-pass static HTML-string-only baseline simulating what a string-based HTML->Markdown
+ * converter (without live Shadow DOM piercing or computed CSS visibility) extracts from raw HTML.
  */
 export function extractStaticHtmlMarkdownBaseline(rawHtml: string): string {
-  // Strip script/style/nav/header/footer/aside via static regex (no computed CSS or Shadow DOM awareness).
-  let text = cleanHtmlString(rawHtml);
-  text = text.replace(/<(header|footer|nav|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
-  // Note: static HTML parsers cannot evaluate Shadow DOM scripts or computed CSS display:none cleanly.
-  text = text
-    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl: string, inner: string) => {
-      return `\n\n${"#".repeat(Number(lvl))} ${inner.replace(/<[^>]+>/g, "").trim()}\n\n`;
-    })
-    .replace(/<pre\b[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/gi, "\n\n```\n$1\n```\n\n")
-    .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1")
-    .replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, "\n| $1 |")
-    .replace(/<\/(td|th)>\s*<(td|th)\b[^>]*>/gi, " | ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
+  const cleaned = cleanHtmlString(rawHtml);
+  const out: string[] = [];
+  const skipStack: string[] = [];
+  let inPre = false;
+  let inRow = false;
+  let cellCountInRow = 0;
+
+  let i = 0;
+  const len = cleaned.length;
+  while (i < len) {
+    const lt = cleaned.indexOf("<", i);
+    if (lt === -1) {
+      if (skipStack.length === 0) {
+        out.push(decodeHtmlEntitiesOnce(cleaned.slice(i)));
+      }
+      break;
+    }
+    if (lt > i && skipStack.length === 0) {
+      const textChunk = decodeHtmlEntitiesOnce(cleaned.slice(i, lt));
+      out.push(inPre ? textChunk : textChunk.replace(/\s+/g, " "));
+    }
+
+    const gt = cleaned.indexOf(">", lt + 1);
+    if (gt === -1) {
+      break;
+    }
+    const inside = cleaned.slice(lt + 1, gt).trim();
+    const isClosing = inside.startsWith("/");
+    const body = isClosing ? inside.slice(1).trim() : inside;
+    const spaceIdx = body.search(/[\s/]/);
+    const tag = (spaceIdx === -1 ? body : body.slice(0, spaceIdx)).toLowerCase();
+
+    if (STATIC_SKIP_SECTIONS.has(tag)) {
+      if (!isClosing) {
+        skipStack.push(tag);
+      } else if (skipStack.at(-1) === tag) {
+        skipStack.pop();
+      }
+      i = gt + 1;
+      continue;
+    }
+
+    if (skipStack.length === 0) {
+      const heading = /^h([1-6])$/.exec(tag);
+      if (heading?.[1] !== undefined) {
+        out.push(isClosing ? "\n\n" : `\n\n${"#".repeat(Number(heading[1]))} `);
+      } else if (tag === "pre") {
+        inPre = !isClosing;
+        out.push(isClosing ? "\n```\n\n" : "\n\n```\n");
+      } else if (tag === "li") {
+        out.push(isClosing ? "\n" : "\n- ");
+      } else if (tag === "p" || tag === "blockquote") {
+        out.push("\n\n");
+      } else if (tag === "tr") {
+        if (!isClosing) {
+          inRow = true;
+          cellCountInRow = 0;
+          out.push("\n| ");
+        } else {
+          inRow = false;
+          out.push(" |\n");
+        }
+      } else if ((tag === "td" || tag === "th") && inRow && !isClosing) {
+        if (cellCountInRow > 0) {
+          out.push(" | ");
+        }
+        cellCountInRow += 1;
+      }
+    }
+    i = gt + 1;
+  }
+
+  return out
+    .join("")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line, idx, arr) => line.length > 0 || (idx > 0 && (arr[idx - 1]?.length ?? 0) > 0))
+    .join("\n")
     .trim();
-  return text;
 }
 
 /**
