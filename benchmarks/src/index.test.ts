@@ -8,11 +8,16 @@ import {
   type BenchmarkToolAdapter,
   buildDocsMarkdownFixtureHtml,
   computePercentile,
+  evaluateMarkdownAgainstSpec,
   evaluateMarkdownFidelity,
   extractStaticHtmlMarkdownBaseline,
   formatBenchmarkMarkdownReport,
+  formatMarkdownEvalReport,
+  loadOptionalMdream,
+  MARKDOWN_EVAL_FIXTURES,
   PlaywriterAdapter,
   runBenchmarkSuite,
+  runMarkdownEvaluation,
   startFixtureServer,
 } from "./index.ts";
 
@@ -38,6 +43,9 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
         "/iframe-child",
         "/mutations",
         "/docs-markdown",
+        "/dashboard-markdown",
+        "/product-shadow-iframe",
+        "/product-iframe-warranty",
         "/parallel-tab?id=7",
         "/react-devtools",
         "/react-devtools.js",
@@ -70,6 +78,21 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
     expect(staticEval.rawHtmlChars).toBeGreaterThan(4000);
   });
 
+  test("evaluates all three multi-page markdown fixtures against static HTML baseline", () => {
+    expect(MARKDOWN_EVAL_FIXTURES).toHaveLength(3);
+    for (const spec of MARKDOWN_EVAL_FIXTURES) {
+      const html = spec.buildHtml();
+      const staticMd = extractStaticHtmlMarkdownBaseline(html);
+      const result = evaluateMarkdownAgainstSpec(staticMd, html, spec, 0.4);
+      expect(result.fixtureId).toBe(spec.id);
+      expect(result.rawHtmlChars).toBeGreaterThan(2500);
+      expect(result.bloatLeaks.length).toBeGreaterThanOrEqual(1);
+      if (spec.shadowPhrases.length > 0) {
+        expect(result.shadowDomCaptured).toBe(false);
+      }
+    }
+  });
+
   test("computes accurate p50/p95 percentiles", () => {
     expect(computePercentile([10, 20, 30, 40, 100], 0.5)).toBe(30);
     expect(computePercentile([10, 20, 30, 40, 100], 0.95)).toBe(88);
@@ -77,10 +100,15 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
   });
 
   test("auto-skips unavailable external playwriter cleanly without faking results", async () => {
-    const adapter = new PlaywriterAdapter();
+    const adapter = new PlaywriterAdapter({ benchDir: "" });
     const avail = await adapter.isAvailable();
     expect(avail.available).toBe(false);
     expect(avail.reason).toBeDefined();
+
+    const missingDirAdapter = new PlaywriterAdapter({ benchDir: "/nonexistent/playwriter-dir" });
+    const missingAvail = await missingDirAdapter.isAvailable();
+    expect(missingAvail.available).toBe(false);
+    expect(missingAvail.reason).toContain("not found");
 
     const metric = await adapter.runScenario("synthetic-form-and-validation", {
       fixtureUrl: "http://127.0.0.1:0",
@@ -92,11 +120,46 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
     expect(metric.skipReason).toBeDefined();
   });
 
+  test("auto-skips unavailable external @mdream/js cleanly and renders markdown-eval reports", async () => {
+    const probe = await loadOptionalMdream("");
+    expect(probe.available).toBe(false);
+    expect(probe.reason).toContain("MDREAM_BENCH_DIR");
+
+    const missingProbe = await loadOptionalMdream("/nonexistent/mdream-dir");
+    expect(missingProbe.available).toBe(false);
+    expect(missingProbe.reason).toContain("not found");
+
+    const evalReport = await runMarkdownEvaluation({
+      iterations: 2,
+      mdreamDir: "",
+      skipBrowserProbe: true,
+    });
+    expect(evalReport.sandboxEnforced).toBe(true);
+    expect(evalReport.mdreamAvailable).toBe(false);
+    expect(evalReport.fixtures).toHaveLength(3);
+    expect(
+      evalReport.results.some(
+        (r) => r.extractor === "static-html-baseline" && r.status === "measured",
+      ),
+    ).toBe(true);
+    expect(
+      evalReport.results.some(
+        (r) => r.extractor === "mdream-minimal-raw-html" && r.status === "skipped",
+      ),
+    ).toBe(true);
+
+    const rendered = formatMarkdownEvalReport(evalReport);
+    expect(rendered).toContain("# Pure-DOM vs `@mdream/js` Markdown Extraction Evaluation");
+    expect(rendered).toContain("## Extractor Summary");
+    expect(rendered).toContain("## Per-Fixture Breakdown");
+    expect(rendered).toContain("skipped");
+  });
+
   test("runs comparative adapters and renders structured JSON + Markdown reports", async () => {
     const stubAdapter: BenchmarkToolAdapter = {
       tool: "oxi-browser-use",
       async isAvailable() {
-        return { available: true };
+        return { available: true, version: "0.1.0" };
       },
       async runScenario(scenario: BenchmarkScenarioId): Promise<BenchmarkScenarioMetric> {
         return {
@@ -125,8 +188,9 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
 
     const report = await runBenchmarkSuite({
       scenarios: ["synthetic-form-and-validation", "high-dpr-scroll-and-clipping-screenshot"],
-      adapters: [stubAdapter, new PlaywriterAdapter()],
+      adapters: [stubAdapter, new PlaywriterAdapter({ benchDir: "" })],
       skipBrowserProbe: true,
+      mdreamDir: "",
     });
 
     expect(report.sandboxEnforced).toBe(true);
