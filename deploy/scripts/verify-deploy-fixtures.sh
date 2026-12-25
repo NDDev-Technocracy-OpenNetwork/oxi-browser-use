@@ -15,6 +15,8 @@
 #    to the prior official extension ID.
 # 6. macOS isolated install + rollback work without touching local policy plists.
 # 7. Invalid inputs (bad extension ID, non-HTTPS update URL, unsupported channel) fail closed.
+# 8. Rollback ownership guard leaves pre-existing oxi-browser-use files untouched when
+#    neither .bak nor .absent markers exist in --state-dir.
 
 set -euo pipefail
 
@@ -67,6 +69,17 @@ assert_file_content() {
   actual="$(cat "$path")"
   if [[ "$actual" != "$expected" ]]; then
     fail "content mismatch in $path"
+  fi
+}
+
+assert_files_identical() {
+  local expected="$1"
+  local actual="$2"
+  if [[ ! -f "$actual" ]]; then
+    fail "expected file $actual to exist"
+  fi
+  if ! cmp -s "$expected" "$actual"; then
+    fail "byte-for-byte content mismatch in $actual"
   fi
 }
 
@@ -414,5 +427,66 @@ fi
 if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --telemetry-mode verbose >/dev/null 2>&1; then
   fail "accepted invalid telemetry mode"
 fi
+
+printf '8. Testing rollback ownership guard preserves pre-existing files without rollback markers...\n'
+UNTRACKED_ROOT="${WORK_DIR}/untracked-rollback-root"
+UNTRACKED_HOME="${UNTRACKED_ROOT}/home/tester"
+EMPTY_STATE_DIR="${WORK_DIR}/empty-state-dir"
+EXPECTED_DIR="${WORK_DIR}/untracked-expected"
+
+UNTRACKED_MANIFEST="${UNTRACKED_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json"
+UNTRACKED_POLICY="${UNTRACKED_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json"
+UNTRACKED_ADMISSION="${UNTRACKED_HOME}/.config/oxi-browser-use/admission.json"
+
+mkdir -p \
+  "$(dirname "$UNTRACKED_MANIFEST")" \
+  "$(dirname "$UNTRACKED_POLICY")" \
+  "$(dirname "$UNTRACKED_ADMISSION")" \
+  "$EMPTY_STATE_DIR" \
+  "$EXPECTED_DIR"
+
+printf '{\n  "name": "ai.nddev.oxi.browser_use",\n  "description": "pre-existing custom manifest",\n  "path": "/opt/custom/oxi-browser-use",\n  "type": "stdio",\n  "allowed_origins": ["chrome-extension://%s/"]\n}\n' "$OFFICIAL_EXT_ID" > "$UNTRACKED_MANIFEST"
+printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "https://example.invalid/pre-existing/update.xml"\n    }\n  }\n}\n' "$OFFICIAL_EXT_ID" > "$UNTRACKED_POLICY"
+printf '{\n  "version": 1,\n  "extension_ids": [\n    "%s"\n  ]\n}\n' "$OFFICIAL_EXT_ID" > "$UNTRACKED_ADMISSION"
+
+cp "$UNTRACKED_MANIFEST" "${EXPECTED_DIR}/manifest.json"
+cp "$UNTRACKED_POLICY" "${EXPECTED_DIR}/policy.json"
+cp "$UNTRACKED_ADMISSION" "${EXPECTED_DIR}/admission.json"
+
+DRY_RUN_OUT="$("$ROLLBACK_SCRIPT" \
+  --dry-run \
+  --root "$UNTRACKED_ROOT" \
+  --home "$UNTRACKED_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --rollback-policy \
+  --state-dir "$EMPTY_STATE_DIR")"
+
+if [[ "$DRY_RUN_OUT" != *"no rollback backup or marker found for ${UNTRACKED_MANIFEST}; leaving untouched"* ]]; then
+  fail "dry-run did not report leaving untracked manifest untouched"
+fi
+if [[ "$DRY_RUN_OUT" != *"no rollback backup or marker found for ${UNTRACKED_ADMISSION}; leaving untouched"* ]]; then
+  fail "dry-run did not report leaving untracked admission.json untouched"
+fi
+if [[ "$DRY_RUN_OUT" != *"no rollback backup or marker found for ${UNTRACKED_POLICY}; leaving untouched"* ]]; then
+  fail "dry-run did not report leaving untracked policy untouched"
+fi
+if [[ "$DRY_RUN_OUT" == *"remove freshly installed file"* ]]; then
+  fail "dry-run unexpectedly planned removal without an .absent marker"
+fi
+
+"$ROLLBACK_SCRIPT" \
+  --root "$UNTRACKED_ROOT" \
+  --home "$UNTRACKED_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --rollback-policy \
+  --state-dir "$EMPTY_STATE_DIR" >/dev/null
+
+assert_files_identical "${EXPECTED_DIR}/manifest.json" "$UNTRACKED_MANIFEST"
+assert_files_identical "${EXPECTED_DIR}/policy.json" "$UNTRACKED_POLICY"
+assert_files_identical "${EXPECTED_DIR}/admission.json" "$UNTRACKED_ADMISSION"
 
 printf 'DEPLOY_FIXTURES_OK\n'
