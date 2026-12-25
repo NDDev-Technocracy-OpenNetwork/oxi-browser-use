@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::oneshot;
 
 use crate::config::LOCAL_DEVICE;
-use crate::control::{CONTROL_TIMEOUT, request};
+use crate::control::{CONTROL_TIMEOUT, request, request_timeout};
 use crate::error::HostError;
 use crate::paths::{ensure_private_dir, read_private_file};
 
@@ -163,8 +163,9 @@ where
     // Only the public contract is reachable from another device, not host-local requests.
     let reply = match line.and_then(|line| serde_json::from_value::<Request>(line).ok()) {
         Some(query) => {
+            let timeout = request_timeout(&query);
             LocalUnixTransport::new(LOCAL_DEVICE, socket.to_path_buf())?
-                .with_timeout(CONTROL_TIMEOUT)
+                .with_timeout(timeout)
                 .send(&query)
                 .await?
         }

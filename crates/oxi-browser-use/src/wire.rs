@@ -2,7 +2,8 @@
 //! that extend the public contract on the same private daemon socket.
 
 use oxi_browser_use_contract::{
-    BrowserChannel, OwnerTabAuditEntry, Refusal, TargetRef, TelemetryMode,
+    AuthorizedLoginReport, BrowserChannel, OwnerTabAuditEntry, Refusal, RoutineConsentGrant,
+    TargetRef, TelemetryMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -293,6 +294,19 @@ pub enum ExtensionMessage {
         #[serde(default)]
         entries: Vec<OwnerTabAuditEntry>,
     },
+    /// Answer to `session_login`.
+    SessionLoginResult {
+        /// Correlation identifier.
+        request_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Metadata-only login report on completion (including `owner_handoff_required`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<AuthorizedLoginReport>,
+        /// Failure if the login workflow was refused or could not run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<WireError>,
+    },
     /// Any message type this host does not know.
     #[serde(other)]
     Unknown,
@@ -490,6 +504,36 @@ pub enum HostMessage {
         /// Optional maximum number of entries to return.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+    },
+    /// Execute a secret-isolated, extension-mediated native-autofill login on an owned session.
+    SessionLogin {
+        /// Correlation identifier.
+        request_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation kept only in `storage.session`.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Canonical allowed web origin (`http://` or `https://`).
+        allowed_origin: String,
+        /// Login entry URL sharing `allowed_origin`.
+        login_url: String,
+        /// Expected post-auth URL prefix within `allowed_origin`.
+        authenticated_url_prefix: String,
+        /// Optional existing owned tab identifier inside `session_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<i64>,
+        /// Optional non-secret username or email hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_hint: Option<String>,
+        /// Bounded non-secret purpose string.
+        purpose: String,
+        /// Explicit structured routine-consent grants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_routine_consents: Vec<RoutineConsentGrant>,
+        /// Effective login timeout in milliseconds.
+        timeout_ms: u32,
     },
 }
 
@@ -850,5 +894,47 @@ mod tests {
         })
         .expect("orphan ack");
         assert_eq!(orphan_ack["reconcile_orphan_sessions"], json!(["s1"]));
+    }
+
+    #[test]
+    fn session_login_host_and_extension_messages_roundtrip() {
+        let host = HostMessage::SessionLogin {
+            request_id: "login-1".into(),
+            session_id: "s1".into(),
+            generation: "gen".into(),
+            reclaim_digest: "a".repeat(64),
+            allowed_origin: "https://app.example".into(),
+            login_url: "https://app.example/login".into(),
+            authenticated_url_prefix: "https://app.example/dashboard".into(),
+            tab_id: Some(7),
+            account_hint: Some("synth-bob".into()),
+            purpose: "Sign in".into(),
+            allowed_routine_consents: vec![],
+            timeout_ms: 15_000,
+        };
+        let encoded = serde_json::to_value(&host).expect("encode host login");
+        assert_eq!(encoded["type"], "session_login");
+        let decoded: HostMessage = serde_json::from_value(encoded).expect("decode host login");
+        assert_eq!(decoded, host);
+
+        let reply = json!({
+            "type": "session_login_result",
+            "request_id": "login-1",
+            "session_id": "s1",
+            "report": {
+                "session_id": "s1",
+                "tab_id": 7,
+                "outcome": "authenticated",
+                "handoff_reason": null,
+                "final_origin": "https://app.example",
+                "final_path": "/dashboard",
+                "autofill_used": true,
+                "consent_accepted": false,
+                "recovered_popup": false,
+                "elapsed_ms": 110
+            }
+        });
+        let parsed: ExtensionMessage = serde_json::from_value(reply.clone()).expect("parse reply");
+        assert_eq!(serde_json::to_value(parsed).expect("encode reply"), reply);
     }
 }

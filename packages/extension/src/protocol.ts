@@ -1,7 +1,13 @@
 // Native Messaging envelope shared with crates/oxi-browser-use/src/wire.rs. Chrome frames the
 // messages; host messages above 500 KiB arrive as base64 `part` slices.
 
-import type { OwnerTabAuditEntry, TelemetryMode } from "./contract.generated.ts";
+import type {
+  AuthorizedLoginReport,
+  OwnerTabAuditEntry,
+  RoutineConsentGrant,
+  TelemetryMode,
+} from "./contract.generated.ts";
+import { DEFAULT_LOGIN_TIMEOUT_MS } from "./contract.generated.ts";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -111,7 +117,27 @@ export type ExtensionMessage =
       type: "owner_tab_audit_result";
       request_id: string;
       entries: OwnerTabAuditEntry[];
+    }
+  | {
+      type: "session_login_result";
+      request_id: string;
+      session_id: string;
+      report?: AuthorizedLoginReport;
+      error?: WireError;
     };
+
+export interface SessionLoginRequest {
+  readonly requestId: string;
+  readonly proof: OwnershipProof;
+  readonly allowedOrigin: string;
+  readonly loginUrl: string;
+  readonly authenticatedUrlPrefix: string;
+  readonly tabId: number | undefined;
+  readonly accountHint: string | undefined;
+  readonly purpose: string;
+  readonly allowedRoutineConsents: RoutineConsentGrant[];
+  readonly timeoutMs: number;
+}
 
 export interface OwnerTabAttachRequest {
   readonly leaseId: string;
@@ -185,7 +211,8 @@ export type HostMessage =
   | { type: "ping"; tsMs: number }
   | { type: "owner_tab_attach"; request: OwnerTabAttachRequest }
   | { type: "owner_tab_detach"; request: OwnerTabDetachRequest }
-  | { type: "owner_tab_audit_query"; requestId: string; limit: number | undefined };
+  | { type: "owner_tab_audit_query"; requestId: string; limit: number | undefined }
+  | { type: "session_login"; request: SessionLoginRequest };
 
 /** Failure with a stable code that is safe to report to the host. */
 export class ExtensionError extends Error {
@@ -386,6 +413,62 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
         type: "owner_tab_audit_query",
         requestId: text(raw, "request_id"),
         limit: typeof limit === "number" ? limit : undefined,
+      };
+    }
+    case "session_login": {
+      const tabId = raw.tab_id;
+      if (
+        tabId !== undefined &&
+        tabId !== null &&
+        (typeof tabId !== "number" || !Number.isSafeInteger(tabId) || tabId <= 0)
+      ) {
+        throw malformed("tab_id");
+      }
+      const accountHint = raw.account_hint;
+      if (accountHint !== undefined && accountHint !== null && typeof accountHint !== "string") {
+        throw malformed("account_hint");
+      }
+      const rawGrants = raw.allowed_routine_consents;
+      const allowedRoutineConsents: RoutineConsentGrant[] = [];
+      if (rawGrants !== undefined && rawGrants !== null) {
+        if (!Array.isArray(rawGrants)) {
+          throw malformed("allowed_routine_consents");
+        }
+        for (const item of rawGrants) {
+          if (!isObject(item)) {
+            throw malformed("allowed_routine_consents");
+          }
+          const decision = item.decision;
+          if (decision !== "allow" && decision !== "dismiss") {
+            throw malformed("allowed_routine_consents.decision");
+          }
+          allowedRoutineConsents.push({
+            origin: text(item, "origin"),
+            scope: text(item, "scope"),
+            expected_prompt_text: text(item, "expected_prompt_text"),
+            button_label: text(item, "button_label"),
+            decision,
+          });
+        }
+      }
+      const timeoutMs =
+        raw.timeout_ms === undefined || raw.timeout_ms === null
+          ? DEFAULT_LOGIN_TIMEOUT_MS
+          : integer(raw, "timeout_ms");
+      return {
+        type: "session_login",
+        request: {
+          requestId: text(raw, "request_id"),
+          proof: proof(raw),
+          allowedOrigin: text(raw, "allowed_origin"),
+          loginUrl: text(raw, "login_url"),
+          authenticatedUrlPrefix: text(raw, "authenticated_url_prefix"),
+          tabId: typeof tabId === "number" ? tabId : undefined,
+          accountHint: typeof accountHint === "string" ? accountHint : undefined,
+          purpose: text(raw, "purpose"),
+          allowedRoutineConsents,
+          timeoutMs,
+        },
       };
     }
     default:

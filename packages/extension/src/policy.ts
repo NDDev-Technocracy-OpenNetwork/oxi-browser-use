@@ -1,10 +1,17 @@
 // Fail-closed URL, domain, and CDP checks, and the overlay of managed, owner, and host settings.
 
-import type { TelemetryMode } from "./contract.generated.ts";
+import type { RoutineConsentGrant, TelemetryMode } from "./contract.generated.ts";
 import {
+  DEFAULT_LOGIN_TIMEOUT_MS,
   DEFAULT_OWNER_TAB_LEASE_TTL_SECS,
+  MAX_ACCOUNT_HINT_CHARS,
+  MAX_LOGIN_TIMEOUT_MS,
   MAX_OWNER_TAB_LEASE_TTL_SECS,
   MAX_OWNER_TAB_PURPOSE_CHARS,
+  MAX_ROUTINE_CONSENT_GRANTS,
+  MAX_ROUTINE_CONSENT_LABEL_CHARS,
+  MAX_ROUTINE_CONSENT_PROMPT_CHARS,
+  MIN_LOGIN_TIMEOUT_MS,
 } from "./contract.generated.ts";
 import type { HostPolicy, JsonObject } from "./protocol.ts";
 import { ExtensionError, isObject, isTelemetryMode, stringList } from "./protocol.ts";
@@ -56,6 +63,85 @@ const PURPOSE_SECRET_PREFIXES = [
 ] as const;
 
 const MAX_URL_PREFIX_CHARS = 512;
+const MAX_LOGIN_URL_CHARS = 2048;
+const MAX_FINAL_PATH_CHARS = 128;
+
+/**
+ * Material-obligation and permission-elevation consent terms that MUST fail closed to
+ * `owner_handoff_required` (`material_consent_required`). Kept strictly aligned with
+ * `MATERIAL_CONSENT_TERMS` in `crates/oxi-browser-use-contract/src/lib.rs`.
+ */
+export const MATERIAL_CONSENT_TERMS = [
+  "payment",
+  "billing",
+  "credit card",
+  "debit card",
+  "purchase",
+  "buy now",
+  "subscribe",
+  "subscription",
+  "fee",
+  "charge",
+  "invoice",
+  "wire transfer",
+  "bank transfer",
+  "transfer funds",
+  "delete account",
+  "permanently delete",
+  "erase",
+  "irreversible",
+  "admin access",
+  "full access",
+  "grant admin",
+  "write access",
+  "manage account",
+  "authorize app",
+  "grant permission",
+  "new permission",
+  "access your data",
+  "terms of service",
+  "terms and conditions",
+  "privacy policy",
+  "legal agreement",
+  "accept terms",
+  "agree to terms",
+  "binding contract",
+] as const;
+
+export function normalizeConsentPhrase(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+/** Whether `text` contains any material-obligation or permission-elevation term. */
+export function containsMaterialConsentTerm(text: string): boolean {
+  const normalized = normalizeConsentPhrase(text);
+  if (normalized.length === 0) {
+    return false;
+  }
+  const padded = ` ${normalized} `;
+  return MATERIAL_CONSENT_TERMS.some(
+    (term) => padded.includes(` ${term} `) || padded.includes(` ${term}s `),
+  );
+}
+
+function containsSecretPattern(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  if (PURPOSE_SECRET_MARKERS.some((marker) => lower.includes(marker))) {
+    return true;
+  }
+  for (const token of lower.split(/[\s=:,;"']+/)) {
+    if (PURPOSE_SECRET_PREFIXES.some((prefix) => token.startsWith(prefix))) {
+      return true;
+    }
+    if (token.length >= 32 && /^[a-z0-9]+$/.test(token)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Revision of the consent text in `_locales`. Raise it when the text changes in substance. */
 export const CONSENT_REVISION = 1;
@@ -259,6 +345,177 @@ export function clampOwnerTabTtlSecs(ttlSecs: number | undefined): number {
     throw new ExtensionError("invalid_configuration", "lease_ttl_secs must be positive");
   }
   return Math.min(value, MAX_OWNER_TAB_LEASE_TTL_SECS);
+}
+
+/** Clamp requested login timeout to `[MIN_LOGIN_TIMEOUT_MS, MAX_LOGIN_TIMEOUT_MS]`. */
+export function clampLoginTimeoutMs(timeoutMs: number | undefined): number {
+  const value = timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ExtensionError("invalid_configuration", "timeout_ms must be positive");
+  }
+  return Math.min(Math.max(value, MIN_LOGIN_TIMEOUT_MS), MAX_LOGIN_TIMEOUT_MS);
+}
+
+/** Validate a login entry URL strictly within `canonicalOrigin` and outside protected domains. */
+export function validateLoginUrl(
+  rawUrl: string,
+  canonicalOrigin: string,
+  protectedDomains: readonly string[],
+): string {
+  const trimmed = rawUrl.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_LOGIN_URL_CHARS ||
+    Array.from(rawUrl).some((ch) => ch < " ")
+  ) {
+    throw new ExtensionError("invalid_configuration", "login_url is invalid");
+  }
+  const compact = compactUrl(trimmed);
+  if (OWNER_TAB_RESTRICTED_SCHEMES.some((scheme) => compact.startsWith(scheme))) {
+    throw protectedDomainError();
+  }
+  if (!URL.canParse(trimmed)) {
+    throw new ExtensionError("invalid_configuration", "login_url is malformed");
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw protectedDomainError();
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new ExtensionError("invalid_configuration", "login_url must not embed credentials");
+  }
+  if (isDomainProtected(parsed.hostname, protectedDomains)) {
+    throw protectedDomainError();
+  }
+  if (parsed.origin !== canonicalOrigin) {
+    throw new ExtensionError("invalid_configuration", "login_url origin must match allowed_origin");
+  }
+  return parsed.href;
+}
+
+/** Validate and normalize `authenticated_url_prefix` strictly inside `canonicalOrigin`. */
+export function normalizeAuthenticatedUrlPrefix(
+  rawPrefix: string,
+  canonicalOrigin: string,
+  protectedDomains: readonly string[],
+): string {
+  if (rawPrefix.startsWith("/\\")) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      "authenticated_url_prefix must not contain backslash authority prefix",
+    );
+  }
+  const normalized = normalizeUrlPrefix(rawPrefix, canonicalOrigin, protectedDomains);
+  if (normalized === undefined) {
+    throw new ExtensionError("invalid_configuration", "authenticated_url_prefix is required");
+  }
+  return normalized;
+}
+
+/** Validate a non-secret account hint (username/email identifier only). */
+export function validateAccountHint(rawHint: string): string {
+  const trimmed = rawHint.trim();
+  const chars = Array.from(trimmed);
+  if (
+    chars.length === 0 ||
+    chars.length > MAX_ACCOUNT_HINT_CHARS ||
+    Array.from(rawHint).some((ch) => ch < " ")
+  ) {
+    throw new ExtensionError("invalid_configuration", "invalid account_hint");
+  }
+  if (containsSecretPattern(trimmed)) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      "account_hint must not contain credentials or secret tokens",
+    );
+  }
+  return trimmed;
+}
+
+function validateRoutineConsentField(raw: string, field: string, maxChars: number): string {
+  const trimmed = raw.trim();
+  const chars = Array.from(trimmed);
+  if (chars.length === 0 || chars.length > maxChars || Array.from(raw).some((ch) => ch < " ")) {
+    throw new ExtensionError("invalid_configuration", `invalid routine consent ${field}`);
+  }
+  if (containsSecretPattern(trimmed)) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      `routine consent ${field} must not contain secrets`,
+    );
+  }
+  if (containsMaterialConsentTerm(trimmed)) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      `routine consent ${field} must not authorize material obligations or elevated permissions`,
+    );
+  }
+  return trimmed;
+}
+
+/** Validate explicit structured routine consent grants against `canonicalOrigin` and policy. */
+export function validateRoutineConsentGrants(
+  grants: readonly RoutineConsentGrant[],
+  canonicalOrigin: string,
+  protectedDomains: readonly string[],
+): RoutineConsentGrant[] {
+  if (grants.length > MAX_ROUTINE_CONSENT_GRANTS) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      `allowed_routine_consents exceeds maximum of ${MAX_ROUTINE_CONSENT_GRANTS}`,
+    );
+  }
+  return grants.map((grant) => {
+    const grantOrigin = parseAllowedOrigin(grant.origin, protectedDomains);
+    if (grantOrigin !== canonicalOrigin) {
+      throw new ExtensionError(
+        "invalid_configuration",
+        "routine consent grant origin must match allowed_origin",
+      );
+    }
+    if (grant.decision !== "allow" && grant.decision !== "dismiss") {
+      throw new ExtensionError("invalid_configuration", "invalid routine consent decision");
+    }
+    return {
+      origin: grantOrigin,
+      scope: validateRoutineConsentField(grant.scope, "scope", MAX_ROUTINE_CONSENT_LABEL_CHARS),
+      expected_prompt_text: validateRoutineConsentField(
+        grant.expected_prompt_text,
+        "expected_prompt_text",
+        MAX_ROUTINE_CONSENT_PROMPT_CHARS,
+      ),
+      button_label: validateRoutineConsentField(
+        grant.button_label,
+        "button_label",
+        MAX_ROUTINE_CONSENT_LABEL_CHARS,
+      ),
+      decision: grant.decision,
+    };
+  });
+}
+
+/** Extract strictly non-secret canonical origin and bounded pathname (never query or fragment). */
+export function sanitizeFinalUrlMetadata(
+  rawUrl: string,
+  protectedDomains: readonly string[],
+): { finalOrigin: string; finalPath: string } {
+  const trimmed = rawUrl.trim();
+  if (
+    trimmed.length === 0 ||
+    isRestrictedUrl(trimmed) ||
+    isUrlProtected(trimmed, protectedDomains) ||
+    !URL.canParse(trimmed)
+  ) {
+    return { finalOrigin: "", finalPath: "" };
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { finalOrigin: "", finalPath: "" };
+  }
+  return {
+    finalOrigin: parsed.origin,
+    finalPath: parsed.pathname.slice(0, MAX_FINAL_PATH_CHARS),
+  };
 }
 
 const BLOCKED_METHODS = new Set([

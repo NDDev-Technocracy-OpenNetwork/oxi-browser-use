@@ -4,18 +4,25 @@ import {
   addProtectedDomain,
   CONSENT_REVISION,
   checkCdpAllowed,
+  clampLoginTimeoutMs,
   clampOwnerTabTtlSecs,
+  containsMaterialConsentTerm,
   isDomainProtected,
   isRestrictedUrl,
   isSameSite,
   isUrlProtected,
   matchesOwnerTabUrl,
+  normalizeAuthenticatedUrlPrefix,
   normalizeUrlPrefix,
   overlaySettings,
   parseAllowedOrigin,
   parseManagedSettings,
   parseOwnerSettings,
+  sanitizeFinalUrlMetadata,
+  validateAccountHint,
+  validateLoginUrl,
   validateOwnerTabPurpose,
+  validateRoutineConsentGrants,
 } from "./policy.ts";
 
 describe("URL checks", () => {
@@ -458,5 +465,92 @@ describe("owner-tab origin, prefix, purpose, and TTL validation", () => {
     expect(clampOwnerTabTtlSecs(120)).toBe(120);
     expect(clampOwnerTabTtlSecs(3600)).toBe(900);
     expect(() => clampOwnerTabTtlSecs(0)).toThrow();
+  });
+});
+
+describe("authorized login policy validation", () => {
+  const protectedDomains = ["bank.example"];
+  const origin = "https://app.example";
+
+  test("validates login_url, authenticated_url_prefix, account_hint, and timeout clamping", () => {
+    expect(validateLoginUrl("https://app.example/login", origin, protectedDomains)).toBe(
+      "https://app.example/login",
+    );
+    expect(() => validateLoginUrl("https://evil.example/login", origin, protectedDomains)).toThrow(
+      "match allowed_origin",
+    );
+    expect(() =>
+      validateLoginUrl("https://user:pass@app.example/login", origin, protectedDomains),
+    ).toThrow("credentials");
+    expect(() => validateLoginUrl("https://bank.example/login", origin, protectedDomains)).toThrow(
+      "protected",
+    );
+
+    expect(normalizeAuthenticatedUrlPrefix("/dashboard", origin, protectedDomains)).toBe(
+      "https://app.example/dashboard",
+    );
+    expect(() =>
+      normalizeAuthenticatedUrlPrefix("/\\evil.example", origin, protectedDomains),
+    ).toThrow();
+
+    expect(validateAccountHint("  synth-bob@corp.example  ")).toBe("synth-bob@corp.example");
+    expect(() => validateAccountHint("")).toThrow();
+    expect(() => validateAccountHint("password=secret")).toThrow("secret");
+    expect(() => validateAccountHint("a".repeat(129))).toThrow();
+
+    expect(clampLoginTimeoutMs(undefined)).toBe(15_000);
+    expect(clampLoginTimeoutMs(500)).toBe(1_000);
+    expect(clampLoginTimeoutMs(120_000)).toBe(60_000);
+    expect(() => clampLoginTimeoutMs(0)).toThrow();
+  });
+
+  test("rejects material-obligation consent terms and sanitizes final URL metadata", () => {
+    expect(containsMaterialConsentTerm("Confirm monthly fee")).toBe(true);
+    expect(containsMaterialConsentTerm("Grant_Admin")).toBe(true);
+    expect(containsMaterialConsentTerm("Accept Terms of Service")).toBe(true);
+    expect(containsMaterialConsentTerm("Confirm coffee feedback")).toBe(false);
+
+    expect(
+      validateRoutineConsentGrants(
+        [
+          {
+            origin,
+            scope: "workspace_session_confirm",
+            expected_prompt_text: "Keep this browser session active",
+            button_label: "Continue",
+            decision: "allow",
+          },
+        ],
+        origin,
+        protectedDomains,
+      ),
+    ).toHaveLength(1);
+
+    expect(() =>
+      validateRoutineConsentGrants(
+        [
+          {
+            origin,
+            scope: "payment_confirm",
+            expected_prompt_text: "Confirm session",
+            button_label: "Continue",
+            decision: "allow",
+          },
+        ],
+        origin,
+        protectedDomains,
+      ),
+    ).toThrow("material obligations");
+
+    expect(
+      sanitizeFinalUrlMetadata("https://app.example/dashboard?token=secret#hash", protectedDomains),
+    ).toEqual({
+      finalOrigin: "https://app.example",
+      finalPath: "/dashboard",
+    });
+    expect(sanitizeFinalUrlMetadata("https://bank.example/secret", protectedDomains)).toEqual({
+      finalOrigin: "",
+      finalPath: "",
+    });
   });
 });

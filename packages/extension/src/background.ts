@@ -3,6 +3,11 @@
 
 import type { ChromeApi, ChromePort, ChromeTab, Debuggee, MessageSender } from "./chrome.ts";
 import { extensionApi } from "./chrome.ts";
+import type {
+  AuthorizedLoginHandoffReason,
+  AuthorizedLoginOutcome,
+  AuthorizedLoginReport,
+} from "./contract.generated.ts";
 import { NATIVE_HOST_NAME, PROTOCOL_VERSION } from "./contract.generated.ts";
 import type { BorrowedOwnerTab, SessionTitle } from "./groups.ts";
 import {
@@ -13,20 +18,28 @@ import {
   sha256Hex,
 } from "./groups.ts";
 import { HANDOFF_DONE, HandoffRequests, notifyOwner, PersonalTab } from "./handoff.ts";
+import { isTabSafePostHandoff, runAuthorizedLogin, safeHandoffMessage } from "./login.ts";
 import type { EffectiveSettings, ManagedSettings, OwnerSettings } from "./policy.ts";
 import {
   addProtectedDomain,
   assertUrlAllowed,
   CONSENT_REVISION,
   checkCdpAllowed,
+  clampLoginTimeoutMs,
   isRestrictedUrl,
   isSameSite,
   isUrlProtected,
   matchesOwnerTabUrl,
+  normalizeAuthenticatedUrlPrefix,
   overlaySettings,
+  parseAllowedOrigin,
   parseManagedSettings,
   parseOwnerSettings,
   urlHost,
+  validateAccountHint,
+  validateLoginUrl,
+  validateOwnerTabPurpose,
+  validateRoutineConsentGrants,
 } from "./policy.ts";
 import type { PopupState } from "./popup.ts";
 import type {
@@ -39,6 +52,7 @@ import type {
   OwnershipProof,
   OwnerTabAttachRequest,
   OwnerTabDetachRequest,
+  SessionLoginRequest,
   TabInfo,
 } from "./protocol.ts";
 import {
@@ -77,7 +91,23 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RELOAD_DELAY_MS = 250;
 const SHARE_MENU = "share-tab";
 const REVOKE_MENU = "revoke-tab";
-const CAPABILITIES = ["cdp", "tab_groups", "handoff", "owner_tabs"];
+const MAX_LOGIN_AUDIT_ENTRIES = 64;
+const OWNED_GROUPS_STORAGE_KEY = "ownedGroups";
+const CAPABILITIES = ["cdp", "tab_groups", "handoff", "owner_tabs", "session_login"];
+
+/** Metadata-only audit entry for authorized logins; structurally omits passwords, cookies, queries, and account hints. */
+export interface LoginAuditEntry {
+  readonly session_id: string;
+  readonly origin: string;
+  readonly final_path: string;
+  readonly outcome: AuthorizedLoginOutcome;
+  readonly handoff_reason: AuthorizedLoginHandoffReason | null;
+  readonly autofill_used: boolean;
+  readonly consent_accepted: boolean;
+  readonly recovered_popup: boolean;
+  readonly elapsed_ms: number;
+  readonly recorded_at: number;
+}
 
 export type ConnectionState =
   | "starting"
@@ -171,6 +201,20 @@ export class ExtensionController {
   private readonly isolated = new Set<number>();
   /** Tabs whose debugging the owner stopped, or that could not be restored. */
   private readonly stopped = new Set<number>();
+  /** Sessions currently executing an extension-mediated secret-isolated login. */
+  private readonly blindLoginSessions = new Set<string>();
+  /** Tabs currently shielded by an active secret-isolated login barrier. */
+  private readonly blindLoginTabs = new Set<number>();
+  /** Tabs awaiting owner completion of a login handoff (CDP remains blocked until verified safe). */
+  private readonly pendingLoginHandoffTabs = new Set<number>();
+  /** Tabs where the user clicked Done while still on a password form; re-checked on navigation. */
+  private readonly handoffUserDoneWaitingSafe = new Set<number>();
+  /** Active abort controllers for in-flight authorized logins, keyed by sessionId. */
+  private readonly activeLogins = new Map<string, AbortController>();
+  /** Child popup tab IDs adopted during an active blind login, keyed by sessionId. */
+  private readonly loginSpawnedTabs = new Map<string, Set<number>>();
+  /** Bounded metadata-only login audit entries (empty whenever telemetryMode === "off"). */
+  private readonly loginAudit: LoginAuditEntry[] = [];
   private tabEvents: Promise<void> = Promise.resolve();
   private initialized: Promise<void> = Promise.resolve();
   private owner: OwnerSettings = parseOwnerSettings(undefined);
@@ -192,8 +236,16 @@ export class ExtensionController {
     this.settings = overlaySettings(this.owner, this.managed, undefined);
     this.groups = new GroupRegistry(api, {
       onAdopted: (sessionId, tab) => {
+        const tabId = tab.id ?? -1;
+        if (this.blindLoginSessions.has(sessionId)) {
+          if (tabId > 0) {
+            this.blindLoginTabs.add(tabId);
+            this.loginSpawnedTabs.get(sessionId)?.add(tabId);
+          }
+          return;
+        }
         this.reportTab(sessionId, "created", tab);
-        this.isolateIfHidden(tab.id ?? -1, tab.url, tab.pendingUrl);
+        this.isolateIfHidden(tabId, tab.url, tab.pendingUrl);
       },
       onReleased: (sessionId, tabId) => {
         this.tabReleased(sessionId, tabId);
@@ -224,12 +276,7 @@ export class ExtensionController {
       },
     });
     this.handoffs = new HandoffRequests(api, (sessionId, tabId) => {
-      this.send({
-        type: "handoff_state",
-        session_id: sessionId,
-        tab_id: tabId,
-        state: "user_done",
-      });
+      void this.handleHandoffUserDone(sessionId, tabId);
     });
     this.borrowed = new OwnerBorrowedRegistry(api, {
       strictIsolate: (tabId) => this.isolateBorrowedStrict(tabId),
@@ -269,6 +316,11 @@ export class ExtensionController {
   /** False until owner, managed policy, and host handshake all allow agent sessions. */
   get enabled(): boolean {
     return this.state === "ready";
+  }
+
+  /** Read-only view of bounded metadata-only login audit entries (empty when telemetry is off). */
+  getLoginAuditEntries(): readonly LoginAuditEntry[] {
+    return this.loginAudit;
   }
 
   /** Registers every listener synchronously, as Chrome requires to wake a service worker. */
@@ -322,6 +374,7 @@ export class ExtensionController {
     });
     api.tabs.onRemoved.addListener((tabId) => {
       later(async () => {
+        this.clearBlindLoginTabState(tabId);
         const hadBacklog = this.groups.hasCleanupBacklog();
         await this.handoffs.clear(tabId);
         await this.groups.tabRemoved(tabId);
@@ -370,7 +423,19 @@ export class ExtensionController {
     });
     api.webNavigation.onCompleted.addListener(({ tabId, frameId }) => {
       if (frameId === 0) {
-        later(() => this.handoffs.pageLoaded(tabId));
+        later(async () => {
+          await this.handoffs.pageLoaded(tabId);
+          if (
+            this.handoffUserDoneWaitingSafe.has(tabId) &&
+            this.pendingLoginHandoffTabs.has(tabId) &&
+            !this.blindLoginTabs.has(tabId)
+          ) {
+            const sessionId = this.sessionOf(tabId);
+            if (sessionId !== undefined) {
+              await this.handleHandoffUserDone(sessionId, tabId);
+            }
+          }
+        });
       }
     });
     api.debugger.onEvent.addListener((source, method, params) => {
@@ -568,6 +633,7 @@ export class ExtensionController {
   private async stop(state: ConnectionState): Promise<void> {
     const alreadyStopped = this.state === state && this.port === undefined;
     this.setState(state);
+    this.abortAllActiveLogins();
     await this.borrowed.detachAll("kill_switch");
     const { port } = this;
     this.closePort();
@@ -632,6 +698,7 @@ export class ExtensionController {
       return;
     }
     console.info(`native host disconnected: ${reason}`);
+    this.abortAllActiveLogins();
     this.closePort();
     if (this.state !== "version_mismatch") {
       this.setState("host_unavailable");
@@ -764,6 +831,16 @@ export class ExtensionController {
           request_id: message.requestId,
           entries: this.borrowed.auditEntries(message.limit),
         });
+        return;
+      case "session_login":
+        this.sessionLogin(message.request).catch((error: unknown) => {
+          this.send({
+            type: "session_login_result",
+            request_id: message.request.requestId,
+            session_id: message.request.proof.sessionId,
+            error: ExtensionError.from(error).toWire(),
+          });
+        });
     }
   }
 
@@ -809,6 +886,7 @@ export class ExtensionController {
     this.protectPages();
     this.setState(policy.enabled ? "ready" : "host_disabled");
     if (!policy.enabled) {
+      this.abortAllActiveLogins();
       this.borrowed
         .detachAll("host_disabled")
         .finally(() => this.supervisor.detachAll().catch(logFailure))
@@ -835,6 +913,7 @@ export class ExtensionController {
     );
     for (const { closedTabs } of results) {
       for (const tabId of closedTabs) {
+        this.clearBlindLoginTabState(tabId);
         this.forgetTab(tabId);
       }
     }
@@ -851,6 +930,7 @@ export class ExtensionController {
     );
     for (const { closedTabs } of results) {
       for (const tabId of closedTabs) {
+        this.clearBlindLoginTabState(tabId);
         this.forgetTab(tabId);
       }
     }
@@ -869,6 +949,7 @@ export class ExtensionController {
       this.beforeCloseOwned(owned, sessionId),
     );
     for (const tabId of closedTabs) {
+      this.clearBlindLoginTabState(tabId);
       this.forgetTab(tabId);
     }
     if (this.groups.activeCount === 0) {
@@ -964,6 +1045,7 @@ export class ExtensionController {
     proof: OwnershipProof,
     keepTabs: boolean,
   ): Promise<CleanupReportMessage> {
+    this.abortSessionLogin(proof.sessionId);
     const borrowed = this.borrowed.bySession(proof.sessionId);
     if (borrowed !== undefined) {
       // Never-close invariant: borrowed owner tabs strictly detach chrome.debugger ONLY.
@@ -978,10 +1060,12 @@ export class ExtensionController {
       await this.beforeCloseOwned(owned, proof.sessionId);
     });
     for (const tabId of report.closed_tabs) {
+      this.clearBlindLoginTabState(tabId);
       this.forgetTab(tabId);
     }
     if (report.surviving_tabs.length === 0) {
       for (const tabId of tabIds) {
+        this.clearBlindLoginTabState(tabId);
         this.forgetTab(tabId);
       }
     }
@@ -1066,6 +1150,364 @@ export class ExtensionController {
     await this.handoffs.request(sessionId, tabId, message);
   }
 
+  // Secret-isolated authorized native-autofill login
+
+  private isBlindProtected(sessionId: string | undefined, tabId: number | undefined): boolean {
+    if (sessionId !== undefined && this.blindLoginSessions.has(sessionId)) {
+      return true;
+    }
+    return (
+      tabId !== undefined &&
+      (this.blindLoginTabs.has(tabId) || this.pendingLoginHandoffTabs.has(tabId))
+    );
+  }
+
+  private clearBlindLoginTabState(tabId: number): void {
+    this.blindLoginTabs.delete(tabId);
+    this.pendingLoginHandoffTabs.delete(tabId);
+    this.handoffUserDoneWaitingSafe.delete(tabId);
+    for (const spawned of this.loginSpawnedTabs.values()) {
+      spawned.delete(tabId);
+    }
+  }
+
+  private abortSessionLogin(sessionId: string): void {
+    const controller = this.activeLogins.get(sessionId);
+    if (controller !== undefined) {
+      // Let sessionLogin()'s catch block finish detaching & blanking/closing tabs before
+      // releaseBarrier() clears blindLoginSessions and blindLoginTabs (zero-gap barrier).
+      controller.abort();
+      return;
+    }
+    this.blindLoginSessions.delete(sessionId);
+    const spawned = this.loginSpawnedTabs.get(sessionId);
+    if (spawned !== undefined) {
+      for (const tabId of spawned) {
+        this.blindLoginTabs.delete(tabId);
+      }
+      this.loginSpawnedTabs.delete(sessionId);
+    }
+  }
+
+  private abortAllActiveLogins(): void {
+    const sessions = new Set<string>([
+      ...this.activeLogins.keys(),
+      ...this.blindLoginSessions,
+      ...this.loginSpawnedTabs.keys(),
+    ]);
+    for (const sessionId of sessions) {
+      this.abortSessionLogin(sessionId);
+    }
+  }
+
+  private async verifyOwnedGroupProof(proof: OwnershipProof): Promise<void> {
+    if (
+      proof.generation === "" ||
+      !/^[0-9a-f]{64}$/.test(proof.reclaimDigest) ||
+      (await sha256Hex(proof.generation)) !== proof.reclaimDigest
+    ) {
+      throw new ExtensionError("unauthorized_caller", "invalid session ownership proof");
+    }
+    const stored = await this.call(this.api.storage.session.get(OWNED_GROUPS_STORAGE_KEY));
+    const groups = Array.isArray(stored[OWNED_GROUPS_STORAGE_KEY])
+      ? stored[OWNED_GROUPS_STORAGE_KEY]
+      : [];
+    const matched = groups.some(
+      (entry) =>
+        isObject(entry) &&
+        entry.sessionId === proof.sessionId &&
+        entry.reclaimDigest === proof.reclaimDigest &&
+        entry.closing !== true,
+    );
+    if (!matched) {
+      throw new ExtensionError(
+        "unauthorized_caller",
+        "session proof does not match an owned group",
+      );
+    }
+  }
+
+  private recordLoginAudit(report: AuthorizedLoginReport): void {
+    if (this.settings.telemetryMode === "off") {
+      return;
+    }
+    this.loginAudit.unshift({
+      session_id: report.session_id,
+      origin: report.final_origin,
+      final_path: report.final_path,
+      outcome: report.outcome,
+      handoff_reason: report.handoff_reason,
+      autofill_used: report.autofill_used,
+      consent_accepted: report.consent_accepted,
+      recovered_popup: report.recovered_popup,
+      elapsed_ms: report.elapsed_ms,
+      recorded_at: Date.now(),
+    });
+    if (this.loginAudit.length > MAX_LOGIN_AUDIT_ENTRIES) {
+      this.loginAudit.length = MAX_LOGIN_AUDIT_ENTRIES;
+    }
+  }
+
+  private async handleHandoffUserDone(sessionId: string, tabId: number): Promise<void> {
+    if (!this.pendingLoginHandoffTabs.has(tabId)) {
+      this.send({
+        type: "handoff_state",
+        session_id: sessionId,
+        tab_id: tabId,
+        state: "user_done",
+      });
+      return;
+    }
+    const safe = await isTabSafePostHandoff(this.api, tabId, this.settings.protectedDomains, (id) =>
+      this.supervisor.detachStrict(id),
+    );
+    if (!safe) {
+      // Tab still carries a password input or hidden/loading state: keep CDP blocked!
+      this.handoffUserDoneWaitingSafe.add(tabId);
+      return;
+    }
+    this.pendingLoginHandoffTabs.delete(tabId);
+    this.handoffUserDoneWaitingSafe.delete(tabId);
+    if (this.groups.owns(sessionId, tabId)) {
+      void this.reportLiveTab(sessionId, "updated", tabId);
+    }
+    this.send({
+      type: "handoff_state",
+      session_id: sessionId,
+      tab_id: tabId,
+      state: "user_done",
+    });
+    // Re-check any sibling auth-involved tabs in this session still shielded by pendingLoginHandoffTabs.
+    const siblingPending = this.groups
+      .tabIds(sessionId)
+      .filter((otherId) => otherId !== tabId && this.pendingLoginHandoffTabs.has(otherId));
+    for (const otherId of siblingPending) {
+      const otherSafe = await isTabSafePostHandoff(
+        this.api,
+        otherId,
+        this.settings.protectedDomains,
+        (id) => this.supervisor.detachStrict(id),
+      );
+      if (otherSafe) {
+        this.pendingLoginHandoffTabs.delete(otherId);
+        this.handoffUserDoneWaitingSafe.delete(otherId);
+        if (this.groups.owns(sessionId, otherId)) {
+          void this.reportLiveTab(sessionId, "updated", otherId);
+        }
+        this.send({
+          type: "handoff_state",
+          session_id: sessionId,
+          tab_id: otherId,
+          state: "user_done",
+        });
+      } else {
+        this.handoffUserDoneWaitingSafe.add(otherId);
+      }
+    }
+    this.finishUpdateWhenIdle();
+  }
+
+  private async sessionLogin(request: SessionLoginRequest): Promise<void> {
+    this.requireEnabled();
+    if (this.pendingUpdate !== undefined) {
+      throw new ExtensionError("handoff_in_progress", "an extension update is waiting");
+    }
+    const { sessionId } = request.proof;
+    if (this.borrowed.hasSession(sessionId) || this.personal.hasSession(sessionId)) {
+      throw new ExtensionError(
+        "unauthorized_caller",
+        "authorized login is restricted to isolated agent tab-group sessions",
+      );
+    }
+    await this.verifyOwnedGroupProof(request.proof);
+    if (request.tabId !== undefined) {
+      if (
+        this.borrowed.hasTab(request.tabId) ||
+        this.personal.sharedTabId === request.tabId ||
+        !this.groups.owns(sessionId, request.tabId)
+      ) {
+        throw new ExtensionError(
+          "unauthorized_caller",
+          "tab does not belong to this isolated session",
+        );
+      }
+    }
+    if (this.blindLoginSessions.has(sessionId)) {
+      throw new ExtensionError(
+        "handoff_in_progress",
+        "authorized login is already active for this session",
+      );
+    }
+
+    // Validate request parameters fail-closed before arming tabs or navigating.
+    const canonicalOrigin = parseAllowedOrigin(
+      request.allowedOrigin,
+      this.settings.protectedDomains,
+    );
+    validateLoginUrl(request.loginUrl, canonicalOrigin, this.settings.protectedDomains);
+    normalizeAuthenticatedUrlPrefix(
+      request.authenticatedUrlPrefix,
+      canonicalOrigin,
+      this.settings.protectedDomains,
+    );
+    if (request.accountHint !== undefined) {
+      validateAccountHint(request.accountHint);
+    }
+    validateOwnerTabPurpose(request.purpose);
+    validateRoutineConsentGrants(
+      request.allowedRoutineConsents,
+      canonicalOrigin,
+      this.settings.protectedDomains,
+    );
+    clampLoginTimeoutMs(request.timeoutMs);
+
+    // Arm the full-lifecycle blind secret isolation barrier BEFORE creating/touching any tab!
+    this.blindLoginSessions.add(sessionId);
+    const abort = new AbortController();
+    this.activeLogins.set(sessionId, abort);
+    const spawnedTabs = new Set<number>();
+    this.loginSpawnedTabs.set(sessionId, spawnedTabs);
+    const shieldedTabs = new Set<number>();
+
+    let targetTabId = request.tabId;
+    let createdForLogin = false;
+
+    const releaseBarrier = (): void => {
+      if (this.activeLogins.get(sessionId) === abort) {
+        this.activeLogins.delete(sessionId);
+      }
+      this.blindLoginSessions.delete(sessionId);
+      this.loginSpawnedTabs.delete(sessionId);
+      for (const id of shieldedTabs) {
+        this.blindLoginTabs.delete(id);
+      }
+      for (const id of spawnedTabs) {
+        this.blindLoginTabs.delete(id);
+      }
+    };
+
+    try {
+      // Purge all pre-existing agent SetupJournal init scripts, bindings, Fetch interception,
+      // and debugger attachments on every open tab in this session before login_url can load.
+      for (const existingTabId of this.groups.tabIds(sessionId)) {
+        this.blindLoginTabs.add(existingTabId);
+        shieldedTabs.add(existingTabId);
+        await this.supervisor.isolateStrict(existingTabId);
+      }
+
+      if (targetTabId === undefined) {
+        const created = await this.groups.createTab(sessionId, "about:blank");
+        if (created.id === undefined) {
+          throw new ExtensionError("browser_error", "Chrome returned a tab without an ID");
+        }
+        targetTabId = created.id;
+        createdForLogin = true;
+        this.blindLoginTabs.add(targetTabId);
+        shieldedTabs.add(targetTabId);
+      }
+
+      const result = await runAuthorizedLogin(request, targetTabId, createdForLogin, {
+        api: this.api,
+        protectedDomains: this.settings.protectedDomains,
+        signal: abort.signal,
+        detachStrict: (id) => this.supervisor.detachStrict(id),
+        getSpawnedPopupTabs: () => [...spawnedTabs].filter((id) => this.groups.owns(sessionId, id)),
+        closeTab: async (id) => {
+          await this.supervisor.detachStrict(id).catch(() => undefined);
+          await this.groups.closeTab(sessionId, id).catch(() => undefined);
+          this.clearBlindLoginTabState(id);
+        },
+      });
+
+      const { report } = result;
+      if (report.outcome === "owner_handoff_required") {
+        // Shield ALL auth-involved tabs (report.tab_id, targetTabId, and any remaining live
+        // spawned popups) in pendingLoginHandoffTabs BEFORE clearing blindLoginTabs.
+        const handoffProtectedTabs = new Set<number>([report.tab_id]);
+        if (this.groups.owns(sessionId, targetTabId)) {
+          handoffProtectedTabs.add(targetTabId);
+        }
+        for (const popupId of spawnedTabs) {
+          if (this.groups.owns(sessionId, popupId)) {
+            handoffProtectedTabs.add(popupId);
+          }
+        }
+        for (const protectedTabId of handoffProtectedTabs) {
+          this.pendingLoginHandoffTabs.add(protectedTabId);
+          this.handoffUserDoneWaitingSafe.delete(protectedTabId);
+        }
+        releaseBarrier();
+        const reason = report.handoff_reason ?? "login_rejected";
+        await this.handoffs
+          .request(sessionId, report.tab_id, result.handoffMessage ?? safeHandoffMessage(reason))
+          .catch(logFailure);
+        this.recordLoginAudit(report);
+        this.send({
+          type: "session_login_result",
+          request_id: request.requestId,
+          session_id: sessionId,
+          report,
+        });
+      } else {
+        // Verified safe post-auth release gate already passed and debugger is detached.
+        this.pendingLoginHandoffTabs.delete(report.tab_id);
+        this.handoffUserDoneWaitingSafe.delete(report.tab_id);
+        this.stopped.delete(report.tab_id);
+        releaseBarrier();
+        const tabEventKind =
+          createdForLogin || report.tab_id !== targetTabId ? "created" : "updated";
+        await this.reportLiveTab(sessionId, tabEventKind, report.tab_id);
+        await this.tabEvents;
+        this.recordLoginAudit(report);
+        this.send({
+          type: "session_login_result",
+          request_id: request.requestId,
+          session_id: sessionId,
+          report,
+        });
+      }
+      this.finishUpdateWhenIdle();
+      this.broadcast();
+    } catch (error) {
+      // Unexpected error, abort, protected domain, or disconnect mid-login:
+      // NEVER expose an autofilled login page to raw agent CDP!
+      const cleanupIds = new Set<number>(spawnedTabs);
+      if (targetTabId !== undefined) {
+        cleanupIds.add(targetTabId);
+      }
+      await Promise.allSettled([...cleanupIds].map((id) => this.supervisor.detachStrict(id)));
+      for (const popupId of Array.from(spawnedTabs)) {
+        await this.groups.closeTab(sessionId, popupId).catch(() => undefined);
+        if (this.groups.owns(sessionId, popupId)) {
+          this.pendingLoginHandoffTabs.add(popupId);
+        }
+      }
+      if (targetTabId !== undefined && this.groups.owns(sessionId, targetTabId)) {
+        const cleanupTabId = targetTabId;
+        if (createdForLogin) {
+          await this.groups.closeTab(sessionId, cleanupTabId).catch(() => undefined);
+          if (this.groups.owns(sessionId, cleanupTabId)) {
+            this.pendingLoginHandoffTabs.add(cleanupTabId);
+          }
+        } else {
+          const blanked = await this.api.tabs
+            .update(cleanupTabId, { url: "about:blank" })
+            .then(() => true)
+            .catch(async () => {
+              await this.groups.closeTab(sessionId, cleanupTabId).catch(() => undefined);
+              return !this.groups.owns(sessionId, cleanupTabId);
+            });
+          if (!blanked && this.groups.owns(sessionId, cleanupTabId)) {
+            this.pendingLoginHandoffTabs.add(cleanupTabId);
+          }
+        }
+      }
+      releaseBarrier();
+      this.finishUpdateWhenIdle();
+      throw error;
+    }
+  }
+
   // CDP
 
   private answerCommand(command: CdpCommand): void {
@@ -1094,6 +1536,16 @@ export class ExtensionController {
   private async execute(command: CdpCommand): Promise<JsonObject> {
     this.requireEnabled();
     const { sessionId, tabId, cdpSessionId, method, params } = command;
+    if (
+      this.blindLoginSessions.has(sessionId) ||
+      (tabId !== null &&
+        (this.blindLoginTabs.has(tabId) || this.pendingLoginHandoffTabs.has(tabId)))
+    ) {
+      throw new ExtensionError(
+        "unauthorized_caller",
+        "tab is protected by secret-isolated login barrier",
+      );
+    }
     if (tabId === null) {
       if (method !== "Target.createTarget" || this.borrowed.hasSession(sessionId)) {
         throw new ExtensionError("cookie_policy_blocked", `${method} needs a tab`);
@@ -1181,7 +1633,12 @@ export class ExtensionController {
   }
 
   private mayReattachTab(tabId: number): boolean {
-    if (!this.enabled || this.sessionOf(tabId) === undefined || this.stopped.has(tabId)) {
+    if (
+      !this.enabled ||
+      this.sessionOf(tabId) === undefined ||
+      this.stopped.has(tabId) ||
+      this.isBlindProtected(this.sessionOf(tabId), tabId)
+    ) {
       return false;
     }
     const lease = this.borrowed.byTab(tabId);
@@ -1250,6 +1707,9 @@ export class ExtensionController {
     const { tabId, sessionId: childId } = source;
     const sessionId = tabId === undefined ? undefined : this.sessionOf(tabId);
     if (tabId === undefined || sessionId === undefined || !this.enabled) {
+      return;
+    }
+    if (this.isBlindProtected(sessionId, tabId)) {
       return;
     }
     // Events that were already on their way when the debugger was detached.
@@ -1416,6 +1876,12 @@ export class ExtensionController {
 
   /** `webNavigation` reports the start of every navigation, before a document exists. */
   private frameNavigates(tabId: number, frameId: number, url: string): void {
+    if (
+      this.blindLoginTabs.has(tabId) ||
+      this.blindLoginSessions.has(this.sessionOf(tabId) ?? "")
+    ) {
+      return;
+    }
     const lease = this.borrowed.byTab(tabId);
     if (lease !== undefined) {
       if (frameId === 0) {
@@ -1730,6 +2196,12 @@ export class ExtensionController {
   }
 
   private isolateIfHidden(tabId: number, ...urls: (string | undefined)[]): void {
+    if (
+      this.blindLoginTabs.has(tabId) ||
+      this.blindLoginSessions.has(this.sessionOf(tabId) ?? "")
+    ) {
+      return;
+    }
     if (!this.isolated.has(tabId) && urls.some((url) => url !== undefined && this.isHidden(url))) {
       this.isolate(tabId);
     }
@@ -1808,6 +2280,9 @@ export class ExtensionController {
     if (sessionId === undefined) {
       return;
     }
+    if (this.blindLoginTabs.has(tabId) || this.blindLoginSessions.has(sessionId)) {
+      return;
+    }
     this.stopped.add(tabId);
     this.send({
       type: "cdp_event",
@@ -1863,9 +2338,16 @@ export class ExtensionController {
 
   /** Tab events wait for target IDs, so a queue keeps them in the order Chrome reported them. */
   private reportTab(sessionId: string, event: "created" | "updated", tab: ChromeTab): void {
+    const tabId = tab.id ?? -1;
+    if (this.blindLoginSessions.has(sessionId) || this.blindLoginTabs.has(tabId)) {
+      return;
+    }
     this.tabEvents = this.tabEvents
       .then(async () => {
-        const info = await this.describeTab(tab.id ?? -1, tab);
+        if (this.blindLoginSessions.has(sessionId) || this.blindLoginTabs.has(tabId)) {
+          return;
+        }
+        const info = await this.describeTab(tabId, tab);
         // For the host an isolated tab is closed until its return is announced.
         if (this.isolated.has(info.tab_id)) {
           return;
@@ -1894,8 +2376,14 @@ export class ExtensionController {
   }
 
   private reportRemoved(sessionId: string, tabId: number): void {
+    if (this.blindLoginSessions.has(sessionId) || this.blindLoginTabs.has(tabId)) {
+      return;
+    }
     const tab = { tab_id: tabId, target_id: this.targetIds.get(tabId) ?? "", url: "", title: "" };
     this.tabEvents = this.tabEvents.then(() => {
+      if (this.blindLoginSessions.has(sessionId) || this.blindLoginTabs.has(tabId)) {
+        return;
+      }
       this.send({ type: "tab_event", session_id: sessionId, event: "removed", tab });
     });
   }
@@ -1944,6 +2432,15 @@ export class ExtensionController {
     }
     this.isolateIfHidden(tabId, change.url);
     const sessionId = this.sessionOf(tabId);
+    if (
+      sessionId !== undefined &&
+      change.url !== undefined &&
+      this.handoffUserDoneWaitingSafe.has(tabId) &&
+      this.pendingLoginHandoffTabs.has(tabId) &&
+      !this.blindLoginTabs.has(tabId)
+    ) {
+      await this.handleHandoffUserDone(sessionId, tabId);
+    }
     if (sessionId !== undefined && (change.url !== undefined || change.title !== undefined)) {
       this.reportTab(sessionId, "updated", tab);
     }
@@ -2041,7 +2538,9 @@ export class ExtensionController {
       this.personal.titles.length > 0 ||
       this.personal.sharedTabId !== undefined ||
       this.borrowed.activeCount > 0 ||
-      this.handoffs.count > 0;
+      this.handoffs.count > 0 ||
+      this.blindLoginSessions.size > 0 ||
+      this.pendingLoginHandoffTabs.size > 0;
     if (this.pendingUpdate === undefined || busy || this.reloading) {
       return;
     }

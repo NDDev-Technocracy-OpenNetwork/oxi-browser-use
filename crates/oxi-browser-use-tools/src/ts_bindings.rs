@@ -4,11 +4,15 @@ use std::fs;
 use std::path::Path;
 
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, DEFAULT_OWNER_TAB_LEASE_TTL_SECS, DiagnosticFinding,
-    DoctorReport, MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_OWNER_TAB_LEASE_TTL_SECS,
-    MAX_OWNER_TAB_PURPOSE_CHARS, MAX_SESSIONS_PER_PROFILE, MAX_TABS_PER_SESSION, NATIVE_HOST_NAME,
-    OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request,
-    RetentionPolicy, Settings, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
+    AuthorizedLoginHandoffReason, AuthorizedLoginOutcome, AuthorizedLoginReport,
+    AuthorizedLoginRequest, BrowserChannel, CleanupReport, DEFAULT_LOGIN_TIMEOUT_MS,
+    DEFAULT_OWNER_TAB_LEASE_TTL_SECS, DiagnosticFinding, DoctorReport, MAX_ACCOUNT_HINT_CHARS,
+    MAX_LOGIN_TIMEOUT_MS, MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_OWNER_TAB_LEASE_TTL_SECS,
+    MAX_OWNER_TAB_PURPOSE_CHARS, MAX_ROUTINE_CONSENT_GRANTS, MAX_ROUTINE_CONSENT_LABEL_CHARS,
+    MAX_ROUTINE_CONSENT_PROMPT_CHARS, MAX_SESSIONS_PER_PROFILE, MAX_TABS_PER_SESSION,
+    MIN_LOGIN_TIMEOUT_MS, NATIVE_HOST_NAME, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest,
+    PROTOCOL_VERSION, Refusal, Reply, Request, RetentionPolicy, RoutineConsentDecision,
+    RoutineConsentGrant, Settings, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
 };
 use ts_rs::{Config, TS};
 
@@ -39,6 +43,12 @@ pub fn render_ts_bindings() -> String {
         OwnerTabRequest::decl(&cfg),
         OwnerTabLease::decl(&cfg),
         OwnerTabAuditEntry::decl(&cfg),
+        RoutineConsentDecision::decl(&cfg),
+        RoutineConsentGrant::decl(&cfg),
+        AuthorizedLoginRequest::decl(&cfg),
+        AuthorizedLoginOutcome::decl(&cfg),
+        AuthorizedLoginHandoffReason::decl(&cfg),
+        AuthorizedLoginReport::decl(&cfg),
         Request::decl(&cfg),
         TargetStatus::decl(&cfg),
         CleanupReport::decl(&cfg),
@@ -55,6 +65,13 @@ pub fn render_ts_bindings() -> String {
          export const DEFAULT_OWNER_TAB_LEASE_TTL_SECS = {DEFAULT_OWNER_TAB_LEASE_TTL_SECS};\n\
          export const MAX_OWNER_TAB_LEASE_TTL_SECS = {MAX_OWNER_TAB_LEASE_TTL_SECS};\n\
          export const MAX_OWNER_TAB_AUDIT_ENTRIES = {MAX_OWNER_TAB_AUDIT_ENTRIES};\n\
+         export const DEFAULT_LOGIN_TIMEOUT_MS = {DEFAULT_LOGIN_TIMEOUT_MS};\n\
+         export const MIN_LOGIN_TIMEOUT_MS = {MIN_LOGIN_TIMEOUT_MS};\n\
+         export const MAX_LOGIN_TIMEOUT_MS = {MAX_LOGIN_TIMEOUT_MS};\n\
+         export const MAX_ACCOUNT_HINT_CHARS = {MAX_ACCOUNT_HINT_CHARS};\n\
+         export const MAX_ROUTINE_CONSENT_GRANTS = {MAX_ROUTINE_CONSENT_GRANTS};\n\
+         export const MAX_ROUTINE_CONSENT_LABEL_CHARS = {MAX_ROUTINE_CONSENT_LABEL_CHARS};\n\
+         export const MAX_ROUTINE_CONSENT_PROMPT_CHARS = {MAX_ROUTINE_CONSENT_PROMPT_CHARS};\n\
          export const NATIVE_HOST_NAME = \"{NATIVE_HOST_NAME}\";\n"
     ));
     for declaration in declarations {

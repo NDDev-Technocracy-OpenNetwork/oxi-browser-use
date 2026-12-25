@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease,
-    OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef, TargetStatus,
-    TaskIdentity, TelemetryMode, recovery_digest_hex,
+    AuthorizedLoginReport, AuthorizedLoginRequest, BrowserChannel, CleanupReport,
+    MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION,
+    Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
+    recovery_digest_hex,
 };
 pub use oxi_browser_use_transport::{CircuitBreakerConfig, CircuitState};
 use oxi_browser_use_transport::{
@@ -29,7 +30,8 @@ use crate::{
     OxiBrowserUse, RevokeReport, StatusResponse, TelemetryEvent, TelemetryObserver,
     TelemetryOutcome, build_outcome_event, decode_attach_owner_tab_reply, decode_close_reply,
     decode_detach_owner_tab_reply, decode_open_reply, decode_owner_tab_audit_reply,
-    decode_revoke_reply, decode_telemetry_mode, duration_ms, encode_telemetry_mode, refusal_code,
+    decode_revoke_reply, decode_session_login_reply, decode_telemetry_mode, duration_ms,
+    encode_telemetry_mode, refusal_code,
 };
 
 /// Default bounded concurrent forwarded RPCs handled by [`HubRouter`].
@@ -1517,6 +1519,63 @@ impl HubRouter {
         res
     }
 
+    /// Execute an authorized native-autofill login with an optional explicit out-of-band token.
+    pub async fn session_login_with_token(
+        &self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+        token: Option<&str>,
+    ) -> Result<AuthorizedLoginReport, ClientError> {
+        self.session_login_for_peer(request, caller, token, None)
+            .await
+    }
+
+    /// Execute an authorized native-autofill login binding an optional transport peer identity.
+    pub async fn session_login_for_peer(
+        &self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+        token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<AuthorizedLoginReport, ClientError> {
+        let started = Instant::now();
+        let target = request.target.clone();
+        let device_id = target.device.clone();
+        let channel = target.browser;
+
+        let res = async {
+            request.validate()?;
+            let entry = self.lookup_device(&target.device)?;
+            let sanitized_caller = self
+                .authorize_caller(&entry, &caller, token, trusted_peer_device)
+                .await?;
+            if entry.config.sleeping {
+                return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                    device: entry.config.device_id.clone(),
+                }));
+            }
+            let req = Request::SessionLogin {
+                request,
+                caller: sanitized_caller,
+            };
+            let reply = self.forward_to_device(&entry, &req, Gate::Enforce).await;
+            decode_session_login_reply(reply)
+        }
+        .await;
+
+        let tab_count = res.as_ref().ok().map(|_| 1);
+        self.emit_telemetry(build_outcome_event(
+            "session_login",
+            Some(&device_id),
+            Some(channel),
+            &res,
+            started,
+            tab_count,
+            None,
+        ));
+        res
+    }
+
     /// Dispatch a framed wire [`Request`] through the hub router, returning a [`Reply`].
     pub async fn handle_request(&self, request: Request) -> Reply {
         self.handle_request_for_peer(request, None).await
@@ -1621,6 +1680,13 @@ impl HubRouter {
                 .await
             {
                 Ok(entries) => Reply::OwnerTabAudit { entries },
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::SessionLogin { request, caller } => match self
+                .session_login_for_peer(request, caller, None, trusted_peer_device)
+                .await
+            {
+                Ok(report) => Reply::SessionLogin(report),
                 Err(err) => client_error_to_reply(err),
             },
         }
@@ -2134,6 +2200,14 @@ impl OxiBrowserUse for HubRouter {
             self.owner_tab_audit_for_peer(target, caller, limit, None)
                 .await
         })
+    }
+
+    fn session_login<'a>(
+        &'a self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+        Box::pin(async move { self.session_login_with_token(request, caller, None).await })
     }
 }
 

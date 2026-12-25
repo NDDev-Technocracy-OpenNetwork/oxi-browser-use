@@ -6,7 +6,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oxi_browser_use_contract::{
-    DEFAULT_OWNER_TAB_LEASE_TTL_SECS, OwnerTabRequest, Refusal, TargetRef, TaskIdentity,
+    AuthorizedLoginRequest, DEFAULT_LOGIN_TIMEOUT_MS, DEFAULT_OWNER_TAB_LEASE_TTL_SECS,
+    OwnerTabRequest, Refusal, RoutineConsentGrant, TargetRef, TaskIdentity,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, write_json_line,
@@ -46,6 +47,9 @@ pub const TOOL_OWNER_TAB_DETACH: &str = "owner_tab_detach";
 
 /// Tool name querying bounded metadata-only owner-tab audit entries.
 pub const TOOL_OWNER_TAB_AUDIT: &str = "owner_tab_audit";
+
+/// Tool name executing a secret-isolated, extension-mediated native-autofill login on an owned session.
+pub const TOOL_SESSION_LOGIN: &str = "session_login";
 
 /// Default per-resource deadline enforced when closing sessions or detaching leases on MCP exit.
 pub const DEFAULT_MCP_DISCONNECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -223,6 +227,32 @@ struct OwnerTabAuditArgs {
     caller: Option<TaskIdentity>,
     #[serde(default)]
     limit: Option<u32>,
+}
+
+const fn default_mcp_login_timeout_ms() -> u32 {
+    DEFAULT_LOGIN_TIMEOUT_MS
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionLoginArgs {
+    target: TargetRef,
+    #[serde(default)]
+    caller: Option<TaskIdentity>,
+    session_id: String,
+    recovery_digest: String,
+    allowed_origin: String,
+    login_url: String,
+    authenticated_url_prefix: String,
+    #[serde(default)]
+    tab_id: Option<i64>,
+    #[serde(default)]
+    account_hint: Option<String>,
+    purpose: String,
+    #[serde(default)]
+    allowed_routine_consents: Vec<RoutineConsentGrant>,
+    #[serde(default = "default_mcp_login_timeout_ms")]
+    timeout_ms: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -818,6 +848,36 @@ where
                         .map(|entries| json!({ "entries": entries })),
                 )
             }
+            TOOL_SESSION_LOGIN => {
+                let parsed: SessionLoginArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid session_login arguments: {err}"),
+                        );
+                    }
+                };
+                let caller = match self.resolve_caller(&id, TOOL_SESSION_LOGIN, parsed.caller) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
+                };
+                let request = AuthorizedLoginRequest {
+                    target: parsed.target,
+                    session_id: parsed.session_id,
+                    recovery_digest: parsed.recovery_digest,
+                    allowed_origin: parsed.allowed_origin,
+                    login_url: parsed.login_url,
+                    authenticated_url_prefix: parsed.authenticated_url_prefix,
+                    tab_id: parsed.tab_id,
+                    account_hint: parsed.account_hint,
+                    purpose: parsed.purpose,
+                    allowed_routine_consents: parsed.allowed_routine_consents,
+                    timeout_ms: parsed.timeout_ms,
+                };
+                tool_outcome_response(id, self.client.session_login(request, caller).await)
+            }
             unknown => jsonrpc_error(
                 id,
                 ERR_INVALID_PARAMS,
@@ -920,6 +980,48 @@ where
                         "keep_tabs": { "type": "boolean" }
                     },
                     "required": ["target", "session_id", "recovery_digest"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": TOOL_SESSION_LOGIN,
+                "description": "Execute a secret-isolated, extension-mediated native-autofill login on an owned isolated tab-group session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": target_ref_schema(),
+                        "caller": task_identity_schema(),
+                        "session_id": { "type": "string", "minLength": 1 },
+                        "recovery_digest": { "type": "string", "minLength": 64, "maxLength": 64 },
+                        "allowed_origin": { "type": "string", "minLength": 1 },
+                        "login_url": { "type": "string", "minLength": 1 },
+                        "authenticated_url_prefix": { "type": "string", "minLength": 1 },
+                        "tab_id": { "type": "integer", "minimum": 1 },
+                        "account_hint": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "purpose": { "type": "string", "minLength": 1, "maxLength": 120 },
+                        "allowed_routine_consents": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "origin": { "type": "string", "minLength": 1 },
+                                    "scope": { "type": "string", "minLength": 1, "maxLength": 64 },
+                                    "expected_prompt_text": { "type": "string", "minLength": 1, "maxLength": 120 },
+                                    "button_label": { "type": "string", "minLength": 1, "maxLength": 64 },
+                                    "decision": { "type": "string", "enum": ["allow", "dismiss"] }
+                                },
+                                "required": ["origin", "scope", "expected_prompt_text", "button_label", "decision"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 60000 }
+                    },
+                    "required": if self.default_caller.is_some() {
+                        json!(["target", "session_id", "recovery_digest", "allowed_origin", "login_url", "authenticated_url_prefix", "purpose"])
+                    } else {
+                        json!(["target", "caller", "session_id", "recovery_digest", "allowed_origin", "login_url", "authenticated_url_prefix", "purpose"])
+                    },
                     "additionalProperties": false
                 }
             }),
@@ -1174,8 +1276,8 @@ mod tests {
         ClientFuture, OpenedSession, OwnerTabDetachedReport, RevokeReport, StatusResponse,
     };
     use oxi_browser_use_contract::{
-        BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabLease, PROTOCOL_VERSION,
-        Refusal, TargetStatus,
+        AuthorizedLoginOutcome, AuthorizedLoginReport, BrowserChannel, CleanupReport,
+        OwnerTabAuditEntry, OwnerTabLease, PROTOCOL_VERSION, Refusal, TargetStatus,
     };
 
     struct MockClient;
@@ -1328,6 +1430,28 @@ mod tests {
                 }])
             })
         }
+
+        fn session_login<'a>(
+            &'a self,
+            request: AuthorizedLoginRequest,
+            _caller: TaskIdentity,
+        ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+            Box::pin(async move {
+                request.validate()?;
+                Ok(AuthorizedLoginReport {
+                    session_id: request.session_id,
+                    tab_id: request.tab_id.unwrap_or(11),
+                    outcome: AuthorizedLoginOutcome::Authenticated,
+                    handoff_reason: None,
+                    final_origin: request.allowed_origin,
+                    final_path: "/dashboard".to_owned(),
+                    autofill_used: true,
+                    consent_accepted: !request.allowed_routine_consents.is_empty(),
+                    recovered_popup: false,
+                    elapsed_ms: 45,
+                })
+            })
+        }
     }
 
     #[tokio::test]
@@ -1363,6 +1487,7 @@ mod tests {
                 "status",
                 "session_new",
                 "session_close",
+                "session_login",
                 "revoke",
             ]
         );
@@ -1655,6 +1780,27 @@ mod tests {
             _limit: Option<u32>,
         ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
             Box::pin(async { Ok(vec![]) })
+        }
+
+        fn session_login<'a>(
+            &'a self,
+            request: AuthorizedLoginRequest,
+            _caller: TaskIdentity,
+        ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+            Box::pin(async move {
+                Ok(AuthorizedLoginReport {
+                    session_id: request.session_id,
+                    tab_id: request.tab_id.unwrap_or(11),
+                    outcome: AuthorizedLoginOutcome::Authenticated,
+                    handoff_reason: None,
+                    final_origin: request.allowed_origin,
+                    final_path: "/dashboard".to_owned(),
+                    autofill_used: true,
+                    consent_accepted: false,
+                    recovered_popup: false,
+                    elapsed_ms: 25,
+                })
+            })
         }
     }
 
@@ -1958,6 +2104,44 @@ mod tests {
         assert_eq!(
             client.state.lock().expect("lock").closed,
             vec![("sess-1".to_owned(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_session_login_validates_enforces_caller_and_returns_metadata_only_report() {
+        let enforced = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "bound-agent".to_owned(),
+            task_id: "bound-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(MockClient).with_enforced_caller(enforced);
+
+        let ok = server
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"session_login","arguments":{{"target":{{"device":"hub","browser":"chrome-beta","profile":"Default"}},"session_id":"sess-1","recovery_digest":"{}","allowed_origin":"https://app.example","login_url":"https://app.example/login","authenticated_url_prefix":"/dashboard","purpose":"Sign in"}}}}}}"#,
+                "a".repeat(64)
+            ))
+            .await
+            .expect("session_login response");
+        assert_eq!(ok["result"]["isError"], false);
+        assert_eq!(
+            ok["result"]["structuredContent"]["outcome"],
+            "authenticated"
+        );
+        assert_eq!(ok["result"]["structuredContent"]["autofill_used"], true);
+
+        let spoof = server
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"session_login","arguments":{{"target":{{"device":"hub","browser":"chrome-beta","profile":"Default"}},"caller":{{"caller_device":"evil","agent_id":"x","task_id":"y","scoped_ci_task":false}},"session_id":"sess-1","recovery_digest":"{}","allowed_origin":"https://app.example","login_url":"https://app.example/login","authenticated_url_prefix":"/dashboard","purpose":"Sign in"}}}}}}"#,
+                "a".repeat(64)
+            ))
+            .await
+            .expect("spoofed session_login response");
+        assert_eq!(spoof["result"]["isError"], true);
+        assert_eq!(
+            spoof["result"]["structuredContent"]["refusal"]["reason"],
+            "mcp_caller_mismatch"
         );
     }
 }

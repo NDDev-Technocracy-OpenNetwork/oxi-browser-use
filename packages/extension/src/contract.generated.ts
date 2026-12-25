@@ -9,6 +9,13 @@ export const MAX_OWNER_TAB_PURPOSE_CHARS = 120;
 export const DEFAULT_OWNER_TAB_LEASE_TTL_SECS = 300;
 export const MAX_OWNER_TAB_LEASE_TTL_SECS = 900;
 export const MAX_OWNER_TAB_AUDIT_ENTRIES = 256;
+export const DEFAULT_LOGIN_TIMEOUT_MS = 15000;
+export const MIN_LOGIN_TIMEOUT_MS = 1000;
+export const MAX_LOGIN_TIMEOUT_MS = 60000;
+export const MAX_ACCOUNT_HINT_CHARS = 128;
+export const MAX_ROUTINE_CONSENT_GRANTS = 4;
+export const MAX_ROUTINE_CONSENT_LABEL_CHARS = 64;
+export const MAX_ROUTINE_CONSENT_PROMPT_CHARS = 120;
 export const NATIVE_HOST_NAME = "ai.nddev.oxi.browser_use";
 
 export type BrowserChannel = "chrome-beta" | "chrome" | "chrome-dev" | "chrome-canary" | "chrome-for-testing" | "chromium" | "edge" | "brave";
@@ -235,6 +242,122 @@ detached_at: number | null,
  */
 reason: string, };
 
+export type RoutineConsentDecision = "allow" | "dismiss";
+
+export type RoutineConsentGrant = {
+/**
+ * Exact canonical `http://` or `https://` origin (must equal `AuthorizedLoginRequest.allowed_origin`).
+ */
+origin: string,
+/**
+ * Bounded non-secret scope tag (`1..=64` non-control chars, e.g. `workspace_session_confirm`).
+ */
+scope: string,
+/**
+ * Non-empty `1..=120` non-control chars that must appear in the visible prompt container.
+ */
+expected_prompt_text: string,
+/**
+ * Exact trimmed case-insensitive label of the single visible action button (`1..=64` chars).
+ */
+button_label: string,
+/**
+ * Explicit decision authorized for this routine prompt.
+ */
+decision: RoutineConsentDecision, };
+
+export type AuthorizedLoginRequest = {
+/**
+ * Explicit destination device, browser, and profile.
+ */
+target: TargetRef,
+/**
+ * Owned isolated tab-group session identifier.
+ */
+session_id: string,
+/**
+ * SHA-256 hex recovery digest proving session ownership.
+ */
+recovery_digest: string,
+/**
+ * Exact canonical `http://` or `https://` origin permitted for the login flow.
+ */
+allowed_origin: string,
+/**
+ * Login entry URL sharing `allowed_origin` with no embedded credentials.
+ */
+login_url: string,
+/**
+ * Expected post-auth destination path (`/path...`) or full URL sharing `allowed_origin`.
+ */
+authenticated_url_prefix: string,
+/**
+ * Optional existing owned tab inside `session_id`; when omitted, opens a blind owned tab.
+ */
+tab_id: number | null,
+/**
+ * Optional non-secret username/email identifier for 2-step flows or mismatch detection.
+ */
+account_hint: string | null,
+/**
+ * Bounded non-secret human-readable purpose (`1..=120` chars).
+ */
+purpose: string,
+/**
+ * Optional explicit structured routine-consent grants (max 4 entries).
+ */
+allowed_routine_consents: Array<RoutineConsentGrant>,
+/**
+ * Workflow timeout in milliseconds (clamped to `1_000..=60_000`, default `15_000`).
+ */
+timeout_ms: number, };
+
+export type AuthorizedLoginOutcome = "already_authenticated" | "authenticated" | "owner_handoff_required";
+
+export type AuthorizedLoginHandoffReason = "wrong_origin" | "no_saved_credential" | "account_picker_required" | "user_presence_or_mfa_required" | "material_consent_required" | "login_rejected" | "login_timeout";
+
+export type AuthorizedLoginReport = {
+/**
+ * Session identifier on which the login ran.
+ */
+session_id: string,
+/**
+ * Primary owned tab identifier used for the login workflow.
+ */
+tab_id: number,
+/**
+ * Terminal workflow outcome.
+ */
+outcome: AuthorizedLoginOutcome,
+/**
+ * Fail-closed handoff reason when `outcome` is [`AuthorizedLoginOutcome::OwnerHandoffRequired`].
+ */
+handoff_reason: AuthorizedLoginHandoffReason | null,
+/**
+ * Canonical settled origin (`scheme://host[:port]`) or empty string if restricted/blank.
+ */
+final_origin: string,
+/**
+ * Settled pathname only (max 128 chars; never query or fragment).
+ */
+final_path: string,
+/**
+ * Whether Chrome Password Manager native autofill submitted a login form.
+ */
+autofill_used: boolean,
+/**
+ * Whether an explicitly authorized routine consent prompt was accepted or dismissed.
+ */
+consent_accepted: boolean,
+/**
+ * Whether a child login popup tab was observed and recovered inside the owned session.
+ */
+recovered_popup: boolean,
+/**
+ * Elapsed wall-clock duration of the login workflow in milliseconds.
+ */
+elapsed_ms: number, };
+
 export type Request = { "type": "status",
 /**
  * Optional target filter.
@@ -315,7 +438,15 @@ caller: TaskIdentity,
 /**
  * Optional maximum number of recent entries to return.
  */
-limit: number | null, };
+limit: number | null, } | { "type": "session_login",
+/**
+ * Structured authorized login parameters and optional explicit routine consent grants.
+ */
+request: AuthorizedLoginRequest,
+/**
+ * Caller task authorization identity.
+ */
+caller: TaskIdentity, };
 
 export type TargetStatus = {
 /**
@@ -429,4 +560,4 @@ reason: string, } | { "type": "owner_tab_audit",
 /**
  * Metadata-only audit entries, newest first.
  */
-entries: Array<OwnerTabAuditEntry>, } | { "type": "refused" } & Refusal;
+entries: Array<OwnerTabAuditEntry>, } | { "type": "session_login" } & AuthorizedLoginReport | { "type": "refused" } & Refusal;

@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use oxi_browser_use_contract::{
-    CleanupReport, MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry,
-    OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef,
-    TargetStatus, TaskIdentity, TelemetryMode,
+    AuthorizedLoginOutcome, AuthorizedLoginRequest, CleanupReport, MAX_OWNER_TAB_AUDIT_ENTRIES,
+    MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION,
+    Refusal, Reply, Request, RoutineConsentGrant, TargetRef, TargetStatus, TaskIdentity,
+    TelemetryMode,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, read_json_line,
@@ -39,7 +40,8 @@ use crate::handoff::{
     AdmissionPermit, BinaryWatch, HandoffGate, HandoffGuard, HandoffScope, RegistrationKey,
 };
 use crate::link::{
-    OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput, wait_for_flag, write_frame,
+    OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput, SessionLoginParams,
+    wait_for_flag, write_frame,
 };
 use crate::paths::{HostPaths, bind_private_socket, ensure_private_dir, random_hex};
 use crate::security::{check_navigation_url, generate_session_token};
@@ -307,6 +309,23 @@ impl Drop for OwnerHandoffGuard<'_> {
     }
 }
 
+#[derive(Debug, Default)]
+struct LoginBarrier {
+    blind_login_active: bool,
+    pending_login_handoff_tabs: HashSet<i64>,
+}
+
+struct BlindLoginGuard<'a> {
+    entry: &'a SessionEntry,
+    _handoff: OwnerHandoffGuard<'a>,
+}
+
+impl Drop for BlindLoginGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.entry.login_barrier).blind_login_active = false;
+    }
+}
+
 #[derive(Debug)]
 struct SessionEntry {
     id: String,
@@ -327,6 +346,8 @@ struct SessionEntry {
     borrowed: Mutex<Option<BorrowedLease>>,
     /// Cached detach confirmation for idempotent concurrent detaches.
     detached: Mutex<Option<OwnerTabDetachReply>>,
+    /// Full-lifecycle secret isolation barrier for authorized native-autofill login.
+    login_barrier: Mutex<LoginBarrier>,
 }
 
 impl SessionEntry {
@@ -369,6 +390,47 @@ impl SessionEntry {
         self.touch();
         lock(&self.lifecycle).handoff_in_progress += 1;
         OwnerHandoffGuard(self)
+    }
+
+    fn begin_blind_login(&self) -> Result<BlindLoginGuard<'_>, Refusal> {
+        {
+            let mut barrier = lock(&self.login_barrier);
+            if barrier.blind_login_active {
+                return Err(Refusal::HandoffInProgress);
+            }
+            barrier.blind_login_active = true;
+        }
+        let handoff = self.begin_handoff();
+        Ok(BlindLoginGuard {
+            entry: self,
+            _handoff: handoff,
+        })
+    }
+
+    fn is_blind_login_active(&self) -> bool {
+        lock(&self.login_barrier).blind_login_active
+    }
+
+    fn is_cdp_event_blocked(&self, tab_id: i64) -> bool {
+        let barrier = lock(&self.login_barrier);
+        barrier.blind_login_active || barrier.pending_login_handoff_tabs.contains(&tab_id)
+    }
+
+    fn cdp_barrier(&self, tab_id: Option<i64>) -> Option<Refusal> {
+        let barrier = lock(&self.login_barrier);
+        if barrier.blind_login_active {
+            return Some(Refusal::UnauthorizedCaller {
+                reason: "session is in secret-isolated authorized login".to_owned(),
+            });
+        }
+        if let Some(tid) = tab_id
+            && barrier.pending_login_handoff_tabs.contains(&tid)
+        {
+            return Some(Refusal::UnauthorizedCaller {
+                reason: "tab is awaiting owner login handoff".to_owned(),
+            });
+        }
+        None
     }
 }
 
@@ -521,6 +583,7 @@ impl Inner {
                 caller,
                 limit,
             } => self.owner_tab_audit(&target, &caller, limit).await,
+            Request::SessionLogin { request, caller } => self.session_login(request, caller).await,
         };
         result.unwrap_or_else(Reply::Refused)
     }
@@ -862,6 +925,9 @@ impl Inner {
                 params,
             } => {
                 if let Some(entry) = owned(&session_id) {
+                    if entry.is_cdp_event_blocked(tab_id) {
+                        return;
+                    }
                     let input = RelayInput::Event {
                         tab_id,
                         child: cdp_session_id,
@@ -882,8 +948,16 @@ impl Inner {
                         match event {
                             TabEventKind::Created => ledger.record_owned(tab.clone()),
                             TabEventKind::Updated => ledger.update(tab.clone()),
-                            TabEventKind::Removed => ledger.forget(tab.tab_id),
+                            TabEventKind::Removed => {
+                                ledger.forget(tab.tab_id);
+                                lock(&entry.login_barrier)
+                                    .pending_login_handoff_tabs
+                                    .remove(&tab.tab_id);
+                            }
                         }
+                    }
+                    if entry.is_blind_login_active() {
+                        return;
                     }
                     let input = RelayInput::Tab {
                         event,
@@ -914,7 +988,12 @@ impl Inner {
                         lock(&entry.ledger).forget(tab_id);
                         TabEventKind::Removed
                     }
-                    OwnerHandoffState::UserDone => return,
+                    OwnerHandoffState::UserDone => {
+                        lock(&entry.login_barrier)
+                            .pending_login_handoff_tabs
+                            .remove(&tab_id);
+                        return;
+                    }
                 };
                 let input = RelayInput::Tab {
                     event,
@@ -1256,6 +1335,7 @@ impl Inner {
             cleanup: tokio::sync::Mutex::default(),
             borrowed: Mutex::new(borrowed),
             detached: Mutex::default(),
+            login_barrier: Mutex::default(),
         });
         let mut sessions = lock(&self.sessions);
         // Counted under the same lock as the insert, so parallel opens cannot exceed the limit.
@@ -1705,6 +1785,152 @@ impl Inner {
         });
     }
 
+    async fn session_login(
+        self: &Arc<Self>,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> Result<Reply, Refusal> {
+        if caller.caller_device.trim().is_empty()
+            || caller.agent_id.trim().is_empty()
+            || caller.task_id.trim().is_empty()
+            || caller.caller_device.bytes().any(|b| b.is_ascii_control())
+            || caller.agent_id.bytes().any(|b| b.is_ascii_control())
+            || caller.task_id.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "missing_task_identity".to_owned(),
+            });
+        }
+        request.validate()?;
+        let (canonical_origin, canonical_login_url, canonical_auth_prefix, grants) =
+            canonicalize_login_scope(&request, &self.options.config.settings.protected_domains)?;
+
+        let entry = self.proven_session(&request.session_id, &request.recovery_digest)?;
+        if !self.matches(&entry.key, &request.target) {
+            return Err(unavailable("session_belongs_to_another_target"));
+        }
+        if entry.is_borrowed() {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "authorized_login_requires_isolated_session".to_owned(),
+            });
+        }
+        let snapshot = {
+            let ledger = lock(&entry.ledger);
+            if ledger.phase != SessionPhase::Active {
+                return Err(unavailable("session_not_active"));
+            }
+            if let Some(tab_id) = request.tab_id {
+                if ledger.shared_tabs().any(|tab| tab.tab_id == tab_id) {
+                    return Err(Refusal::UnauthorizedCaller {
+                        reason: "authorized_login_refused_on_personal_tab".to_owned(),
+                    });
+                }
+                if !ledger.owned_tabs().any(|tab| tab.tab_id == tab_id) {
+                    return Err(Refusal::UnauthorizedCaller {
+                        reason: "tab_not_owned_by_session".to_owned(),
+                    });
+                }
+            }
+            ledger.clone()
+        };
+
+        let link = self
+            .link(&entry.key)
+            .ok_or_else(|| unavailable("extension_disconnected"))?;
+        let started = Instant::now();
+        let timeout_ms = request.effective_timeout_ms();
+        let request_id = format!("login-{}", random_hex(8).map_err(HostError::into_refusal)?);
+
+        // Arm daemon-side secret isolation barrier BEFORE dispatching to the extension.
+        let _blind_guard = entry.begin_blind_login()?;
+
+        let params = SessionLoginParams {
+            allowed_origin: canonical_origin,
+            login_url: canonical_login_url,
+            authenticated_url_prefix: canonical_auth_prefix,
+            tab_id: request.tab_id,
+            account_hint: request.account_hint.map(|hint| hint.trim().to_owned()),
+            purpose: request.purpose.trim().to_owned(),
+            allowed_routine_consents: grants,
+            timeout_ms,
+        };
+        let rpc_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(5_000));
+        let waiting = link.session_login(&request_id, &snapshot, params, rpc_timeout);
+        tokio::pin!(waiting);
+        let mut keep_alive = tokio::time::interval(Duration::from_secs(1));
+        let outcome = loop {
+            tokio::select! {
+                res = &mut waiting => break res,
+                _ = keep_alive.tick() => entry.touch(),
+            }
+        };
+
+        // Update pending_login_handoff_tabs BEFORE dropping `_blind_guard` so there is zero gap.
+        let notify_safe_tab = if let Ok(report) = &outcome {
+            let mut barrier = lock(&entry.login_barrier);
+            match report.outcome {
+                AuthorizedLoginOutcome::OwnerHandoffRequired => {
+                    barrier.pending_login_handoff_tabs.insert(report.tab_id);
+                    if let Some(orig) = request.tab_id
+                        && orig != report.tab_id
+                    {
+                        barrier.pending_login_handoff_tabs.insert(orig);
+                    }
+                    None
+                }
+                AuthorizedLoginOutcome::Authenticated
+                | AuthorizedLoginOutcome::AlreadyAuthenticated => {
+                    barrier.pending_login_handoff_tabs.remove(&report.tab_id);
+                    if let Some(orig) = request.tab_id {
+                        barrier.pending_login_handoff_tabs.remove(&orig);
+                    }
+                    Some(report.tab_id)
+                }
+            }
+        } else {
+            None
+        };
+        drop(_blind_guard);
+
+        // Announce the verified safe post-auth tab to any already-connected executor after
+        // releasing the blind barrier (idempotent for tabs the relay already knows).
+        if let Some(safe_tab_id) = notify_safe_tab
+            && let Some(tab) = lock(&entry.ledger)
+                .owned_tabs()
+                .find(|tab| tab.tab_id == safe_tab_id)
+                .cloned()
+        {
+            self.relay_input(
+                &entry,
+                RelayInput::Tab {
+                    event: TabEventKind::Created,
+                    tab,
+                    shared: false,
+                },
+            );
+        }
+
+        self.metadata(&entry.key, "session_login", started, 1, &outcome);
+        let report = outcome?;
+        // Record strictly non-secret metadata only (never account_hint, cookies, or query strings).
+        self.detail(
+            &entry,
+            "session_login",
+            &json!({
+                "tab_id": report.tab_id,
+                "outcome": report.outcome,
+                "handoff_reason": report.handoff_reason,
+                "final_origin": report.final_origin,
+                "final_path": report.final_path,
+                "autofill_used": report.autofill_used,
+                "consent_accepted": report.consent_accepted,
+                "recovered_popup": report.recovered_popup,
+                "elapsed_ms": report.elapsed_ms,
+            }),
+        );
+        Ok(Reply::SessionLogin(report))
+    }
+
     async fn close_owned(
         self: &Arc<Self>,
         target: &TargetRef,
@@ -1830,6 +2056,9 @@ impl Inner {
         match verdict.outcome {
             Ok(report) => {
                 *confirmed = Some(report.clone());
+                lock(&entry.login_barrier)
+                    .pending_login_handoff_tabs
+                    .clear();
                 lock(&self.sessions).remove(&entry.id);
                 lock(&entry.permit).take();
                 remove_session_dir(&entry.socket);
@@ -2095,6 +2324,10 @@ impl RelayObserver for SessionObserver<'_> {
     fn on_diagnostic(&self, event: &'static str, page_url: Option<&str>, detail: &Value) {
         self.inner.page_detail(self.entry, event, page_url, detail);
     }
+
+    fn cdp_barrier(&self, tab_id: Option<i64>) -> Option<Refusal> {
+        self.entry.cdp_barrier(tab_id)
+    }
 }
 
 fn canonicalize_owner_tab_scope(
@@ -2166,6 +2399,61 @@ fn canonicalize_owner_tab_scope(
         }
     };
     Ok((canonical_origin, canonical_prefix))
+}
+
+fn canonicalize_login_scope(
+    request: &AuthorizedLoginRequest,
+    protected_domains: &[String],
+) -> Result<(String, String, String, Vec<RoutineConsentGrant>), Refusal> {
+    let (canonical_origin, canonical_prefix) = canonicalize_owner_tab_scope(
+        &request.allowed_origin,
+        Some(request.authenticated_url_prefix.as_str()),
+        protected_domains,
+    )?;
+    let canonical_auth_prefix = canonical_prefix.ok_or_else(|| Refusal::InvalidConfiguration {
+        detail: "authenticated_url_prefix is required".to_owned(),
+    })?;
+    let trimmed_login = request.login_url.trim();
+    check_navigation_url(trimmed_login, protected_domains)?;
+    let parsed_login = Url::parse(trimmed_login).map_err(|_| Refusal::InvalidConfiguration {
+        detail: "login_url must be a valid http(s) URL".to_owned(),
+    })?;
+    if !matches!(parsed_login.scheme(), "http" | "https") {
+        return Err(Refusal::ProtectedDomain);
+    }
+    if !parsed_login.username().is_empty() || parsed_login.password().is_some() {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "login_url must not contain credentials".to_owned(),
+        });
+    }
+    if parsed_login.origin().ascii_serialization() != canonical_origin {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "login_url origin must match allowed_origin".to_owned(),
+        });
+    }
+    let mut grants = Vec::with_capacity(request.allowed_routine_consents.len());
+    for grant in &request.allowed_routine_consents {
+        let (grant_origin, _) =
+            canonicalize_owner_tab_scope(&grant.origin, None, protected_domains)?;
+        if grant_origin != canonical_origin {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "routine consent grant origin must match allowed_origin".to_owned(),
+            });
+        }
+        grants.push(RoutineConsentGrant {
+            origin: grant_origin,
+            scope: grant.scope.trim().to_owned(),
+            expected_prompt_text: grant.expected_prompt_text.trim().to_owned(),
+            button_label: grant.button_label.trim().to_owned(),
+            decision: grant.decision,
+        });
+    }
+    Ok((
+        canonical_origin,
+        parsed_login.as_str().to_owned(),
+        canonical_auth_prefix,
+        grants,
+    ))
 }
 
 fn sanitize_detach_reason(raw: &str) -> String {

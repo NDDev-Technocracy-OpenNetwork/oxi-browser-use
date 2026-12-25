@@ -195,6 +195,16 @@ impl RelayEngine {
 
     /// Process one message of the executor.
     pub fn on_executor_message(&mut self, text: &str, now: Instant) -> Vec<RelayOutput> {
+        self.on_executor_message_with_barrier(text, now, |_| None)
+    }
+
+    /// Process one message of the executor while enforcing an optional session/tab CDP barrier.
+    pub fn on_executor_message_with_barrier(
+        &mut self,
+        text: &str,
+        now: Instant,
+        barrier: impl Fn(Option<i64>) -> Option<Refusal>,
+    ) -> Vec<RelayOutput> {
         let mut out = Vec::new();
         let Ok(message) = serde_json::from_str::<Value>(text) else {
             out.push(reply_error(&Value::Null, None, -32700, "invalid JSON"));
@@ -214,6 +224,29 @@ impl RelayEngine {
             return out;
         };
         let params = object_or_empty(message.get("params").cloned().unwrap_or_default());
+
+        // Session-wide barrier (e.g. secret-isolated authorized login) blocks EVERY CDP command.
+        if let Some(refusal) = barrier(None) {
+            out.push(self.refused(&id, session, method, &refusal));
+            return out;
+        }
+        // Per-tab barrier (e.g. pending login owner handoff) blocks any command targeting that tab.
+        let addressed_tab_id = session
+            .as_ref()
+            .and_then(|sid| self.sessions.get(sid))
+            .map(|upstream| upstream.tab_id)
+            .or_else(|| {
+                params
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .and_then(|target_id| self.tab_by_target(target_id))
+            });
+        if let Some(tab_id) = addressed_tab_id
+            && let Some(refusal) = barrier(Some(tab_id))
+        {
+            out.push(self.refused(&id, session, method, &refusal));
+            return out;
+        }
 
         // Cookie changes are limited to the page of the addressed tab.
         let tab_url = session
@@ -1851,6 +1884,10 @@ pub trait RelayObserver: Send + Sync {
     fn on_detach_borrowed(&self, _tab_id: i64, _reason: &'static str) {}
     /// Offer a detail for the redacted local journal.
     fn on_diagnostic(&self, event: &'static str, page_url: Option<&str>, detail: &Value);
+    /// Return a fail-closed refusal when the session or target tab is behind a CDP barrier.
+    fn cdp_barrier(&self, _tab_id: Option<i64>) -> Option<Refusal> {
+        None
+    }
 }
 
 /// Serve one executor until either side ends.
@@ -1881,7 +1918,9 @@ where
             message = socket.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     observer.on_activity();
-                    engine.on_executor_message(text.as_str(), Instant::now())
+                    engine.on_executor_message_with_barrier(text.as_str(), Instant::now(), |tab| {
+                        observer.cdp_barrier(tab)
+                    })
                 }
                 Some(Ok(Message::Pong(_))) => {
                     missed_pongs = 0;
@@ -1973,8 +2012,12 @@ where
                 page_url,
                 detail,
             } => observer.on_diagnostic(event, page_url.as_deref(), &detail),
-            to_browser @ RelayOutput::ToBrowser { tag, .. } => {
-                let sent = forward_to_browser(engine, to_browser, link, replies).await;
+            to_browser @ RelayOutput::ToBrowser { tag, tab_id, .. } => {
+                let sent = if let Some(refusal) = observer.cdp_barrier(tab_id) {
+                    Err(refusal)
+                } else {
+                    forward_to_browser(engine, to_browser, link, replies).await
+                };
                 if let (Err(refusal), Some(tag)) = (sent, tag) {
                     let error = WireError::new(refusal_code(&refusal), &refusal.to_string());
                     queue.extend(engine.on_browser_input(RelayInput::Response {
@@ -3098,5 +3141,63 @@ mod tests {
         .expect("dead peer detected promptly");
         assert_eq!(end, RelayEnd::Crashed);
         assert_eq!(observer.0.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cdp_barrier_blocks_session_wide_and_per_tab_commands() {
+        let mut engine = engine();
+        let sid1 = attach(&mut engine, "T1");
+        let sid2 = attach(&mut engine, "T2");
+
+        // 1. Session-wide barrier refuses every command (including browser-level and attached tabs).
+        for payload in [
+            json!({"id": 10, "method": "Target.getTargetInfo", "params": {"targetId": "T1"}}),
+            json!({"id": 11, "sessionId": sid1, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+            json!({"id": 12, "sessionId": sid2, "method": "Network.enable", "params": {}}),
+        ] {
+            let outputs = engine.on_executor_message_with_barrier(
+                &payload.to_string(),
+                Instant::now(),
+                |tab| {
+                    if tab.is_none() {
+                        Some(Refusal::UnauthorizedCaller {
+                            reason: "session is in secret-isolated authorized login".to_owned(),
+                        })
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert!(browser_commands(&outputs).is_empty());
+            assert_eq!(error_data(&outputs).as_deref(), Some("unauthorized_caller"));
+        }
+
+        // 2. Per-tab handoff barrier refuses commands targeting tab 1 while allowing tab 2.
+        let blocked_t1 = engine.on_executor_message_with_barrier(
+            &json!({"id": 20, "sessionId": sid1, "method": "Runtime.evaluate", "params": {"expression": "1"}}).to_string(),
+            Instant::now(),
+            |tab| {
+                (tab == Some(1)).then(|| Refusal::UnauthorizedCaller {
+                    reason: "tab is awaiting owner login handoff".to_owned(),
+                })
+            },
+        );
+        assert!(browser_commands(&blocked_t1).is_empty());
+        assert_eq!(
+            error_data(&blocked_t1).as_deref(),
+            Some("unauthorized_caller")
+        );
+
+        let allowed_t2 = engine.on_executor_message_with_barrier(
+            &json!({"id": 21, "sessionId": sid2, "method": "Page.enable", "params": {}})
+                .to_string(),
+            Instant::now(),
+            |tab| {
+                (tab == Some(1)).then(|| Refusal::UnauthorizedCaller {
+                    reason: "tab is awaiting owner login handoff".to_owned(),
+                })
+            },
+        );
+        assert_eq!(browser_commands(&allowed_t2).len(), 1);
     }
 }

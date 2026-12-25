@@ -19,8 +19,9 @@ use oxi_browser_use_client::{
     sanitize_bounded_label,
 };
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, OwnerTabLease, PROTOCOL_VERSION, Refusal, Reply, Request,
-    TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
+    AuthorizedLoginOutcome, AuthorizedLoginReport, BrowserChannel, CleanupReport, OwnerTabLease,
+    PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity,
+    TelemetryMode, recovery_digest_hex,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, DeviceTransportConfig, FleetConfig,
@@ -219,6 +220,18 @@ impl FakeSpoke {
             Request::OwnerTabAudit { .. } => Reply::OwnerTabAudit {
                 entries: Vec::new(),
             },
+            Request::SessionLogin { request, .. } => Reply::SessionLogin(AuthorizedLoginReport {
+                session_id: request.session_id,
+                tab_id: request.tab_id.unwrap_or(11),
+                outcome: AuthorizedLoginOutcome::Authenticated,
+                handoff_reason: None,
+                final_origin: request.allowed_origin,
+                final_path: "/dashboard".to_owned(),
+                autofill_used: true,
+                consent_accepted: false,
+                recovered_popup: false,
+                elapsed_ms: 10,
+            }),
         }
     }
 }
