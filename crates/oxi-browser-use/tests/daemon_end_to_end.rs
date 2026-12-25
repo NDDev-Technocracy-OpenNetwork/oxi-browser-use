@@ -1271,6 +1271,32 @@ async fn owner_tab_borrow_enforces_least_data_never_close_and_audit() {
         )
         .await;
     assert_eq!(off["error"]["data"], "unauthorized_caller");
+    // Network.loadNetworkResource is unconditionally refused on borrowed tabs (even allowed_origin),
+    // and Fetch.continueRequest refuses off-origin URL rewrites.
+    let load_same = executor
+        .call(
+            Some(&page),
+            "Network.loadNetworkResource",
+            json!({"frameId": "T2", "url": "https://app.example/orders/data.json", "options": {}}),
+        )
+        .await;
+    assert_eq!(load_same["error"]["data"], "unauthorized_caller");
+    let fetch_rewrite = executor
+        .call(
+            Some(&page),
+            "Fetch.continueRequest",
+            json!({"requestId": "req-1", "url": "https://other.example/exfil"}),
+        )
+        .await;
+    assert_eq!(fetch_rewrite["error"]["data"], "unauthorized_caller");
+    assert!(
+        !browser
+            .state()
+            .commands
+            .iter()
+            .any(|m| m == "Network.loadNetworkResource" || m == "Fetch.continueRequest"),
+        "refused Network.loadNetworkResource / Fetch.continueRequest must never reach Chrome"
+    );
 
     // Target.closeTarget strictly detaches and preserves BOTH owner tabs!
     let close = executor
@@ -1364,6 +1390,118 @@ async fn owner_tab_borrow_enforces_least_data_never_close_and_audit() {
     assert_eq!(entries.len(), 4);
     assert!(entries.iter().all(|e| e.origin == "https://app.example"));
     assert!(entries.iter().all(|e| e.detached_at.is_some()));
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn borrowed_same_site_subframe_detaches_while_agent_load_network_resource_stays_allowed() {
+    let host = Host::start("sssub", |options| {
+        options.config.settings.protected_domains = vec!["bank.example".into()];
+    });
+    let browser = FakeBrowser::default();
+    {
+        let mut st = browser.state();
+        st.allow_owner_tabs = true;
+        st.tabs.insert(2, None);
+        st.tab_urls
+            .insert(2, "https://app.example/dashboard".into());
+    }
+    let connection = browser.connect(&host, "chrome", "Default", "i").await;
+
+    // 1. Ordinary agent-owned session retains Network.loadNetworkResource (subject to protected domains).
+    let agent_session = host.open(chrome()).await.expect("open agent session");
+    let mut agent_exec = host.executor(&agent_session).await;
+    let agent_page = agent_exec.attach("T100").await;
+    let ok_load = agent_exec
+        .call(
+            Some(&agent_page),
+            "Network.loadNetworkResource",
+            json!({"frameId": "T100", "url": "https://a.example/data.json", "options": {}}),
+        )
+        .await;
+    assert_eq!(ok_load["result"], json!({}));
+    assert!(
+        browser
+            .state()
+            .commands
+            .iter()
+            .any(|m| m == "Network.loadNetworkResource")
+    );
+    let prot_load = agent_exec
+        .call(
+            Some(&agent_page),
+            "Network.loadNetworkResource",
+            json!({"frameId": "T100", "url": "https://bank.example/vault", "options": {}}),
+        )
+        .await;
+    assert_eq!(prot_load["error"]["data"], "protected_domain");
+    host.close(chrome(), &agent_session)
+        .await
+        .expect("close agent session");
+
+    // 2. Borrowed owner tab preserves cross-site subframes and detaches on same-site cross-origin subframes.
+    let Reply::OwnerTabAttached(lease) = host
+        .send(Request::AttachOwnerTab {
+            request: OwnerTabRequest {
+                target: chrome(),
+                task_id: "task-50".into(),
+                agent_id: "agent".into(),
+                allowed_origin: "https://app.example".into(),
+                url_prefix: None,
+                tab_id: None,
+                purpose: "Verify subframe isolation".into(),
+                lease_ttl_secs: 60,
+            },
+            caller: caller("task-50"),
+        })
+        .await
+        .expect("attach owner tab")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    let opened = Opened {
+        id: lease.session_id.clone(),
+        digest: lease.recovery_digest.clone(),
+    };
+    let mut executor = host.executor(&opened).await;
+    let page = executor.attach("T2").await;
+
+    // Cross-site subframe navigation does NOT detach the borrowed session.
+    connection
+        .events
+        .send(json!({
+            "type": "cdp_event",
+            "session_id": lease.session_id,
+            "tab_id": 2,
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "sub-xsite", "parentId": "T2", "url": "https://other.invalid/embed"}},
+        }))
+        .expect("send cross-site frame event");
+    let ping = executor
+        .call(Some(&page), "Page.getNavigationHistory", json!({}))
+        .await;
+    assert_eq!(ping["result"], json!({}));
+
+    // Same-site cross-origin subframe navigation detaches cleanly with origin_changed without closing tab 2.
+    connection
+        .events
+        .send(json!({
+            "type": "cdp_event",
+            "session_id": lease.session_id,
+            "tab_id": 2,
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "sub-ss", "parentId": "T2", "url": "https://secret.app.example/vault"}},
+        }))
+        .expect("send same-site frame event");
+    host.wait_until_closed(&opened).await;
+    assert_eq!(browser.tab_ids(), [2]);
+    assert!(
+        browser
+            .state()
+            .owner_tab_detaches
+            .iter()
+            .any(|(id, reason)| id == &lease.lease_id && reason == "origin_changed")
+    );
     host.stop().await;
 }
 

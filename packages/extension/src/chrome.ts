@@ -11,6 +11,7 @@ export interface ChromeTab {
   windowId: number;
   groupId: number;
   active: boolean;
+  status?: string;
   url?: string;
   pendingUrl?: string;
   title?: string;

@@ -448,4 +448,48 @@ describe("DebuggerSupervisor", () => {
     await supervisor.detachStrict(tab);
     expect(supervisor.isAttached(tab)).toBe(false);
   });
+
+  test("handleDetach notifies onLost after unconfirmed detachStrict and detachAll preserves unconfirmed entries", async () => {
+    const otherTab = chrome.openUserTab("https://other.example/");
+    await supervisor.attach(tab);
+    await supervisor.attach(otherTab);
+
+    // Force detach timeout on `tab` while `otherTab` detaches normally.
+    const realDetach = chrome.api.debugger.detach;
+    chrome.api.debugger.detach = (target) =>
+      target.tabId === tab ? new Promise(() => undefined) : realDetach(target);
+
+    // Concurrent detachStrict calls deduplicate onto the same unconfirmed attempt.
+    const [first, second] = await Promise.allSettled([
+      supervisor.isolateStrict(tab),
+      supervisor.detachStrict(tab),
+    ]);
+    expect(first.status).toBe("rejected");
+    expect(second.status).toBe("rejected");
+    expect(supervisor.hasAttachment(tab)).toBe(true);
+    expect(lost).toEqual([]);
+
+    // detachAll detaches ordinary attachments without wiping the unconfirmed strict attachment.
+    await supervisor.detachAll();
+    expect(supervisor.hasAttachment(otherTab)).toBe(false);
+    expect(supervisor.hasAttachment(tab)).toBe(true);
+
+    // Once Chrome fires onDetach for the unconfirmed attachment, supervisor removes it and notifies onLost.
+    chrome.attached.delete(tab);
+    supervisor.handleDetach(tab, "target_closed");
+    expect(supervisor.hasAttachment(tab)).toBe(false);
+    expect(lost).toEqual(["target_closed"]);
+
+    // When Chrome fires onDetach WHILE detachStrict is in-flight, detachStrict resolves cleanly without onLost.
+    lost.length = 0;
+    chrome.api.debugger.detach = realDetach;
+    await supervisor.attach(tab);
+    chrome.api.debugger.detach = () => new Promise(() => undefined);
+    const pending = supervisor.detachStrict(tab);
+    chrome.attached.delete(tab);
+    supervisor.handleDetach(tab, "target_closed");
+    await pending;
+    expect(supervisor.hasAttachment(tab)).toBe(false);
+    expect(lost).toEqual([]);
+  });
 });

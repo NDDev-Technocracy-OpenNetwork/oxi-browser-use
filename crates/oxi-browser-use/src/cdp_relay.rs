@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::http::{StatusCode, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use url::Url;
+use url::{Host, Url};
 
 use crate::cleanup::constant_time_eq;
 use crate::error::refusal_code;
@@ -391,26 +391,58 @@ impl RelayEngine {
                 self.forward(command, upstream, method, CommandKind::Forward, out);
             }
             "Network.loadNetworkResource" if self.options.borrowed_origin.is_some() => {
-                let target_url = command
-                    .params
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let allowed = self
-                    .options
-                    .borrowed_origin
-                    .as_deref()
-                    .is_some_and(|origin| url_matches_allowed_origin(target_url, origin));
-                if !allowed {
-                    out.push(self.refused(
-                        &command.id,
-                        command.session.clone(),
-                        method,
-                        &Refusal::UnauthorizedCaller {
-                            reason: "request_outside_allowed_origin".to_owned(),
-                        },
-                    ));
-                    return;
+                // Chrome follows HTTP redirects internally for `Network.loadNetworkResource`
+                // without firing Document Fetch guards, so refuse it unconditionally on borrowed
+                // owner tabs to eliminate open-redirect origin escapes.
+                out.push(self.refused(
+                    &command.id,
+                    command.session.clone(),
+                    method,
+                    &Refusal::UnauthorizedCaller {
+                        reason: "request_outside_allowed_origin".to_owned(),
+                    },
+                ));
+            }
+            "Fetch.continueRequest" if self.options.borrowed_origin.is_some() => {
+                if let Some(url_value) = command.params.get("url")
+                    && !url_value.is_null()
+                {
+                    let Some(target_url) = url_value.as_str() else {
+                        out.push(self.refused(
+                            &command.id,
+                            command.session.clone(),
+                            method,
+                            &Refusal::UnauthorizedCaller {
+                                reason: "request_outside_allowed_origin".to_owned(),
+                            },
+                        ));
+                        return;
+                    };
+                    if is_protected_page(target_url, &self.options.protected_domains) {
+                        out.push(self.refused(
+                            &command.id,
+                            command.session.clone(),
+                            method,
+                            &Refusal::ProtectedDomain,
+                        ));
+                        return;
+                    }
+                    let allowed = self
+                        .options
+                        .borrowed_origin
+                        .as_deref()
+                        .is_some_and(|origin| url_matches_allowed_origin(target_url, origin));
+                    if !allowed {
+                        out.push(self.refused(
+                            &command.id,
+                            command.session.clone(),
+                            method,
+                            &Refusal::UnauthorizedCaller {
+                                reason: "request_outside_allowed_origin".to_owned(),
+                            },
+                        ));
+                        return;
+                    }
                 }
                 self.forward(command, upstream, method, CommandKind::Forward, out);
             }
@@ -937,10 +969,23 @@ impl RelayEngine {
             && let Some(url) = params.pointer("/frame/url").and_then(Value::as_str)
             && !url.is_empty()
         {
+            let is_protected = is_protected_page(url, &self.options.protected_domains);
+            let off_origin = is_protected || !url_matches_allowed_origin(url, allowed_origin);
+            let detach_reason = if is_protected {
+                "protected_domain"
+            } else {
+                "origin_changed"
+            };
             if let Some(child_sid) = source.child.as_deref() {
-                if is_protected_page(url, &self.options.protected_domains)
-                    || !url_matches_allowed_origin(url, allowed_origin)
-                {
+                if off_origin {
+                    if urls_are_same_site(url, allowed_origin) {
+                        self.remove_tab(source.tab_id, out);
+                        out.push(RelayOutput::DetachBorrowed {
+                            tab_id: source.tab_id,
+                            reason: detach_reason,
+                        });
+                        return;
+                    }
                     if let Some(child) = self.children.remove(child_sid) {
                         if let Some(upstream) = self.sessions.remove(child_sid) {
                             self.runtime.remove(&upstream);
@@ -964,28 +1009,26 @@ impl RelayEngine {
                     return;
                 }
             } else if params.pointer("/frame/parentId").is_none_or(Value::is_null) {
-                if is_protected_page(url, &self.options.protected_domains) {
+                if off_origin {
                     self.remove_tab(source.tab_id, out);
                     out.push(RelayOutput::DetachBorrowed {
                         tab_id: source.tab_id,
-                        reason: "protected_domain",
+                        reason: detach_reason,
                     });
                     return;
                 }
-                if !url_matches_allowed_origin(url, allowed_origin) {
+            } else if url != "about:blank" && off_origin {
+                if urls_are_same_site(url, allowed_origin) {
+                    // Same-site cross-origin subframe may share the main frame's renderer process:
+                    // fail closed by detaching the borrowed lease without closing the owner's tab.
                     self.remove_tab(source.tab_id, out);
                     out.push(RelayOutput::DetachBorrowed {
                         tab_id: source.tab_id,
-                        reason: "origin_changed",
+                        reason: detach_reason,
                     });
-                    return;
                 }
-            } else if url != "about:blank"
-                && (is_protected_page(url, &self.options.protected_domains)
-                    || !url_matches_allowed_origin(url, allowed_origin))
-            {
-                // Cross-origin or protected subframe on the main target: suppress without
-                // disrupting the main borrowed tab.
+                // Cross-site subframe on the main target: suppress without disrupting the main
+                // borrowed tab.
                 return;
             }
         }
@@ -1033,14 +1076,13 @@ impl RelayEngine {
                     tab_id: source.tab_id,
                     child: Some(sid.clone()),
                 };
+                let is_protected = is_protected_page(&child.url, &self.options.protected_domains);
                 let outside_borrowed = self
                     .options
                     .borrowed_origin
                     .as_deref()
                     .is_some_and(|allowed| !url_matches_allowed_origin(&child.url, allowed));
-                if is_protected_page(&child.url, &self.options.protected_domains)
-                    || outside_borrowed
-                {
+                if is_protected || outside_borrowed {
                     // Hidden from the executor, but it must not stay paused.
                     out.push(untracked(
                         &upstream,
@@ -1053,6 +1095,22 @@ impl RelayEngine {
                             "Target.detachFromTarget",
                             json!({"sessionId": sid}),
                         ));
+                        if self
+                            .options
+                            .borrowed_origin
+                            .as_deref()
+                            .is_some_and(|allowed| urls_are_same_site(&child.url, allowed))
+                        {
+                            self.remove_tab(source.tab_id, out);
+                            out.push(RelayOutput::DetachBorrowed {
+                                tab_id: source.tab_id,
+                                reason: if is_protected {
+                                    "protected_domain"
+                                } else {
+                                    "origin_changed"
+                                },
+                            });
+                        }
                     }
                     return;
                 }
@@ -1363,6 +1421,234 @@ impl Command {
             Ok(value) => self.reply(object_or_empty(value)),
             Err(error) => self.fail(error.code.as_i64().unwrap_or(-32000), &error.message),
         }
+    }
+}
+
+/// Verified ICANN ccTLD second-level registries (sorted for binary search), kept aligned with
+/// `VERIFIED_CCTLD_REGISTRIES` in `security.rs` and `packages/extension/src/policy.ts`.
+const VERIFIED_CCTLD_REGISTRIES: &[&str] = &[
+    "ac.cn",
+    "ac.id",
+    "ac.il",
+    "ac.in",
+    "ac.jp",
+    "ac.kr",
+    "ac.nz",
+    "ac.th",
+    "ac.uk",
+    "ac.za",
+    "ad.jp",
+    "asn.au",
+    "co.id",
+    "co.il",
+    "co.in",
+    "co.jp",
+    "co.kr",
+    "co.nz",
+    "co.th",
+    "co.uk",
+    "co.za",
+    "com.ar",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.co",
+    "com.eg",
+    "com.hk",
+    "com.kz",
+    "com.mx",
+    "com.my",
+    "com.ng",
+    "com.pe",
+    "com.ph",
+    "com.pk",
+    "com.pl",
+    "com.sa",
+    "com.sg",
+    "com.tr",
+    "com.tw",
+    "com.ua",
+    "com.vn",
+    "ed.jp",
+    "edu.ar",
+    "edu.au",
+    "edu.br",
+    "edu.cn",
+    "edu.co",
+    "edu.eg",
+    "edu.hk",
+    "edu.in",
+    "edu.kz",
+    "edu.mx",
+    "edu.my",
+    "edu.ng",
+    "edu.pe",
+    "edu.ph",
+    "edu.pk",
+    "edu.pl",
+    "edu.sa",
+    "edu.sg",
+    "edu.tr",
+    "edu.tw",
+    "edu.ua",
+    "edu.vn",
+    "edu.za",
+    "go.id",
+    "go.jp",
+    "go.kr",
+    "go.th",
+    "gob.ar",
+    "gob.mx",
+    "gob.pe",
+    "gov.ar",
+    "gov.au",
+    "gov.br",
+    "gov.cn",
+    "gov.co",
+    "gov.eg",
+    "gov.hk",
+    "gov.il",
+    "gov.in",
+    "gov.kz",
+    "gov.my",
+    "gov.ng",
+    "gov.ph",
+    "gov.pk",
+    "gov.pl",
+    "gov.sa",
+    "gov.sg",
+    "gov.tr",
+    "gov.tw",
+    "gov.ua",
+    "gov.uk",
+    "gov.vn",
+    "gov.za",
+    "govt.nz",
+    "gr.jp",
+    "id.au",
+    "in.th",
+    "lg.jp",
+    "ltd.uk",
+    "me.uk",
+    "ne.jp",
+    "ne.kr",
+    "net.ar",
+    "net.au",
+    "net.br",
+    "net.cn",
+    "net.co",
+    "net.eg",
+    "net.hk",
+    "net.il",
+    "net.in",
+    "net.kz",
+    "net.mx",
+    "net.my",
+    "net.ng",
+    "net.nz",
+    "net.pe",
+    "net.ph",
+    "net.pk",
+    "net.pl",
+    "net.sa",
+    "net.sg",
+    "net.tr",
+    "net.tw",
+    "net.ua",
+    "net.uk",
+    "net.vn",
+    "net.za",
+    "nhs.uk",
+    "or.id",
+    "or.jp",
+    "or.kr",
+    "or.th",
+    "org.ar",
+    "org.au",
+    "org.br",
+    "org.cn",
+    "org.co",
+    "org.eg",
+    "org.hk",
+    "org.il",
+    "org.in",
+    "org.kz",
+    "org.mx",
+    "org.my",
+    "org.ng",
+    "org.nz",
+    "org.pe",
+    "org.ph",
+    "org.pk",
+    "org.pl",
+    "org.sa",
+    "org.sg",
+    "org.tr",
+    "org.tw",
+    "org.ua",
+    "org.uk",
+    "org.vn",
+    "org.za",
+    "plc.uk",
+    "police.uk",
+    "web.id",
+];
+
+fn unwrapped_host(raw_url: &str) -> Option<Host<String>> {
+    let mut raw = raw_url.trim();
+    while let Some((scheme, inner)) = raw.split_once(':') {
+        if !scheme.eq_ignore_ascii_case("blob") && !scheme.eq_ignore_ascii_case("filesystem") {
+            break;
+        }
+        raw = inner;
+    }
+    Url::parse(raw)
+        .ok()
+        .and_then(|parsed| parsed.host().map(|host| host.to_owned()))
+}
+
+fn site_of_domain(domain: &str) -> Option<String> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    let suffix = if labels.len() >= 3 {
+        let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+        if VERIFIED_CCTLD_REGISTRIES
+            .binary_search(&last_two.as_str())
+            .is_ok()
+        {
+            3
+        } else {
+            2
+        }
+    } else {
+        labels.len()
+    };
+    Some(labels[labels.len() - suffix..].join("."))
+}
+
+/// Whether Chrome may render `raw_url` and `allowed_origin` in the same renderer process.
+///
+/// Mirrors `isSameSite` in `packages/extension/src/policy.ts`: separates only distinct IP
+/// addresses, distinct registrable domains under verified ICANN registries, and fails closed
+/// whenever two hosts may share a site.
+pub(crate) fn urls_are_same_site(raw_url: &str, allowed_origin: &str) -> bool {
+    let (Some(left), Some(right)) = (unwrapped_host(raw_url), unwrapped_host(allowed_origin))
+    else {
+        return false;
+    };
+    match (left, right) {
+        (Host::Ipv4(a), Host::Ipv4(b)) => a == b,
+        (Host::Ipv6(a), Host::Ipv6(b)) => a == b,
+        (Host::Domain(a), Host::Domain(b)) => {
+            let (Some(sa), Some(sb)) = (site_of_domain(&a), site_of_domain(&b)) else {
+                return false;
+            };
+            sa == sb
+        }
+        _ => false,
     }
 }
 
@@ -2285,37 +2571,31 @@ mod tests {
         assert!(browser_commands(&prot).is_empty());
         assert_eq!(error_data(&prot).as_deref(), Some("protected_domain"));
 
-        // 4. Network.loadNetworkResource stays allowed on allowed_origin and refused off-origin or protected.
-        let load_ok = send(
-            &mut engine,
-            json!({
-                "id": 6,
-                "sessionId": sid,
-                "method": "Network.loadNetworkResource",
-                "params": {"frameId": "main", "url": "https://a.example/data.json", "options": {}}
-            }),
-        );
-        assert_eq!(browser_commands(&load_ok).len(), 1);
-        let load_off = send(
-            &mut engine,
-            json!({
-                "id": 7,
-                "sessionId": sid,
-                "method": "Network.loadNetworkResource",
-                "params": {"frameId": "main", "url": "https://other.example/secret.json", "options": {}}
-            }),
-        );
-        assert!(browser_commands(&load_off).is_empty());
-        assert_eq!(
-            error_data(&load_off).as_deref(),
-            Some("unauthorized_caller")
-        );
-        assert!(
-            executor_messages(&load_off)[0]["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("request_outside_allowed_origin")
-        );
+        // 4. Network.loadNetworkResource is unconditionally refused on borrowed tabs (even for
+        //    allowed_origin, preventing open-redirect escapes), while ordinary agent sessions keep it.
+        for url in [
+            "https://a.example/data.json",
+            "https://other.example/secret.json",
+        ] {
+            let load = send(
+                &mut engine,
+                json!({
+                    "id": 6,
+                    "sessionId": sid,
+                    "method": "Network.loadNetworkResource",
+                    "params": {"frameId": "main", "url": url, "options": {}}
+                }),
+            );
+            assert!(browser_commands(&load).is_empty(), "{url}");
+            assert_eq!(error_data(&load).as_deref(), Some("unauthorized_caller"));
+            assert!(
+                executor_messages(&load)[0]["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("request_outside_allowed_origin"),
+                "{url}"
+            );
+        }
         let load_prot = send(
             &mut engine,
             json!({
@@ -2327,6 +2607,81 @@ mod tests {
         );
         assert!(browser_commands(&load_prot).is_empty());
         assert_eq!(error_data(&load_prot).as_deref(), Some("protected_domain"));
+
+        // Ordinary agent-owned session retains Network.loadNetworkResource (subject to protected domains).
+        let mut normal = self::engine();
+        let normal_sid = attach(&mut normal, "T1");
+        let normal_ok = send(
+            &mut normal,
+            json!({
+                "id": 1,
+                "sessionId": normal_sid,
+                "method": "Network.loadNetworkResource",
+                "params": {"frameId": "main", "url": "https://a.example/data.json", "options": {}}
+            }),
+        );
+        assert_eq!(browser_commands(&normal_ok).len(), 1);
+        let normal_prot = send(
+            &mut normal,
+            json!({
+                "id": 2,
+                "sessionId": normal_sid,
+                "method": "Network.loadNetworkResource",
+                "params": {"frameId": "main", "url": "https://bank.example/secret", "options": {}}
+            }),
+        );
+        assert!(browser_commands(&normal_prot).is_empty());
+        assert_eq!(
+            error_data(&normal_prot).as_deref(),
+            Some("protected_domain")
+        );
+
+        // 4b. Fetch.continueRequest URL rewrites are scoped to allowed_origin on borrowed tabs.
+        let cont_plain = send(
+            &mut engine,
+            json!({
+                "id": 9,
+                "sessionId": sid,
+                "method": "Fetch.continueRequest",
+                "params": {"requestId": "r1"}
+            }),
+        );
+        assert_eq!(browser_commands(&cont_plain).len(), 1);
+        let cont_same = send(
+            &mut engine,
+            json!({
+                "id": 10,
+                "sessionId": sid,
+                "method": "Fetch.continueRequest",
+                "params": {"requestId": "r1", "url": "https://a.example/rewritten"}
+            }),
+        );
+        assert_eq!(browser_commands(&cont_same).len(), 1);
+        let cont_off = send(
+            &mut engine,
+            json!({
+                "id": 11,
+                "sessionId": sid,
+                "method": "Fetch.continueRequest",
+                "params": {"requestId": "r1", "url": "https://other.example/exfil"}
+            }),
+        );
+        assert!(browser_commands(&cont_off).is_empty());
+        assert_eq!(
+            error_data(&cont_off).as_deref(),
+            Some("unauthorized_caller")
+        );
+        let cont_prot = send(
+            &mut engine,
+            json!({
+                "id": 12,
+                "sessionId": sid,
+                "method": "Fetch.continueRequest",
+                "params": {"requestId": "r1", "url": "https://bank.example/vault"}
+            }),
+        );
+        assert!(browser_commands(&cont_prot).is_empty());
+        assert_eq!(error_data(&cont_prot).as_deref(), Some("protected_domain"));
 
         // 5. Main-frame navigation away from allowed_origin triggers immediate DetachBorrowed.
         let drift = browser_event(
@@ -2489,6 +2844,134 @@ mod tests {
             json!({"id": 4, "sessionId": sid, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
         );
         assert_eq!(browser_commands(&main_ok).len(), 1);
+    }
+
+    #[test]
+    fn borrowed_owner_tab_detaches_on_same_site_cross_origin_subframe_and_preserves_cross_site() {
+        // Verify same-site helper parity with policy.ts across subdomains, ports, ccTLDs, IPs.
+        assert!(urls_are_same_site(
+            "https://secret.a.example/vault",
+            "https://a.example"
+        ));
+        assert!(urls_are_same_site(
+            "https://a.example:8443/panel",
+            "https://a.example"
+        ));
+        assert!(urls_are_same_site(
+            "http://a.example/panel",
+            "https://a.example"
+        ));
+        assert!(urls_are_same_site(
+            "https://sub.a.co.uk/panel",
+            "https://a.co.uk"
+        ));
+        assert!(urls_are_same_site(
+            "https://a.github.io/x",
+            "https://b.github.io"
+        ));
+        assert!(urls_are_same_site(
+            "http://127.0.0.1:9090/x",
+            "http://127.0.0.1:8080"
+        ));
+        assert!(!urls_are_same_site(
+            "https://other.invalid/embed",
+            "https://a.example"
+        ));
+        assert!(!urls_are_same_site(
+            "https://b.co.uk/embed",
+            "https://a.co.uk"
+        ));
+        assert!(!urls_are_same_site(
+            "http://127.0.0.1:8080/x",
+            "http://localhost:8080"
+        ));
+        assert!(!urls_are_same_site("about:blank", "https://a.example"));
+
+        // 1. Cross-site subframe on the main target is suppressed without detaching;
+        //    same-site cross-origin subframe detaches with origin_changed.
+        let mut engine = borrowed_engine();
+        let sid = attach(&mut engine, "T1");
+        let cross_site = browser_event(
+            &mut engine,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "sub-1", "parentId": "T1", "url": "https://other.invalid/embed"}}),
+        );
+        assert!(executor_messages(&cross_site).is_empty());
+        assert!(
+            !cross_site
+                .iter()
+                .any(|o| matches!(o, RelayOutput::DetachBorrowed { .. }))
+        );
+
+        let same_site = browser_event(
+            &mut engine,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "sub-2", "parentId": "T1", "url": "https://secret.a.example/vault"}}),
+        );
+        assert!(same_site.iter().any(|o| matches!(
+            o,
+            RelayOutput::DetachBorrowed {
+                tab_id: 1,
+                reason: "origin_changed"
+            }
+        )));
+        let after = send(
+            &mut engine,
+            json!({"id": 5, "sessionId": sid, "method": "Runtime.evaluate"}),
+        );
+        assert_eq!(executor_messages(&after)[0]["error"]["code"], -32001);
+
+        // 2. Same-site cross-origin child target attach also fails closed by detaching the lease.
+        let mut engine2 = borrowed_engine();
+        let _sid2 = attach(&mut engine2, "T1");
+        let attach_ss = browser_event(
+            &mut engine2,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "ss-child",
+                "targetInfo": {
+                    "targetId": "frame-ss",
+                    "type": "iframe",
+                    "url": "https://secret.a.example/embed"
+                }
+            }),
+        );
+        assert!(attach_ss.iter().any(|o| matches!(
+            o,
+            RelayOutput::DetachBorrowed {
+                tab_id: 1,
+                reason: "origin_changed"
+            }
+        )));
+
+        // 3. Same-origin child target navigating to a same-site cross-origin URL detaches the lease.
+        let mut engine3 = borrowed_engine();
+        let _sid3 = attach(&mut engine3, "T1");
+        browser_event(
+            &mut engine3,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "same-child",
+                "targetInfo": {
+                    "targetId": "frame-same",
+                    "type": "iframe",
+                    "url": "https://a.example/widget"
+                }
+            }),
+        );
+        let child_ss = engine3.on_browser_input(RelayInput::Event {
+            tab_id: 1,
+            child: Some("same-child".into()),
+            method: "Page.frameNavigated".into(),
+            params: json!({"frame": {"id": "frame-same", "url": "https://secret.a.example/admin"}}),
+        });
+        assert!(child_ss.iter().any(|o| matches!(
+            o,
+            RelayOutput::DetachBorrowed {
+                tab_id: 1,
+                reason: "origin_changed"
+            }
+        )));
     }
 
     struct CountingObserver(std::sync::atomic::AtomicUsize);

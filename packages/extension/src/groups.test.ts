@@ -7,6 +7,7 @@ import {
   TOMBSTONE_TTL_MS,
 } from "./groups.ts";
 import type { OwnershipProof } from "./protocol.ts";
+import { ExtensionError } from "./protocol.ts";
 import { FakeChrome, settle } from "./testing/fake-chrome.ts";
 
 const noDetach = async (): Promise<void> => undefined;
@@ -16,6 +17,20 @@ async function proofFor(
   generation = `gen-${sessionId}`,
 ): Promise<OwnershipProof> {
   return { sessionId, generation, reclaimDigest: await sha256Hex(generation) };
+}
+
+async function orderAttachRequest(id: string) {
+  return {
+    leaseId: `lease-${id}`,
+    proof: await proofFor(id),
+    taskId: "t1",
+    agentId: "a1",
+    allowedOrigin: "https://app.example",
+    urlPrefix: "/orders",
+    tabId: undefined,
+    purpose: "Inspect orders",
+    leaseTtlSecs: 60,
+  };
 }
 
 describe("tab ownership", () => {
@@ -652,6 +667,183 @@ describe("task-scoped owner-borrowed tabs", () => {
       lease_id: "lease-1",
       detached_at: lease.expiresAt + 1,
       reason: "lease_expired",
+    });
+  });
+
+  test("rejects tabs with loading status or off-origin/disallowed pendingUrl during attach", async () => {
+    const chrome = new FakeChrome();
+    const borrowed = new OwnerBorrowedRegistry(chrome.api, {
+      onDetached: async () => undefined,
+    });
+    await borrowed.load();
+
+    const loadingTab = chrome.openUserTab("https://app.example/orders/1");
+    const loadingEntry = chrome.tabs.get(loadingTab);
+    if (loadingEntry !== undefined) {
+      loadingEntry.active = true;
+      loadingEntry.status = "loading";
+    }
+    const offOriginPending = chrome.openUserTab("https://app.example/orders/2");
+    const offOriginEntry = chrome.tabs.get(offOriginPending);
+    if (offOriginEntry !== undefined) {
+      offOriginEntry.status = "complete";
+      offOriginEntry.pendingUrl = "https://other.example/redirected";
+    }
+    const protectedPending = chrome.openUserTab("https://app.example/orders/3");
+    const protectedEntry = chrome.tabs.get(protectedPending);
+    if (protectedEntry !== undefined) {
+      protectedEntry.pendingUrl = "https://bank.example/vault";
+    }
+    const wrongPrefixPending = chrome.openUserTab("https://app.example/orders/4");
+    const wrongPrefixEntry = chrome.tabs.get(wrongPrefixPending);
+    if (wrongPrefixEntry !== undefined) {
+      wrongPrefixEntry.pendingUrl = "https://app.example/settings";
+    }
+
+    const opts = {
+      protectedDomains: ["bank.example"],
+      isExcludedTab: () => false,
+      totalActiveSessions: 0,
+    };
+
+    // Every candidate has an in-flight/off-origin/out-of-prefix navigation -> rejected fail-closed.
+    await expect(borrowed.attach(await orderAttachRequest("none"), opts)).rejects.toThrow(
+      "no matching owner tab found",
+    );
+
+    // Adding a complete matching tab (with matching same-origin/prefix pendingUrl) selects ONLY it,
+    // skipping the active loading tab.
+    const readyTab = chrome.openUserTab("https://app.example/orders/5");
+    const readyEntry = chrome.tabs.get(readyTab);
+    if (readyEntry !== undefined) {
+      readyEntry.status = "complete";
+      readyEntry.pendingUrl = "https://app.example/orders/5#details";
+    }
+    const { tab } = await borrowed.attach(await orderAttachRequest("ready"), opts);
+    expect(tab.id).toBe(readyTab);
+  });
+
+  test("enforces strictIsolate confirmation across expiry, detachByTab, and detachAll while skipping tab_closed", async () => {
+    let now = 5_000;
+    const chrome = new FakeChrome();
+    const detached: { leaseId: string; reason: string; tabPreserved: boolean }[] = [];
+    const failingTabs = new Set<number>();
+    const isolateCalls: number[] = [];
+    const borrowed = new OwnerBorrowedRegistry(
+      chrome.api,
+      {
+        strictIsolate: async (tabId) => {
+          isolateCalls.push(tabId);
+          if (failingTabs.has(tabId)) {
+            throw new ExtensionError("cleanup_unconfirmed", "debugger detach timed out");
+          }
+        },
+        onDetached: async (lease, reason, tabPreserved) => {
+          detached.push({ leaseId: lease.leaseId, reason, tabPreserved });
+        },
+      },
+      () => now,
+    );
+    await borrowed.load();
+
+    const tab1 = chrome.openUserTab("https://app.example/one");
+    const tab2 = chrome.openUserTab("https://app.example/two");
+    const tab3 = chrome.openUserTab("https://app.example/three");
+    const opts = {
+      protectedDomains: [] as string[],
+      isExcludedTab: () => false,
+      totalActiveSessions: 0,
+    };
+    const attachTab = async (id: string, tabId: number, ttl = 10) =>
+      borrowed.attach(
+        {
+          leaseId: `lease-${id}`,
+          proof: await proofFor(id),
+          taskId: "t1",
+          agentId: "a1",
+          allowedOrigin: "https://app.example",
+          urlPrefix: undefined,
+          tabId,
+          purpose: "Verify strict detach",
+          leaseTtlSecs: ttl,
+        },
+        opts,
+      );
+
+    // 1. Expiry while strictIsolate throws cleanup_unconfirmed keeps lease unconfirmed with null detached_at.
+    const { lease: l1 } = await attachTab("exp", tab1, 10);
+    failingTabs.add(tab1);
+    now = l1.expiresAt + 1;
+    await borrowed.sweepExpired();
+    expect(borrowed.activeCount).toBe(1);
+    expect(borrowed.isPendingDetach(tab1)).toBe(true);
+    expect(chrome.badges.get(tab1)).toBe("");
+    expect(detached).toEqual([]);
+    expect(borrowed.auditEntries()[0]).toMatchObject({
+      lease_id: "lease-exp",
+      detached_at: null,
+      reason: "active",
+    });
+
+    // Confirming via confirmDetachedByTab (simulating chrome.debugger.onDetach) finalizes with
+    // original pending reason ("lease_expired") even while strictIsolate would still fail.
+    expect(await borrowed.confirmDetachedByTab(tab1, "target_closed")).toBe(true);
+    expect(borrowed.activeCount).toBe(0);
+    expect(detached).toEqual([
+      { leaseId: "lease-exp", reason: "lease_expired", tabPreserved: true },
+    ]);
+    expect(borrowed.auditEntries()[0]).toMatchObject({
+      lease_id: "lease-exp",
+      detached_at: l1.expiresAt + 1,
+      reason: "lease_expired",
+    });
+
+    // 2. detachByTab fails closed on cleanup_unconfirmed for normal reasons, but skips strictIsolate for tab_closed.
+    failingTabs.clear();
+    await attachTab("bytab", tab2, 60);
+    failingTabs.add(tab2);
+    await expect(borrowed.detachByTab(tab2, "close_requested")).rejects.toMatchObject({
+      code: "cleanup_unconfirmed",
+    });
+    expect(borrowed.isPendingDetach(tab2)).toBe(true);
+    expect(borrowed.activeCount).toBe(1);
+
+    isolateCalls.length = 0;
+    expect(await borrowed.detachByTab(tab2, "tab_closed")).toBe(true);
+    expect(isolateCalls).toEqual([]);
+    expect(borrowed.activeCount).toBe(0);
+    expect(detached.at(-1)).toEqual({
+      leaseId: "lease-bytab",
+      reason: "tab_closed",
+      tabPreserved: false,
+    });
+
+    // 3. detachAll detaches healthy leases while retaining any unconfirmed lease for later retry.
+    failingTabs.clear();
+    await attachTab("all-fail", tab1, 60);
+    await attachTab("all-ok", tab3, 60);
+    failingTabs.add(tab1);
+    await borrowed.detachAll("kill_switch");
+    expect(borrowed.hasTab(tab3)).toBe(false);
+    expect(borrowed.hasTab(tab1)).toBe(true);
+    expect(borrowed.isPendingDetach(tab1)).toBe(true);
+    expect(detached.at(-1)).toEqual({
+      leaseId: "lease-all-ok",
+      reason: "kill_switch",
+      tabPreserved: true,
+    });
+    expect(borrowed.auditEntries().find((e) => e.lease_id === "lease-all-fail")?.detached_at).toBe(
+      null,
+    );
+
+    // Recovering strictIsolate lets sweepExpired retry and confirm the pending lease cleanly.
+    failingTabs.delete(tab1);
+    await borrowed.sweepExpired();
+    expect(borrowed.activeCount).toBe(0);
+    expect(detached.at(-1)).toEqual({
+      leaseId: "lease-all-fail",
+      reason: "kill_switch",
+      tabPreserved: true,
     });
   });
 });
