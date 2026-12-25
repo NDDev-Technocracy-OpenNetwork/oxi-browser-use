@@ -89,6 +89,7 @@ export class FakeChrome {
   readonly badges = new Map<number, string>();
   readonly notifications = new Map<string, NotificationOptions>();
   readonly alarms = new Set<string>();
+  readonly alarmOptions = new Map<string, { delayInMinutes?: number; periodInMinutes?: number }>();
   /** Tabs that refuse to close, like a page with an open "Leave site?" dialog. */
   readonly stuckTabs = new Set<number>();
   reloads = 0;
@@ -103,6 +104,7 @@ export class FakeChrome {
     updateAvailable: new FakeEvent<[{ version: string }]>(),
     startup: new FakeEvent<[]>(),
     installed: new FakeEvent<[]>(),
+    tabCreated: new FakeEvent<[ChromeTab]>(),
     tabUpdated: new FakeEvent<
       [number, { url?: string; title?: string; groupId?: number; status?: string }, ChromeTab]
     >(),
@@ -129,10 +131,18 @@ export class FakeChrome {
   }
 
   /** Add a tab the way a person would. */
-  openUserTab(url: string, groupId = -1): number {
+  openUserTab(url: string, groupId = -1, openerTabId?: number): number {
     const id = this.nextId;
     this.nextId += 1;
-    this.tabs.set(id, { id, windowId: 1, groupId, active: false, url, title: url });
+    this.tabs.set(id, {
+      id,
+      windowId: 1,
+      groupId,
+      active: false,
+      url,
+      title: url,
+      ...(openerTabId === undefined ? {} : { openerTabId }),
+    });
     return id;
   }
 
@@ -272,6 +282,7 @@ export class FakeChrome {
             tab.title = url;
           }
         },
+        onCreated: events.tabCreated,
         onUpdated: events.tabUpdated,
         onRemoved: events.tabRemoved,
         onReplaced: events.tabReplaced,
@@ -344,10 +355,14 @@ export class FakeChrome {
         onButtonClicked: events.notificationButton,
       },
       alarms: {
-        create: async (name) => {
+        create: async (name, options) => {
           this.alarms.add(name);
+          this.alarmOptions.set(name, { ...options });
         },
-        clear: async (name) => this.alarms.delete(name),
+        clear: async (name) => {
+          this.alarmOptions.delete(name);
+          return this.alarms.delete(name);
+        },
         onAlarm: events.alarm,
       },
       contextMenus: {

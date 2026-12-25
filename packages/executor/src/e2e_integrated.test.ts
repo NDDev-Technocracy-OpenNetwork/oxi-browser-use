@@ -5,6 +5,8 @@
 // `OXI_E2E=1` (`just e2e`). Missing prerequisites fail there instead of skipping silently.
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, randomBytes } from "node:crypto";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import {
   buildMinimalExecutorEnv,
@@ -27,6 +29,123 @@ import {
 
 const NO_GROUP = -1;
 const APP_COLOR = [18, 160, 92] as const;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function percentile(values: readonly number[], p: number): number {
+  if (values.length === 0) {
+    return 0;
+  }
+  const sorted = values.toSorted((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx] ?? 0;
+}
+
+function maskedClientFrame(opcode: number, payload: Buffer): Buffer {
+  const mask = randomBytes(4);
+  const len = payload.length;
+  const header = Buffer.alloc(len < 126 ? 6 : 8);
+  header[0] = 0x80 | (opcode & 0x0f);
+  let offset = 2;
+  if (len < 126) {
+    header[1] = 0x80 | len;
+  } else {
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    offset = 4;
+  }
+  mask.copy(header, offset);
+  const masked = Buffer.alloc(len);
+  for (let i = 0; i < len; i += 1) {
+    masked[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+  }
+  return Buffer.concat([header, masked]);
+}
+
+/** Connect directly to a session's Unix CDP socket, verify one command, and close with `code`. */
+async function connectAndCloseWithCode(
+  socketPath: string,
+  token: string,
+  code: number,
+  reason = "task_done",
+): Promise<void> {
+  const key = randomBytes(16).toString("base64");
+  const expectedAccept = createHash("sha1").update(`${key}${WS_GUID}`).digest("base64");
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection({ path: socketPath });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    let closedSent = false;
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("raw CDP WebSocket test helper timed out"));
+    }, 10_000);
+    const done = (err?: Error): void => {
+      clearTimeout(timer);
+      if (err !== undefined) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+    socket.on("connect", () => {
+      socket.write(
+        [
+          `GET /session/${token} HTTP/1.1`,
+          "Host: localhost",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Key: ${key}`,
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+    socket.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const end = buf.indexOf("\r\n\r\n");
+        if (end === -1) {
+          return;
+        }
+        const headers = buf.subarray(0, end).toString("utf8");
+        buf = buf.subarray(end + 4);
+        if (!headers.startsWith("HTTP/1.1 101") || !headers.includes(expectedAccept)) {
+          socket.destroy();
+          done(new Error(`unexpected WS upgrade response: ${headers}`));
+          return;
+        }
+        upgraded = true;
+        const probe = Buffer.from(JSON.stringify({ id: 1, method: "Browser.getVersion" }), "utf8");
+        socket.write(maskedClientFrame(0x1, probe));
+      }
+      if (upgraded && !closedSent && buf.length >= 2) {
+        // Any reply frame confirms the relay is actively bound to this executor.
+        closedSent = true;
+        const reasonBytes = Buffer.from(reason, "utf8");
+        const closePayload = Buffer.alloc(2 + reasonBytes.length);
+        closePayload.writeUInt16BE(code, 0);
+        reasonBytes.copy(closePayload, 2);
+        socket.write(maskedClientFrame(0x8, closePayload));
+        socket.end();
+      }
+    });
+    socket.on("close", () => {
+      if (closedSent) {
+        done();
+      } else {
+        done(new Error("WebSocket closed before sending close code"));
+      }
+    });
+    socket.on("error", (err) => {
+      if (closedSent) {
+        done();
+      } else {
+        done(err);
+      }
+    });
+  });
+}
 
 function toOpenedSession(reply: JsonObject): OpenedSession {
   if (!isObject(reply.cdp)) {
@@ -88,6 +207,15 @@ function startFixtures(): Fixtures {
       if (pathname === "/owner") {
         return page("Owner page", "<h1>Private notes of the owner</h1>");
       }
+      if (pathname === "/popup-test") {
+        return page(
+          "Popup test",
+          `<h1>Popup lifecycle</h1>
+<button id="open-blank" onclick="window.open('', '_blank')">Open blank popup</button>
+<button id="open-blank-window" onclick="window.open('', '', 'popup=yes,width=360,height=260')">Open blank popup window</button>
+<button id="open-delayed" onclick="window.open('/app?delayed=1', '_blank')">Open delayed popup</button>`,
+        );
+      }
       return page(
         "Agent app",
         `<h1>Orders</h1><label>Customer <input id="name"></label>
@@ -110,6 +238,13 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
   let stack: IntegratedStack;
   let chrome: ChromeProfile;
   let ownerTab: number;
+  const cleanupLatencies: { scenario: string; ms: number }[] = [];
+
+  function recordLatency(scenario: string, startedMs: number): number {
+    const ms = Math.round((performance.now() - startedMs) * 10) / 10;
+    cleanupLatencies.push({ scenario, ms });
+    return ms;
+  }
 
   beforeAll(async () => {
     fixtures = startFixtures();
@@ -124,6 +259,14 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
   }, LAUNCH_TIMEOUT_MS + 30_000);
 
   afterAll(async () => {
+    if (cleanupLatencies.length > 0) {
+      const samples = cleanupLatencies.map(({ ms }) => ms);
+      const p50 = percentile(samples, 50);
+      const p95 = percentile(samples, 95);
+      console.info(
+        `[oxi-e2e-cleanup-latency] count=${samples.length} p50=${p50.toFixed(1)}ms p95=${p95.toFixed(1)}ms samples=${JSON.stringify(cleanupLatencies)}`,
+      );
+    }
     await stack?.dispose();
     await fixtures?.stop();
   }, 60_000);
@@ -398,29 +541,42 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     expect(sessions).toEqual([]);
   }, 60_000);
 
-  test("reclaims a session by digest after the daemon was killed", async () => {
+  test("automatically reconciles orphaned tabs on daemon SIGKILL + reconnect and protects live sessions from wrong-digest reclaim", async () => {
+    // 1. A wrong digest never closes a live session.
+    const live = await stack.open(chrome, "digest-guard");
+    const liveOwned = await stack.ownedTabs(live);
+    const wrongLive = await stack.cli(
+      "session",
+      "reclaim",
+      live.sessionId,
+      "--digest",
+      "0".repeat(64),
+      ...stack.targetArgs(chrome),
+    );
+    expect(isObject(wrongLive.error) && wrongLive.error.code).toBe("unauthorized_caller");
+    for (const id of liveOwned) {
+      expect((await chrome.tabs()).some((tab) => tab.id === id)).toBe(true);
+    }
+    expect((await stack.closeSession(chrome, live)).surviving_tabs).toBe(0);
+    await expectGone(liveOwned);
+
+    // 2. Daemon SIGKILL leaves tabs until reconnect, then hello/hello_ack reconciles exact orphaned tab IDs.
     const session = await stack.open(chrome, "orphan");
     const owned = await stack.ownedTabs(session);
+    expect(owned.length).toBeGreaterThan(0);
     await stack.stopDaemon("SIGKILL");
-    // Tabs outlive the host, and a wrong proof must not touch them.
-    expect((await chrome.tabs()).filter(({ id }) => owned.includes(id))).toHaveLength(owned.length);
+    // Tabs outlive the killed daemon until the fresh daemon reconnects.
+    const whileDown = new Set((await chrome.tabs()).map(({ id }) => id));
+    for (const id of owned) {
+      expect(whileDown.has(id)).toBe(true);
+    }
+    await stack.startDaemon();
+    const reconnectStart = performance.now();
     await stack.waitReady(chrome);
-    const reclaim = (digest: string): Promise<JsonObject> =>
-      stack.cli(
-        "session",
-        "reclaim",
-        session.sessionId,
-        "--digest",
-        digest,
-        ...stack.targetArgs(chrome),
-      );
-    const refused = await reclaim("0".repeat(64));
-    expect(isObject(refused.error) && refused.error.code).toBe("cleanup_unconfirmed");
-    expect((await chrome.tabs()).filter(({ id }) => owned.includes(id))).toHaveLength(owned.length);
-    const report = await reclaim(session.digest);
-    expect(report.closed_tabs).toBe(owned.length);
-    expect(report.surviving_tabs).toBe(0);
     await expectGone(owned);
+    recordLatency("daemon_sigkill_reconnect_reconcile", reconnectStart);
+    const { sessions } = await stack.cli("session", "list");
+    expect(sessions).toEqual([]);
   }, 90_000);
 
   test("stops local diagnostics the moment the owner switches telemetry off", async () => {
@@ -892,6 +1048,334 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     }
   }, 90_000);
 
+  test("closes blank window.open('') and delayed popups while an independent concurrent session and user new tab survive", async () => {
+    const victim = await stack.open(chrome, "popup-victim");
+    const survivor = await stack.open(chrome, "concurrent-survivor");
+    const [victimTabId = 0] = await stack.ownedTabs(victim);
+    const [survivorTabId = 0] = await stack.ownedTabs(survivor);
+    expect(victimTabId).toBeGreaterThan(0);
+    expect(survivorTabId).toBeGreaterThan(0);
+
+    const victimExec = await stack.connect(victim);
+    const survivorExec = await stack.connect(survivor);
+    let userNewPage: Awaited<ReturnType<typeof chrome.context.newPage>> | undefined;
+    try {
+      const victimPage = await victimExec.ensurePage();
+      const survivorPage = await survivorExec.ensurePage();
+      await victimPage.goto(`${fixtures.url}/popup-test`);
+      await survivorPage.goto(`${fixtures.url}/app`);
+
+      // 1. Trigger a same-window blank popup (`window.open("", "_blank")`) -> adopted into victim.
+      await victimPage.locator("#open-blank").click();
+      const blankPopupId = await waitFor("blank popup adoption", async () => {
+        const ids = await stack.ownedTabs(victim);
+        return ids.find((id) => id !== victimTabId);
+      });
+      expect(blankPopupId).toBeGreaterThan(0);
+      expect((await chrome.tabs()).some(({ id }) => id === blankPopupId)).toBe(true);
+
+      // 2. Trigger a separate blank popup window (`window.open("", "", "popup=yes")`) -> adopted via tabs.onCreated.
+      await victimPage.locator("#open-blank-window").click();
+      const blankWindowPopupId = await waitFor("blank popup window adoption", async () => {
+        const ids = await stack.ownedTabs(victim);
+        return ids.find((id) => id !== victimTabId && id !== blankPopupId);
+      });
+      expect(blankWindowPopupId).toBeGreaterThan(0);
+
+      // 3. Open a fresh unrelated user tab while the agent's grouped popup tab is active -> MUST NEVER be adopted!
+      await chrome.inExtension(`chrome.tabs.update(${blankPopupId}, { active: true })`);
+      userNewPage = await chrome.context.newPage();
+      await userNewPage.goto(`${fixtures.url}/app?user=1`);
+      const userNewTabId =
+        (await chrome.tabs()).find(({ url }) => url === `${fixtures.url}/app?user=1`)?.id ?? 0;
+      expect(userNewTabId).toBeGreaterThan(0);
+      expect((await chrome.tabs()).find(({ id }) => id === userNewTabId)?.groupId).toBe(NO_GROUP);
+      expect(await stack.ownedTabs(victim)).not.toContain(userNewTabId);
+
+      // 4. Trigger a delayed popup right before session close so creation races teardown.
+      await victimPage.locator("#open-delayed").click();
+      const delayedPopupId = await waitFor("delayed popup tab created", async () => {
+        const tabs = await chrome.tabs();
+        return tabs.find(({ url }) => url.endsWith("/app?delayed=1"))?.id;
+      });
+      expect(delayedPopupId).toBeGreaterThan(0);
+
+      const closeStart = performance.now();
+      await victimExec.close();
+      const closed = await stack.closeSession(chrome, victim);
+      expect(closed.surviving_tabs).toBe(0);
+
+      const victimAllIds = [victimTabId, blankPopupId, blankWindowPopupId, delayedPopupId];
+      await waitFor("victim tab and all popups removed", async () => {
+        const live = new Set((await chrome.tabs()).map(({ id }) => id));
+        return victimAllIds.some((id) => live.has(id)) ? undefined : true;
+      });
+      recordLatency("blank_and_delayed_popup_close", closeStart);
+
+      // Exact owned + popup tab IDs are gone, while concurrent session & unrelated user tab survive & work.
+      const remainingTabIds = new Set((await chrome.tabs()).map(({ id }) => id));
+      for (const goneId of victimAllIds) {
+        expect(remainingTabIds.has(goneId)).toBe(false);
+      }
+      expect(remainingTabIds.has(survivorTabId)).toBe(true);
+      expect(remainingTabIds.has(userNewTabId)).toBe(true);
+      expect(remainingTabIds.has(ownerTab)).toBe(true);
+
+      const groupsAfterVictim = await chrome.groups();
+      expect(groupsAfterVictim).toHaveLength(1);
+      expect(groupsAfterVictim[0]?.title).toStartWith("concurrent-survivor · ");
+
+      // Independent concurrent session remains fully interactive.
+      await survivorPage.locator("#name").fill("StillAlive");
+      await survivorPage.getByRole("button", { name: "Save order" }).click();
+      expect(await survivorPage.locator("output").textContent()).toBe("Saved StillAlive");
+    } finally {
+      await userNewPage?.close().catch(() => undefined);
+      await victimExec.close().catch(() => undefined);
+      await survivorExec.close().catch(() => undefined);
+      await stack.closeSession(chrome, victim).catch(() => undefined);
+      await stack.closeSession(chrome, survivor).catch(() => undefined);
+    }
+    await expectGone([survivorTabId]);
+  }, 90_000);
+
+  test("closes MCP owned tabs immediately on stdin EOF while retaining borrowed owner tab detach-only", async () => {
+    const fleet = stack.writePrivate(
+      "fleet-mcp-owner-tabs.toml",
+      [
+        "[fleet]",
+        'local_device = "hub"',
+        "[[fleet.devices]]",
+        'device_id = "e2e-device"',
+        "[fleet.devices.transport]",
+        'kind = "local_unix"',
+        `socket_path = "${join(stack.root, "run/daemon.sock")}"`,
+        "[caller_policy]",
+        'owned_hosts = ["hub"]',
+        'owner_tab_allowed_hosts = ["hub"]',
+        "",
+      ].join("\n"),
+    );
+    const widgetOrigin = fixtures.url.replace("127.0.0.1", "widget.example");
+    const borrowedPage = await chrome.context.newPage();
+    let mcp: ReturnType<typeof stack.spawn> | undefined;
+    try {
+      await borrowedPage.goto(`${widgetOrigin}/app`);
+      const borrowedTabId =
+        (await chrome.tabs()).find(({ url }) => url === `${widgetOrigin}/app`)?.id ?? 0;
+      expect(borrowedTabId).toBeGreaterThan(0);
+
+      await chrome.withPopup(async (popup) => {
+        await popup.locator("#allow-owner-tabs").check();
+        await waitFor("owner tabs toggle checked", async () =>
+          (await popup.locator("#allow-owner-tabs").isChecked()) ? true : undefined,
+        );
+      });
+
+      mcp = stack.spawn(["mcp", "--fleet", fleet]);
+      const proc = mcp;
+      const replies = proc.stdout.getReader();
+      let buffered = "";
+      let reqId = 0;
+      const call = async (name: string, args: JsonObject): Promise<JsonObject> => {
+        reqId += 1;
+        const request = {
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name, arguments: args },
+        };
+        proc.stdin.write(`${JSON.stringify(request)}\n`);
+        proc.stdin.flush();
+        while (!buffered.includes("\n")) {
+          const { value, done } = await replies.read();
+          if (done) {
+            throw new Error("MCP server ended unexpectedly");
+          }
+          buffered += new TextDecoder().decode(value);
+        }
+        const [line = "", ...rest] = buffered.split("\n");
+        buffered = rest.join("\n");
+        const { result } = JSON.parse(line) as { result: { content: { text: string }[] } };
+        return JSON.parse(result.content[0]?.text ?? "") as JsonObject;
+      };
+
+      const opened = await call("session_new", {
+        target: stack.target(chrome),
+        session_label: "mcp-eof-owned",
+      });
+      const mcpOwnedSession: OpenedSession = {
+        sessionId: String(opened.session_id),
+        digest: String(opened.recovery_digest),
+        socketPath: "",
+        token: "",
+      };
+      const ownedTabIds = await stack.ownedTabs(mcpOwnedSession);
+      expect(ownedTabIds.length).toBeGreaterThan(0);
+
+      const attached = await call("owner_tab_attach", {
+        target: stack.target(chrome),
+        allowed_origin: widgetOrigin,
+        purpose: "MCP EOF detach verification",
+        lease_ttl_secs: 120,
+      });
+      expect(attached.tab_id).toBe(borrowedTabId);
+
+      // Trigger stdin EOF without calling session_close or owner_tab_detach.
+      const eofStart = performance.now();
+      proc.stdin.end();
+      expect(await proc.exited).toBe(0);
+      mcp = undefined;
+      await expectGone(ownedTabIds);
+      recordLatency("mcp_stdin_eof_cleanup", eofStart);
+
+      // Owned tab IDs are gone, 0 groups remain, and borrowed + personal tab IDs stay untouched.
+      const liveTabs = await chrome.tabs();
+      for (const id of ownedTabIds) {
+        expect(liveTabs.some((tab) => tab.id === id)).toBe(false);
+      }
+      expect(liveTabs.find((tab) => tab.id === borrowedTabId)).toEqual({
+        id: borrowedTabId,
+        groupId: NO_GROUP,
+        url: `${widgetOrigin}/app`,
+      });
+      expect(liveTabs.some((tab) => tab.id === ownerTab)).toBe(true);
+      expect(await chrome.groups()).toEqual([]);
+      const { sessions } = await stack.cli("session", "list");
+      expect(sessions).toEqual([]);
+
+      const audit = await stack.cli("session", "audit", ...stack.targetArgs(chrome));
+      const latest = objects(audit.entries)[0];
+      expect(latest?.lease_id).toBe(attached.lease_id);
+      expect(latest?.reason).toBe("mcp_disconnected");
+      expect(typeof latest?.detached_at).toBe("number");
+    } finally {
+      if (mcp !== undefined) {
+        mcp.stdin.end();
+        await mcp.exited.catch(() => undefined);
+      }
+      await chrome
+        .withPopup(async (popup) => {
+          const toggle = popup.locator("#allow-owner-tabs");
+          if (await toggle.isChecked()) {
+            await toggle.uncheck();
+          }
+        })
+        .catch(() => undefined);
+      await borrowedPage.close().catch(() => undefined);
+    }
+  }, 90_000);
+
+  test("closes owned tabs immediately on executor WebSocket close code 4000", async () => {
+    const session = await stack.open(chrome, "ws-close-4000");
+    const owned = await stack.ownedTabs(session);
+    expect(owned.length).toBeGreaterThan(0);
+
+    const closeStart = performance.now();
+    await connectAndCloseWithCode(session.socketPath, session.token, 4000, "fatal_or_signal");
+    await expectGone(owned);
+    const elapsedMs = recordLatency("executor_ws_close_4000", closeStart);
+    // Must be immediate (well below the 15s post-disconnect grace window).
+    expect(elapsedMs).toBeLessThan(10_000);
+
+    const liveIds = new Set((await chrome.tabs()).map(({ id }) => id));
+    for (const id of owned) {
+      expect(liveIds.has(id)).toBe(false);
+    }
+    expect(await chrome.groups()).toEqual([]);
+    const { sessions } = await stack.cli("session", "list");
+    expect(sessions).toEqual([]);
+  }, 60_000);
+
+  test("retains exact tab IDs on explicit keep_tabs handoff and owner_borrowed detach", async () => {
+    const widgetOrigin = fixtures.url.replace("127.0.0.1", "widget.example");
+    const borrowedPage = await chrome.context.newPage();
+    let keptTabIds: number[] = [];
+    try {
+      // 1. Explicit keep_tabs: true releases exact owned tab IDs to the owner without closing them.
+      const keptSession = await stack.open(chrome, "keep-handoff");
+      keptTabIds = await stack.ownedTabs(keptSession);
+      expect(keptTabIds.length).toBeGreaterThan(0);
+      const keepReport = await stack.cli(
+        "session",
+        "close",
+        keptSession.sessionId,
+        "--digest",
+        keptSession.digest,
+        "--keep-tabs",
+        ...stack.targetArgs(chrome),
+      );
+      expect(keepReport).toMatchObject({
+        type: "session_closed",
+        session_id: keptSession.sessionId,
+        closed_tabs: 0,
+        surviving_tabs: 0,
+      });
+      expect(Number(keepReport.preserved_tabs)).toBeGreaterThanOrEqual(keptTabIds.length);
+      expect(await chrome.groups()).toEqual([]);
+      const tabsAfterKeep = await chrome.tabs();
+      for (const id of keptTabIds) {
+        const live = tabsAfterKeep.find((tab) => tab.id === id);
+        expect(live).toBeDefined();
+        expect(live?.groupId).toBe(NO_GROUP);
+      }
+
+      // 2. Owner-borrowed lease detach strictly preserves the exact borrowed tab ID (tab_preserved: true).
+      await borrowedPage.goto(`${widgetOrigin}/app`);
+      const borrowedTabId =
+        (await chrome.tabs()).find(({ url }) => url === `${widgetOrigin}/app`)?.id ?? 0;
+      expect(borrowedTabId).toBeGreaterThan(0);
+      await chrome.withPopup(async (popup) => {
+        await popup.locator("#allow-owner-tabs").check();
+        await waitFor("owner tabs toggle checked", async () =>
+          (await popup.locator("#allow-owner-tabs").isChecked()) ? true : undefined,
+        );
+      });
+      const lease = await stack.cli(
+        "session",
+        "attach-owner-tab",
+        "--origin",
+        widgetOrigin,
+        "--purpose",
+        "Explicit handoff preservation check",
+        "--ttl",
+        "60",
+        ...stack.targetArgs(chrome),
+      );
+      expect(lease.tab_id).toBe(borrowedTabId);
+      const detached = await stack.cli(
+        "session",
+        "detach",
+        String(lease.lease_id),
+        "--digest",
+        String(lease.recovery_digest),
+        ...stack.targetArgs(chrome),
+      );
+      expect(detached.tab_preserved).toBe(true);
+      expect((await chrome.tabs()).find((tab) => tab.id === borrowedTabId)).toEqual({
+        id: borrowedTabId,
+        groupId: NO_GROUP,
+        url: `${widgetOrigin}/app`,
+      });
+      expect(await chrome.groups()).toEqual([]);
+    } finally {
+      if (keptTabIds.length > 0) {
+        await chrome
+          .inExtension(`chrome.tabs.remove(${JSON.stringify(keptTabIds)})`)
+          .catch(() => undefined);
+      }
+      await chrome
+        .withPopup(async (popup) => {
+          const toggle = popup.locator("#allow-owner-tabs");
+          if (await toggle.isChecked()) {
+            await toggle.uncheck();
+          }
+        })
+        .catch(() => undefined);
+      await borrowedPage.close().catch(() => undefined);
+    }
+  }, 90_000);
+
   test("cleans up an idle session", async () => {
     stack.writeConfig(3_000);
     await stack.stopDaemon("SIGTERM");
@@ -903,10 +1387,13 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     await stack.waitReady(chrome);
   }, 120_000);
 
-  // Runs last: it leaves a group for the owner behind.
-  test("leaves a group without creation-time proof to the owner", async () => {
-    const session = await stack.open(chrome, "unproven");
-    const owned = await stack.ownedTabs(session);
+  // Runs last: it leaves an unverified restored owner_review group behind and verifies that
+  // daemon SIGKILL orphan reconciliation closes ONLY verified orphans while preserving personal
+  // and owner_review tab IDs.
+  test("leaves a group without creation-time proof to the owner and preserves it across SIGKILL orphan reconciliation", async () => {
+    const unproven = await stack.open(chrome, "unproven");
+    const reviewTabIds = await stack.ownedTabs(unproven);
+    expect(reviewTabIds.length).toBeGreaterThan(0);
     // Reloading clears `storage.session`, as a browser restart does.
     await chrome.inExtension("void setTimeout(() => chrome.runtime.reload(), 100)");
     await waitFor(
@@ -915,8 +1402,61 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       45_000,
     );
     await stack.waitReady(chrome);
-    const live = (await chrome.tabs()).filter(({ id }) => owned.includes(id));
-    expect(live).toHaveLength(owned.length);
-    expect(await chrome.groups()).toHaveLength(1);
-  }, 90_000);
+    const groupsBeforeSigkill = await chrome.groups();
+    expect(groupsBeforeSigkill).toHaveLength(1);
+    const reviewGroupId = groupsBeforeSigkill[0]?.id ?? -1;
+    for (const id of reviewTabIds) {
+      expect((await chrome.tabs()).some((tab) => tab.id === id)).toBe(true);
+    }
+
+    // Open a fresh verified session alongside the owner_review group and a personal shared tab.
+    const personalPage = await chrome.context.newPage();
+    try {
+      await personalPage.goto(`${fixtures.url}/app`);
+      const personalTabId =
+        (await chrome.tabs()).find(({ url }) => url === `${fixtures.url}/app`)?.id ?? 0;
+      expect(personalTabId).toBeGreaterThan(0);
+
+      const orphan = await stack.open(chrome, "orphan-beside-review");
+      const orphanTabIds = await stack.ownedTabs(orphan);
+      expect(orphanTabIds.length).toBeGreaterThan(0);
+      await chrome.withPopup(async (popup) => {
+        await chrome.inExtension(`chrome.tabs.update(${personalTabId}, { active: true })`);
+        const shared = (await popup.evaluate(
+          `chrome.runtime.sendMessage({ type: "popup.share", value: ${JSON.stringify(orphan.sessionId)} })`,
+        )) as { state?: { tabShared?: boolean }; error?: string };
+        expect(shared.error).toBeUndefined();
+        expect(shared.state?.tabShared).toBe(true);
+      });
+
+      // Kill daemon abruptly, restart fresh daemon, and wait for extension hello/hello_ack.
+      await stack.stopDaemon("SIGKILL");
+      await stack.startDaemon();
+      const reconcileStart = performance.now();
+      await stack.waitReady(chrome);
+      await waitFor("orphan tab IDs reconciled on reconnect", async () => {
+        const live = new Set((await chrome.tabs()).map(({ id }) => id));
+        return orphanTabIds.some((id) => live.has(id)) ? undefined : true;
+      });
+      recordLatency("daemon_sigkill_reconcile_with_owner_review", reconcileStart);
+
+      // Exact orphan tab IDs are gone, while exact personal & owner_review tab IDs and the review group remain.
+      const liveTabs = await chrome.tabs();
+      const liveIds = new Set(liveTabs.map(({ id }) => id));
+      for (const id of orphanTabIds) {
+        expect(liveIds.has(id)).toBe(false);
+      }
+      for (const id of reviewTabIds) {
+        expect(liveIds.has(id)).toBe(true);
+      }
+      expect(liveIds.has(personalTabId)).toBe(true);
+      expect(liveIds.has(ownerTab)).toBe(true);
+      const remainingGroups = await chrome.groups();
+      expect(remainingGroups).toHaveLength(1);
+      expect(remainingGroups[0]?.id).toBe(reviewGroupId);
+      expect(cleanupLatencies.length).toBeGreaterThanOrEqual(5);
+    } finally {
+      await personalPage.close().catch(() => undefined);
+    }
+  }, 120_000);
 });

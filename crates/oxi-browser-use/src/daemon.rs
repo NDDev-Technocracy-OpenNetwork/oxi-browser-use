@@ -1,6 +1,6 @@
 //! Per-user daemon: multi-profile registry, session lifecycle, and the private control socket.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -73,6 +73,10 @@ pub struct DaemonTiming {
     pub reconnect_timeout: Duration,
     /// How long shutdown waits for verified cleanup.
     pub shutdown_timeout: Duration,
+    /// Bounded grace window after a graceful (`1000`) executor disconnect on a multi-command session.
+    pub post_disconnect_grace: Duration,
+    /// Bounded timeout for a newly opened session that no executor ever connects to.
+    pub unclaimed_timeout: Duration,
 }
 
 impl Default for DaemonTiming {
@@ -84,6 +88,8 @@ impl Default for DaemonTiming {
             ping_interval: Duration::from_secs(20),
             reconnect_timeout: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(15),
+            post_disconnect_grace: Duration::from_secs(15),
+            unclaimed_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -281,6 +287,26 @@ struct BorrowedLease {
     expires_at: Instant,
 }
 
+#[derive(Debug, Default)]
+struct SessionLifecycle {
+    had_executor: bool,
+    executor_disconnected_at: Option<Instant>,
+    handoff_in_progress: usize,
+}
+
+struct OwnerHandoffGuard<'a>(&'a SessionEntry);
+
+impl Drop for OwnerHandoffGuard<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        let mut lifecycle = lock(&self.0.lifecycle);
+        lifecycle.handoff_in_progress = lifecycle.handoff_in_progress.saturating_sub(1);
+        if lifecycle.executor_disconnected_at.is_some() && !self.0.endpoint.is_bound() {
+            lifecycle.executor_disconnected_at = Some(Instant::now());
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SessionEntry {
     id: String,
@@ -292,6 +318,7 @@ struct SessionEntry {
     ledger: Mutex<OwnedSession>,
     relay: Mutex<Option<mpsc::Sender<RelayInput>>>,
     last_activity: Mutex<Instant>,
+    lifecycle: Mutex<SessionLifecycle>,
     permit: Mutex<Option<AdmissionPermit>>,
     stop: watch::Sender<bool>,
     /// Serializes cleanups and keeps the confirmed result for concurrent callers.
@@ -313,6 +340,35 @@ impl SessionEntry {
 
     fn is_borrowed(&self) -> bool {
         lock(&self.borrowed).is_some()
+    }
+
+    fn executor_connected(&self) {
+        self.touch();
+        let mut lifecycle = lock(&self.lifecycle);
+        lifecycle.had_executor = true;
+        lifecycle.executor_disconnected_at = None;
+    }
+
+    fn executor_disconnected_gracefully(&self) {
+        let mut lifecycle = lock(&self.lifecycle);
+        if !self.endpoint.is_bound() {
+            lifecycle.executor_disconnected_at = Some(Instant::now());
+        }
+    }
+
+    fn lifecycle_snapshot(&self) -> (bool, Option<Instant>, usize) {
+        let lifecycle = lock(&self.lifecycle);
+        (
+            lifecycle.had_executor,
+            lifecycle.executor_disconnected_at,
+            lifecycle.handoff_in_progress,
+        )
+    }
+
+    fn begin_handoff(&self) -> OwnerHandoffGuard<'_> {
+        self.touch();
+        lock(&self.lifecycle).handoff_in_progress += 1;
+        OwnerHandoffGuard(self)
     }
 }
 
@@ -545,6 +601,7 @@ impl Inner {
                     .link(&entry.key)
                     .ok_or_else(|| unavailable("extension_disconnected"))?;
                 let timeout = Duration::from_millis(u64::from(timeout_ms)).min(MAX_OWNER_HANDOFF);
+                let _handoff_guard = entry.begin_handoff();
                 let waiting = link.owner_handoff(&session_id, tab_id, message, timeout);
                 tokio::pin!(waiting);
                 // Waiting for a person is not idleness of the session.
@@ -609,6 +666,8 @@ impl Inner {
         };
         tracing::info!(profile = %key.profile, extension_id, "profile connected");
         let settings = &self.options.config.settings;
+        let reconcile_orphan_sessions =
+            self.compute_orphan_sessions(&key, hello.active_session_ids.as_deref());
         let serving = async {
             write_json_line(&mut write, &HostReply::Registered, CONTROL_PAYLOAD_LIMIT).await?;
             link.send(&HostMessage::HelloAck {
@@ -616,6 +675,7 @@ impl Inner {
                 enabled: true,
                 telemetry_mode: self.gate.mode(),
                 protected_domains: settings.protected_domains.clone(),
+                reconcile_orphan_sessions,
             })
             .await?;
             tokio::select! {
@@ -714,6 +774,31 @@ impl Inner {
             // An unreachable browser must not block updates of the host forever.
             lock(&entry.permit).take();
         }
+    }
+
+    fn compute_orphan_sessions(
+        &self,
+        key: &RegistrationKey,
+        reported: Option<&[String]>,
+    ) -> Option<Vec<String>> {
+        // Mixed-version fail-closed safety: `None` means a legacy extension omitted the field;
+        // never treat absence as an authoritative empty active set.
+        let reported = reported?;
+        let sessions = lock(&self.sessions);
+        let mut seen = HashSet::new();
+        let mut orphans = Vec::new();
+        for session_id in reported {
+            if session_id.is_empty() || !seen.insert(session_id.as_str()) {
+                continue;
+            }
+            let known = sessions
+                .get(session_id)
+                .is_some_and(|entry| entry.key == *key);
+            if !known {
+                orphans.push(session_id.clone());
+            }
+        }
+        Some(orphans)
     }
 
     async fn reconcile(self: &Arc<Self>, key: &RegistrationKey) {
@@ -1165,6 +1250,7 @@ impl Inner {
             socket,
             relay: Mutex::default(),
             last_activity: Mutex::new(Instant::now()),
+            lifecycle: Mutex::default(),
             permit: Mutex::new(Some(permit)),
             stop: watch::Sender::new(false),
             cleanup: tokio::sync::Mutex::default(),
@@ -1825,7 +1911,7 @@ impl Inner {
         let Some(link) = self.link(&entry.key) else {
             return;
         };
-        entry.touch();
+        entry.executor_connected();
         let settings = &self.options.config.settings;
         let borrowed_origin = lock(&entry.borrowed)
             .as_ref()
@@ -1835,6 +1921,7 @@ impl Inner {
             protected_domains: settings.protected_domains.clone(),
             command_timeout: Duration::from_millis(u64::from(settings.command_timeout_ms)),
             borrowed_origin,
+            ping_interval: self.options.timing.ping_interval,
         };
         let (tx, rx) = mpsc::channel(RELAY_QUEUE);
         let engine = {
@@ -1852,9 +1939,9 @@ impl Inner {
         let stop = entry.stop.subscribe();
         let end = run_relay(executor, engine, &link, (tx, rx), stop, &observer).await;
         lock(&entry.relay).take();
-        entry.touch();
         match end {
-            RelayEnd::Graceful | RelayEnd::SessionEnded => {}
+            RelayEnd::Graceful => entry.executor_disconnected_gracefully(),
+            RelayEnd::SessionEnded => {}
             RelayEnd::Cancelled => self.spawn_close(&entry, CloseReason::Cancel),
             RelayEnd::Crashed => self.spawn_close(&entry, CloseReason::Crash),
         }
@@ -1867,6 +1954,8 @@ impl Inner {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let idle_limit =
             Duration::from_millis(u64::from(self.options.config.settings.idle_timeout_ms));
+        let unclaimed_limit = self.options.timing.unclaimed_timeout.min(idle_limit);
+        let disconnect_grace = self.options.timing.post_disconnect_grace.min(idle_limit);
         loop {
             interval.tick().await;
             let entries: Vec<_> = lock(&self.sessions).values().cloned().collect();
@@ -1880,8 +1969,22 @@ impl Inner {
                 }
                 let phase = lock(&entry.ledger).phase;
                 match phase {
-                    SessionPhase::Active if entry.idle() >= idle_limit => {
-                        self.spawn_close(&entry, CloseReason::Idle);
+                    SessionPhase::Active => {
+                        let (had_executor, disconnected_at, handoff_in_progress) =
+                            entry.lifecycle_snapshot();
+                        if handoff_in_progress > 0 {
+                            continue;
+                        }
+                        let idle = entry.idle();
+                        let unclaimed_expired = !had_executor && idle >= unclaimed_limit;
+                        let grace_expired = had_executor
+                            && !entry.endpoint.is_bound()
+                            && disconnected_at.is_some_and(|at| {
+                                now.saturating_duration_since(at) >= disconnect_grace
+                            });
+                        if unclaimed_expired || grace_expired || idle >= idle_limit {
+                            self.spawn_close(&entry, CloseReason::Idle);
+                        }
                     }
                     SessionPhase::CleanupPending if self.link(&entry.key).is_some() => {
                         self.spawn_close(&entry, CloseReason::Crash);

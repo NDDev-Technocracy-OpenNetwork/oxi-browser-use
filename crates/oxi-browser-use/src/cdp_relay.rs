@@ -34,6 +34,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLIENT_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const NO_DIALOG_MESSAGE: &str = "no dialog is showing";
+const MAX_MISSED_PONGS: u8 = 2;
+
+/// Default WebSocket ping heartbeat interval for connected executors.
+pub const DEFAULT_RELAY_PING_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Browser session behind an attached CDP session: a tab, or a flat child of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -137,6 +141,8 @@ pub struct RelayOptions {
     pub command_timeout: Duration,
     /// When set, this session borrows a single existing owner tab locked to this canonical origin.
     pub borrowed_origin: Option<String>,
+    /// Interval between WebSocket ping heartbeats while an executor is connected.
+    pub ping_interval: Duration,
 }
 
 /// CDP multiplexer of one session.
@@ -1599,6 +1605,11 @@ where
     let ExecutorSocket { mut socket, _claim } = executor;
     let mut ticks = tokio::time::interval(Duration::from_millis(250));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let ping_interval = engine.options.ping_interval.max(Duration::from_millis(1));
+    let mut pings =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut missed_pongs: u8 = 0;
 
     let end = loop {
         let outputs = tokio::select! {
@@ -1606,6 +1617,15 @@ where
                 Some(Ok(Message::Text(text))) => {
                     observer.on_activity();
                     engine.on_executor_message(text.as_str(), Instant::now())
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    missed_pongs = 0;
+                    observer.on_activity();
+                    continue;
+                }
+                Some(Ok(Message::Ping(_))) => {
+                    observer.on_activity();
+                    continue;
                 }
                 Some(Ok(Message::Binary(_))) => break RelayEnd::Crashed,
                 Some(Ok(Message::Close(frame))) => {
@@ -1622,6 +1642,19 @@ where
             },
             Some(input) = inputs.recv() => engine.on_browser_input(input),
             _ = ticks.tick() => engine.expire(Instant::now()),
+            _ = pings.tick() => {
+                if missed_pongs >= MAX_MISSED_PONGS {
+                    break RelayEnd::Crashed;
+                }
+                let send = socket.send(Message::Ping(Vec::new().into()));
+                match tokio::time::timeout(WRITE_TIMEOUT, send).await {
+                    Ok(Ok(())) => {
+                        missed_pongs = missed_pongs.saturating_add(1);
+                        continue;
+                    }
+                    Ok(Err(_)) | Err(_) => break RelayEnd::Crashed,
+                }
+            }
             () = wait_for_flag(&mut stop) => break RelayEnd::SessionEnded,
             () = link.wait_closed() => break RelayEnd::SessionEnded,
         };
@@ -1736,6 +1769,7 @@ mod tests {
             protected_domains: vec!["bank.example".into()],
             command_timeout: Duration::from_secs(1),
             borrowed_origin: None,
+            ping_interval: DEFAULT_RELAY_PING_INTERVAL,
         };
         RelayEngine::new(options, vec![(tab(1), false), (tab(2), true)])
     }
@@ -1746,6 +1780,7 @@ mod tests {
             protected_domains: vec!["bank.example".into()],
             command_timeout: Duration::from_secs(1),
             borrowed_origin: Some("https://a.example".into()),
+            ping_interval: DEFAULT_RELAY_PING_INTERVAL,
         };
         RelayEngine::new(options, vec![(tab(1), true)])
     }
@@ -2454,5 +2489,123 @@ mod tests {
             json!({"id": 4, "sessionId": sid, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
         );
         assert_eq!(browser_commands(&main_ok).len(), 1);
+    }
+
+    struct CountingObserver(std::sync::atomic::AtomicUsize);
+
+    impl RelayObserver for CountingObserver {
+        fn on_activity(&self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn on_tab_created(&self, _tab: TabInfo) {}
+
+        fn on_diagnostic(&self, _event: &'static str, _page_url: Option<&str>, _detail: &Value) {}
+    }
+
+    #[tokio::test]
+    async fn run_relay_ping_pong_keeps_alive_and_detects_dead_peer() {
+        let token = "a".repeat(32);
+
+        // 1. Live client answering WebSocket Pings with Pongs triggers observer.on_activity().
+        let endpoint = Arc::new(CdpEndpoint::new(&token));
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let accept = tokio::spawn({
+            let endpoint = Arc::clone(&endpoint);
+            async move { accept_executor(server_io, &endpoint).await.expect("accept") }
+        });
+        let (mut client_ws, _) =
+            tokio_tungstenite::client_async(format!("ws://localhost/session/{token}"), client_io)
+                .await
+                .expect("client handshake");
+        let executor = accept.await.expect("join accept");
+        let (link, _queue) = ProfileLink::new(Duration::from_secs(1));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let observer = Arc::new(CountingObserver(std::sync::atomic::AtomicUsize::new(0)));
+        let options = RelayOptions {
+            session_id: "hb-live".into(),
+            protected_domains: vec![],
+            command_timeout: Duration::from_secs(1),
+            borrowed_origin: None,
+            ping_interval: Duration::from_millis(40),
+        };
+        let engine = RelayEngine::new(options, vec![(tab(1), false)]);
+        let relay = tokio::spawn({
+            let observer = Arc::clone(&observer);
+            async move {
+                run_relay(
+                    executor,
+                    engine,
+                    &link,
+                    mpsc::channel(16),
+                    stop_rx,
+                    observer.as_ref(),
+                )
+                .await
+            }
+        });
+
+        // Explicitly receive Pings and reply with Pongs over 3 intervals.
+        let mut pongs_sent = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pongs_sent < 3 {
+            let msg = tokio::time::timeout_at(deadline, client_ws.next())
+                .await
+                .expect("ping before deadline")
+                .expect("stream open")
+                .expect("valid ws frame");
+            if let Message::Ping(payload) = msg {
+                client_ws
+                    .send(Message::Pong(payload))
+                    .await
+                    .expect("send pong");
+                pongs_sent += 1;
+            }
+        }
+        // Wait briefly for relay to process the last Pong.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(observer.0.load(Ordering::Acquire) >= 3);
+        assert!(!relay.is_finished());
+        stop_tx.send_replace(true);
+        assert_eq!(relay.await.expect("join relay"), RelayEnd::SessionEnded);
+
+        // 2. Frozen peer that never answers Pings is declared Crashed after 2 consecutive intervals.
+        let endpoint = Arc::new(CdpEndpoint::new(&token));
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let accept = tokio::spawn({
+            let endpoint = Arc::clone(&endpoint);
+            async move { accept_executor(server_io, &endpoint).await.expect("accept") }
+        });
+        let (_dead_client, _) =
+            tokio_tungstenite::client_async(format!("ws://localhost/session/{token}"), client_io)
+                .await
+                .expect("client handshake");
+        let executor = accept.await.expect("join accept");
+        let (link, _queue) = ProfileLink::new(Duration::from_secs(1));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let observer = CountingObserver(std::sync::atomic::AtomicUsize::new(0));
+        let options = RelayOptions {
+            session_id: "hb-dead".into(),
+            protected_domains: vec![],
+            command_timeout: Duration::from_secs(1),
+            borrowed_origin: None,
+            ping_interval: Duration::from_millis(40),
+        };
+        let engine = RelayEngine::new(options, vec![(tab(1), false)]);
+        let end = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_relay(
+                executor,
+                engine,
+                &link,
+                mpsc::channel(16),
+                stop_rx,
+                &observer,
+            ),
+        )
+        .await
+        .expect("dead peer detected promptly");
+        assert_eq!(end, RelayEnd::Crashed);
+        assert_eq!(observer.0.load(Ordering::Acquire), 0);
     }
 }

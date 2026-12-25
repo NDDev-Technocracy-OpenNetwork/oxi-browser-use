@@ -77,8 +77,10 @@ describe("tab ownership", () => {
     const ids = registry.tabIds("s1");
     chrome.log.length = 0;
     await registry.close(proof, false, noDetach);
-    expect(chrome.log[0]).toBe(`ungroup:${ids.join(",")}`);
-    expect(chrome.log.slice(1)).toEqual(ids.map((id) => `remove:${id}`));
+    expect(chrome.log).toEqual([
+      ...ids.map((id) => `ungroup:${id}`),
+      ...ids.map((id) => `remove:${id}`),
+    ]);
     expect(ids).toContain(second.id ?? -1);
     expect(chrome.ghosts).toEqual([]);
   });
@@ -352,7 +354,7 @@ describe("tab ownership", () => {
   });
 
   test("closes the tab again when the group cannot be created", async () => {
-    chrome.api.tabGroups.update = async () => {
+    chrome.api.tabs.group = async () => {
       throw new Error("boom");
     };
     expect(registry.open(await proofFor("s1"), "t", "blue")).rejects.toThrow("boom");
@@ -360,6 +362,193 @@ describe("tab ownership", () => {
     expect(chrome.liveTabIds()).toEqual([]);
     expect(registry.activeCount).toBe(0);
     expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("persists grouped ownership before tabGroups.update and tolerates non-fatal update errors", async () => {
+    let savedBeforeUpdate: unknown;
+    chrome.api.tabGroups.update = async () => {
+      savedBeforeUpdate = structuredClone(chrome.session.data.ownedGroups);
+      throw new Error("tab strip busy");
+    };
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [tabId = -1] = registry.tabIds("s1");
+    expect(savedBeforeUpdate).toMatchObject([
+      { sessionId: "s1", tabs: [{ id: tabId, grouped: true }] },
+    ]);
+    expect(registry.owns("s1", tabId)).toBe(true);
+
+    chrome.log.length = 0;
+    const report = await registry.close(proof, false, noDetach);
+    expect(report.closed_tabs).toEqual([tabId]);
+    expect(report.surviving_tabs).toEqual([]);
+    expect(chrome.log).toEqual([`ungroup:${tabId}`, `remove:${tabId}`]);
+    expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("per-tab ungroup continues closing remaining tabs when one tab vanished or cannot ungroup", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [first = -1] = registry.tabIds("s1");
+    const { id: second = -1 } = await registry.createTab("s1", "https://example.com/2");
+    const { id: third = -1 } = await registry.createTab("s1", "https://example.com/3");
+
+    // First tab vanishes right as ungroup starts; second refuses to ungroup; third succeeds.
+    const realUngroup = chrome.api.tabs.ungroup;
+    chrome.api.tabs.ungroup = async (tabIds) => {
+      const [id] = tabIds;
+      if (id === first) {
+        chrome.tabs.delete(first);
+        throw new Error(`No tab with id: ${first}.`);
+      }
+      if (id === second) {
+        throw new Error("Tabs cannot be edited right now");
+      }
+      await realUngroup(tabIds);
+    };
+
+    const report = await registry.close(proof, false, noDetach);
+    expect(report.surviving_tabs).toEqual([second]);
+    expect(report.closed_tabs).toEqual([first, third]);
+    expect(chrome.liveTabIds()).toEqual([second]);
+    expect(chrome.ghosts).toEqual([]);
+
+    // Once Chrome allows ungrouping the surviving tab, a retry finishes cleanly.
+    chrome.api.tabs.ungroup = realUngroup;
+    const retry = await registry.close(proof, false, noDetach);
+    expect(retry.surviving_tabs).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([]);
+    expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("persists closing=true to storage.session before beforeClose across SW restarts", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [tabId = -1] = registry.tabIds("s1");
+    let reloadedOwns: boolean | undefined;
+    let storedClosing: boolean | undefined;
+
+    await registry.close(proof, false, async () => {
+      const stored = chrome.session.data.ownedGroups as { sessionId: string; closing?: boolean }[];
+      storedClosing = stored.find((entry) => entry.sessionId === "s1")?.closing;
+      const restarted = createRegistry();
+      await restarted.load();
+      reloadedOwns = restarted.owns("s1", tabId);
+    });
+
+    expect(storedClosing).toBe(true);
+    expect(reloadedOwns).toBe(false);
+
+    // Same guarantee for closeOrphanSessions / closeAllOwned.
+    await registry.open(await proofFor("s2"), "t2", "blue");
+    let orphanClosingStored: boolean | undefined;
+    await registry.closeOrphanSessions(["s2"], async () => {
+      const stored = chrome.session.data.ownedGroups as { sessionId: string; closing?: boolean }[];
+      orphanClosingStored = stored.find((entry) => entry.sessionId === "s2")?.closing;
+    });
+    expect(orphanClosingStored).toBe(true);
+  });
+
+  test("persists tombstones across SW restart and refreshes TTL after removal confirms", async () => {
+    now = 1_000;
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [source = -1] = registry.tabIds("s1");
+
+    // Advance the clock during removal confirmation to simulate slow tab removal retries.
+    const realRemove = chrome.api.tabs.remove;
+    chrome.api.tabs.remove = async (ids) => {
+      now = 10_000;
+      await realRemove(ids);
+    };
+    await registry.close(proof, false, noDetach);
+    chrome.api.tabs.remove = realRemove;
+
+    // Simulate MV3 service worker restart after original start+TTL (16_000) but before confirm+TTL (25_000).
+    now = 24_000;
+    registry = createRegistry();
+    await registry.load();
+    const delayed = chrome.openUserTab("https://example.com/delayed-after-sw-restart");
+    await registry.adopt(source, delayed);
+    expect(chrome.liveTabIds()).toEqual([]);
+
+    // Past confirm+TTL (25_000), load() prunes the expired `source` tombstone (while `delayed`'s
+    // fresh tombstone lives until 24_000 + 15_000 = 39_000) and leaves new popups of `source` alone.
+    now = 25_000;
+    registry = createRegistry();
+    await registry.load();
+    expect(chrome.session.data.closedTabTombstones).toEqual([
+      { tabId: delayed, expiresAt: 24_000 + TOMBSTONE_TTL_MS },
+    ]);
+    const unrelated = chrome.openUserTab("https://example.com/after-expiry");
+    await registry.adopt(source, unrelated);
+    expect(chrome.liveTabIds()).toEqual([unrelated]);
+
+    // Once `delayed`'s tombstone also expires (39_000), load() prunes all tombstones.
+    now = 24_000 + TOMBSTONE_TTL_MS;
+    registry = createRegistry();
+    await registry.load();
+    expect(chrome.session.data.closedTabTombstones).toEqual([]);
+  });
+
+  test("discard never creates saved-group ghosts and tracks surviving popups on closing sessions", async () => {
+    const proof = await proofFor("s1");
+    const { groupId } = await registry.open(proof, "t", "blue");
+    const [stuck = -1] = registry.tabIds("s1");
+    chrome.stuckTabs.add(stuck);
+    await registry.close(proof, false, noDetach);
+
+    // 1. Grouped popup whose ungroup fails must NOT be removed (zero ghosts) and stays tracked.
+    chrome.groups.set(groupId, { id: groupId, windowId: 1, title: "t", color: "blue" });
+    const groupedPopup = chrome.openUserTab("https://example.com/grouped-popup", groupId);
+    chrome.ungroupFailures = 5;
+    await registry.adopt(stuck, groupedPopup);
+    expect(chrome.ghosts).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([stuck, groupedPopup]);
+    expect((await registry.verify(proof)).surviving_tabs).toEqual([stuck, groupedPopup]);
+
+    // 2. Un-grouped popup that fails removeTabs is also tracked on the closing session.
+    const stuckPopup = chrome.openUserTab("https://example.com/stuck-popup");
+    chrome.stuckTabs.add(stuckPopup);
+    await registry.adopt(stuck, stuckPopup);
+    expect((await registry.verify(proof)).surviving_tabs).toEqual([
+      stuck,
+      groupedPopup,
+      stuckPopup,
+    ]);
+
+    // Once Chrome allows ungrouping and closing, retrying close removes every survivor cleanly.
+    chrome.stuckTabs.clear();
+    const retry = await registry.close(proof, false, noDetach);
+    expect(retry.surviving_tabs).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([]);
+    expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("closeOrphanSessions and closeAllOwned close only verified sessions and preserve owner_review", async () => {
+    await registry.open(await proofFor("review-old"), "old", "blue");
+    chrome.restart();
+    registry = createRegistry();
+    await registry.load();
+    expect(registry.reviewCount).toBe(1);
+    const reviewTabs = chrome.liveTabIds();
+
+    await registry.open(await proofFor("s1"), "one", "blue");
+    await registry.open(await proofFor("s2"), "two", "green");
+    const s1Tabs = registry.tabIds("s1");
+    const s2Tabs = registry.tabIds("s2");
+    expect(registry.sessionIds().toSorted()).toEqual(["s1", "s2"]);
+
+    const partial = await registry.closeOrphanSessions(["s1", "nonexistent"], noDetach);
+    expect(partial).toEqual([{ sessionId: "s1", closedTabs: s1Tabs, survivingTabs: [] }]);
+    expect(registry.sessionIds()).toEqual(["s2"]);
+    expect(chrome.liveTabIds()).toEqual([...reviewTabs, ...s2Tabs]);
+
+    const all = await registry.closeAllOwned(noDetach);
+    expect(all).toEqual([{ sessionId: "s2", closedTabs: s2Tabs, survivingTabs: [] }]);
+    expect(registry.sessionIds()).toEqual([]);
+    expect(registry.reviewCount).toBe(1);
+    expect(chrome.liveTabIds()).toEqual(reviewTabs);
   });
 });
 

@@ -1,6 +1,10 @@
 //! Optional opt-in JSON-RPC 2.0 stdio MCP server exposing compact browser-control
 //! tools over any [`OxiBrowserUse`] client or router with zero open TCP ports.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
 use oxi_browser_use_contract::{
     DEFAULT_OWNER_TAB_LEASE_TTL_SECS, OwnerTabRequest, Refusal, TargetRef, TaskIdentity,
 };
@@ -43,6 +47,10 @@ pub const TOOL_OWNER_TAB_DETACH: &str = "owner_tab_detach";
 /// Tool name querying bounded metadata-only owner-tab audit entries.
 pub const TOOL_OWNER_TAB_AUDIT: &str = "owner_tab_audit";
 
+/// Default per-resource deadline enforced when closing sessions or detaching leases on MCP exit.
+pub const DEFAULT_MCP_DISCONNECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MCP_DISCONNECT_DETACH_REASON: &str = "mcp_disconnected";
 const JSONRPC_VERSION: &str = "2.0";
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -60,8 +68,49 @@ pub struct McpServer<C> {
     enforce_default_caller: bool,
     allow_revoke: bool,
     allow_owner_tabs: bool,
+    cleanup_timeout: Duration,
     server_name: String,
     server_version: String,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedSession {
+    target: TargetRef,
+    recovery_digest: String,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedBorrowedLease {
+    session_id: String,
+    target: TargetRef,
+    recovery_digest: String,
+    caller: TaskIdentity,
+}
+
+#[derive(Debug, Default)]
+struct TrackedResources {
+    owned_sessions: HashMap<String, TrackedSession>,
+    borrowed_leases: HashMap<String, TrackedBorrowedLease>,
+}
+
+fn lock_tracker(tracker: &Mutex<TrackedResources>) -> MutexGuard<'_, TrackedResources> {
+    tracker.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn target_matches_revoke(tracked: &TargetRef, revoked: &TargetRef) -> bool {
+    if tracked.device != revoked.device || tracked.browser != revoked.browser {
+        return false;
+    }
+    if tracked.profile == revoked.profile {
+        return true;
+    }
+    if !revoked.profile.contains('#') {
+        return tracked
+            .profile
+            .split_once('#')
+            .is_some_and(|(base, _)| base == revoked.profile);
+    }
+    false
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,9 +242,17 @@ where
             enforce_default_caller: false,
             allow_revoke: true,
             allow_owner_tabs: false,
+            cleanup_timeout: DEFAULT_MCP_DISCONNECT_CLEANUP_TIMEOUT,
             server_name: "oxi-browser-use".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
+    }
+
+    /// Override the per-resource timeout used when cleaning up tracked sessions/leases on exit.
+    #[must_use]
+    pub const fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
+        self.cleanup_timeout = timeout;
+        self
     }
 
     /// Configure an optional default [`TaskIdentity`] used when a tool call omits `caller`.
@@ -257,7 +314,27 @@ where
     }
 
     /// Serve bounded newline-delimited JSON-RPC 2.0 MCP messages over arbitrary async streams.
-    pub async fn serve_io<R, W>(&self, mut reader: R, mut writer: W) -> Result<(), ClientError>
+    ///
+    /// Before returning on EOF, framing error, or I/O error, any still-open owned sessions
+    /// opened on this connection are closed (`keep_tabs = false`) and any still-active borrowed
+    /// owner-tab leases are strictly detached (`reason = "mcp_disconnected"`).
+    pub async fn serve_io<R, W>(&self, reader: R, writer: W) -> Result<(), ClientError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let tracker = Mutex::new(TrackedResources::default());
+        let outcome = self.serve_io_loop(reader, writer, &tracker).await;
+        self.cleanup_tracked(&tracker).await;
+        outcome
+    }
+
+    async fn serve_io_loop<R, W>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        tracker: &Mutex<TrackedResources>,
+    ) -> Result<(), ClientError>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -270,7 +347,9 @@ where
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Some(response) = self.handle_json_line(trimmed).await {
+                    if let Some(response) =
+                        self.handle_json_line_tracked(trimmed, Some(tracker)).await
+                    {
                         write_json_line(&mut writer, &response, CONTROL_PAYLOAD_LIMIT).await?;
                     }
                 }
@@ -280,7 +359,7 @@ where
                         ERR_INVALID_REQUEST,
                         &format!("JSON-RPC frame length {actual} exceeds limit {limit}"),
                     );
-                    write_json_line(&mut writer, &err_resp, CONTROL_PAYLOAD_LIMIT).await?;
+                    let _ = write_json_line(&mut writer, &err_resp, CONTROL_PAYLOAD_LIMIT).await;
                     return Err(ClientError::Transport(TransportError::FrameTooLarge {
                         actual,
                         limit,
@@ -291,11 +370,55 @@ where
         }
     }
 
+    async fn cleanup_tracked(&self, tracker: &Mutex<TrackedResources>) {
+        let (owned_sessions, borrowed_leases) = {
+            let mut state = lock_tracker(tracker);
+            (
+                std::mem::take(&mut state.owned_sessions),
+                std::mem::take(&mut state.borrowed_leases),
+            )
+        };
+        let timeout = self.cleanup_timeout.max(Duration::from_millis(1));
+        for (session_id, session) in owned_sessions {
+            let _ = tokio::time::timeout(
+                timeout,
+                self.client.close_session(
+                    session.target,
+                    session_id,
+                    session.recovery_digest,
+                    false,
+                ),
+            )
+            .await;
+        }
+        for (lease_id, lease) in borrowed_leases {
+            let _ = tokio::time::timeout(
+                timeout,
+                self.client.detach_owner_tab(
+                    lease.target,
+                    lease.caller,
+                    lease_id,
+                    lease.recovery_digest,
+                    MCP_DISCONNECT_DETACH_REASON.to_owned(),
+                ),
+            )
+            .await;
+        }
+    }
+
     /// Handle a single JSON-RPC 2.0 request or notification line.
     ///
     /// Returns `None` for notifications (messages without an `id`) and `Some(Value)`
     /// for requests requiring a JSON-RPC response object.
     pub async fn handle_json_line(&self, line: &str) -> Option<Value> {
+        self.handle_json_line_tracked(line, None).await
+    }
+
+    async fn handle_json_line_tracked(
+        &self,
+        line: &str,
+        tracker: Option<&Mutex<TrackedResources>>,
+    ) -> Option<Value> {
         let request: JsonRpcRequest = match serde_json::from_str(line) {
             Ok(req) => req,
             Err(err) => {
@@ -325,7 +448,7 @@ where
             "initialize" => self.handle_initialize(id, request.params),
             "ping" => jsonrpc_result(id, json!({})),
             "tools/list" => jsonrpc_result(id, json!({ "tools": self.tool_definitions() })),
-            "tools/call" => self.handle_tool_call(id, request.params).await,
+            "tools/call" => self.handle_tool_call(id, request.params, tracker).await,
             other => jsonrpc_error(
                 id,
                 ERR_METHOD_NOT_FOUND,
@@ -368,7 +491,12 @@ where
         )
     }
 
-    async fn handle_tool_call(&self, id: Value, params: Option<Value>) -> Value {
+    async fn handle_tool_call(
+        &self,
+        id: Value,
+        params: Option<Value>,
+        tracker: Option<&Mutex<TrackedResources>>,
+    ) -> Value {
         let Some(raw_params) = params else {
             return jsonrpc_error(id, ERR_INVALID_PARAMS, "missing tools/call params");
         };
@@ -436,12 +564,21 @@ where
                     Ok(caller) => caller,
                     Err(resp) => return resp,
                 };
-                tool_outcome_response(
-                    id,
-                    self.client
-                        .open_session(parsed.target, caller, parsed.session_label)
-                        .await,
-                )
+                let target = parsed.target;
+                let outcome = self
+                    .client
+                    .open_session(target.clone(), caller, parsed.session_label)
+                    .await;
+                if let (Ok(opened), Some(tracker)) = (&outcome, tracker) {
+                    lock_tracker(tracker).owned_sessions.insert(
+                        opened.session_id.clone(),
+                        TrackedSession {
+                            target,
+                            recovery_digest: opened.recovery_digest.clone(),
+                        },
+                    );
+                }
+                tool_outcome_response(id, outcome)
             }
             TOOL_SESSION_CLOSE => {
                 let parsed: SessionCloseArgs = match serde_json::from_value(args) {
@@ -461,17 +598,24 @@ where
                         "session_close requires non-empty session_id and recovery_digest",
                     );
                 }
-                tool_outcome_response(
-                    id,
-                    self.client
-                        .close_session(
-                            parsed.target,
-                            parsed.session_id,
-                            parsed.recovery_digest,
-                            parsed.keep_tabs,
-                        )
-                        .await,
-                )
+                let session_id = parsed.session_id;
+                let outcome = self
+                    .client
+                    .close_session(
+                        parsed.target,
+                        session_id.clone(),
+                        parsed.recovery_digest,
+                        parsed.keep_tabs,
+                    )
+                    .await;
+                if let (Ok(_), Some(tracker)) = (&outcome, tracker) {
+                    let mut state = lock_tracker(tracker);
+                    state.owned_sessions.remove(&session_id);
+                    state
+                        .borrowed_leases
+                        .retain(|_, lease| lease.session_id != session_id);
+                }
+                tool_outcome_response(id, outcome)
             }
             TOOL_REVOKE => {
                 let parsed: RevokeArgs = match serde_json::from_value(args) {
@@ -499,7 +643,18 @@ where
                         })),
                     );
                 }
-                tool_outcome_response(id, self.client.revoke(parsed.target, parsed.reason).await)
+                let target = parsed.target;
+                let outcome = self.client.revoke(target.clone(), parsed.reason).await;
+                if let (Ok(_), Some(tracker)) = (&outcome, tracker) {
+                    let mut state = lock_tracker(tracker);
+                    state
+                        .owned_sessions
+                        .retain(|_, session| !target_matches_revoke(&session.target, &target));
+                    state
+                        .borrowed_leases
+                        .retain(|_, lease| !target_matches_revoke(&lease.target, &target));
+                }
+                tool_outcome_response(id, outcome)
             }
             TOOL_OWNER_TAB_ATTACH => {
                 if !self.allow_owner_tabs {
@@ -529,8 +684,9 @@ where
                     .split_once(':')
                     .map_or(caller.task_id.as_str(), |(base, _)| base)
                     .to_owned();
+                let target = parsed.target;
                 let request = OwnerTabRequest {
-                    target: parsed.target,
+                    target: target.clone(),
                     task_id: base_task_id,
                     agent_id: caller.agent_id.clone(),
                     allowed_origin: parsed.allowed_origin,
@@ -539,7 +695,19 @@ where
                     purpose: parsed.purpose,
                     lease_ttl_secs: parsed.lease_ttl_secs,
                 };
-                tool_outcome_response(id, self.client.attach_owner_tab(request, caller).await)
+                let outcome = self.client.attach_owner_tab(request, caller.clone()).await;
+                if let (Ok(lease), Some(tracker)) = (&outcome, tracker) {
+                    lock_tracker(tracker).borrowed_leases.insert(
+                        lease.lease_id.clone(),
+                        TrackedBorrowedLease {
+                            session_id: lease.session_id.clone(),
+                            target,
+                            recovery_digest: lease.recovery_digest.clone(),
+                            caller,
+                        },
+                    );
+                }
+                tool_outcome_response(id, outcome)
             }
             TOOL_OWNER_TAB_DETACH => {
                 if !self.allow_owner_tabs {
@@ -571,18 +739,26 @@ where
                     Ok(caller) => caller,
                     Err(resp) => return resp,
                 };
-                tool_outcome_response(
-                    id,
-                    self.client
-                        .detach_owner_tab(
-                            parsed.target,
-                            caller,
-                            parsed.lease_id,
-                            parsed.recovery_digest,
-                            parsed.reason,
-                        )
-                        .await,
-                )
+                let lease_id = parsed.lease_id;
+                let outcome = self
+                    .client
+                    .detach_owner_tab(
+                        parsed.target,
+                        caller,
+                        lease_id.clone(),
+                        parsed.recovery_digest,
+                        parsed.reason,
+                    )
+                    .await;
+                if let (Ok(report), Some(tracker)) = (&outcome, tracker) {
+                    let mut state = lock_tracker(tracker);
+                    state.borrowed_leases.remove(&lease_id);
+                    state.borrowed_leases.remove(&report.lease_id);
+                    state.borrowed_leases.retain(|_, lease| {
+                        lease.session_id != lease_id && lease.session_id != report.session_id
+                    });
+                }
+                tool_outcome_response(id, outcome)
             }
             TOOL_OWNER_TAB_AUDIT => {
                 if !self.allow_owner_tabs {
@@ -1307,5 +1483,257 @@ mod tests {
             audit_call["result"]["structuredContent"]["entries"][0]["origin"],
             "https://app.example"
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingClientState {
+        next_id: usize,
+        closed: Vec<(String, bool)>,
+        detached: Vec<(String, String)>,
+        revoked: Vec<TargetRef>,
+        hang_close: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingClient {
+        state: std::sync::Arc<Mutex<RecordingClientState>>,
+    }
+
+    impl OxiBrowserUse for RecordingClient {
+        fn status<'a>(
+            &'a self,
+            _target: Option<TargetRef>,
+        ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+            Box::pin(async {
+                Ok(StatusResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    targets: vec![],
+                })
+            })
+        }
+
+        fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn open_session<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            _session_label: String,
+        ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+            Box::pin(async {
+                let mut st = self.state.lock().expect("lock");
+                st.next_id += 1;
+                let n = st.next_id;
+                Ok(OpenedSession {
+                    session_id: format!("sess-{n}"),
+                    recovery_digest: format!("{n:0>64}"),
+                })
+            })
+        }
+
+        fn close_session<'a>(
+            &'a self,
+            _target: TargetRef,
+            session_id: String,
+            _recovery_digest: String,
+            keep_tabs: bool,
+        ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+            Box::pin(async move {
+                let hang = self.state.lock().expect("lock").hang_close;
+                if hang {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .closed
+                    .push((session_id.clone(), keep_tabs));
+                Ok(CleanupReport {
+                    session_id,
+                    closed_tabs: usize::from(!keep_tabs),
+                    surviving_tabs: 0,
+                    preserved_tabs: usize::from(keep_tabs),
+                })
+            })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            target: TargetRef,
+            _reason: String,
+        ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+            Box::pin(async move {
+                self.state.lock().expect("lock").revoked.push(target);
+                Ok(RevokeReport {
+                    drained_sessions: 1,
+                })
+            })
+        }
+
+        fn attach_owner_tab<'a>(
+            &'a self,
+            request: OwnerTabRequest,
+            _caller: TaskIdentity,
+        ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+            Box::pin(async move {
+                let mut st = self.state.lock().expect("lock");
+                st.next_id += 1;
+                let n = st.next_id;
+                Ok(OwnerTabLease {
+                    lease_id: format!("lease-{n}"),
+                    session_id: format!("sess-borrowed-{n}"),
+                    recovery_digest: format!("{n:0>64}"),
+                    tab_id: 42 + i64::try_from(n).expect("id"),
+                    allowed_origin: request.allowed_origin,
+                    url_prefix: request.url_prefix,
+                    purpose: request.purpose,
+                    task_id: request.task_id,
+                    agent_id: request.agent_id,
+                    granted_at_unix_ms: 1_000,
+                    expires_at_unix_ms: 301_000,
+                })
+            })
+        }
+
+        fn detach_owner_tab<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            lease_id: String,
+            _recovery_digest: String,
+            reason: String,
+        ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .detached
+                    .push((lease_id.clone(), reason.clone()));
+                Ok(OwnerTabDetachedReport {
+                    lease_id,
+                    session_id: "sess-borrowed".to_owned(),
+                    tab_id: 42,
+                    tab_preserved: true,
+                    reason,
+                })
+            })
+        }
+
+        fn owner_tab_audit<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            _limit: Option<u32>,
+        ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_serve_io_cleans_up_tracked_sessions_and_leases_on_eof_while_respecting_keep_tabs_and_explicit_close()
+     {
+        let client = RecordingClient::default();
+        let caller = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "mcp-agent".to_owned(),
+            task_id: "mcp-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(client.clone())
+            .with_enforced_caller(caller)
+            .with_allow_owner_tabs(true);
+
+        // Open 3 owned sessions (1 left open, 1 closed with keep_tabs=true, 1 revoked)
+        // and attach 2 borrowed leases (1 left open, 1 detached explicitly).
+        let requests = [
+            // sess-1 (remains open -> closed with keep_tabs=false on EOF)
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"leaked"}}}"#,
+            // sess-2 (closed with keep_tabs=true -> MUST NOT be closed again on EOF!)
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"handoff"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_close","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_id":"sess-2","recovery_digest":"0000000000000000000000000000000000000000000000000000000000000002","keep_tabs":true}}}"#,
+            // sess-3 on Profile 2 (revoked -> MUST NOT be closed again on EOF)
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Profile 2"},"session_label":"revoked"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"revoke","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Profile 2"},"reason":"done"}}}"#,
+            // lease-4 (remains attached -> detached with reason="mcp_disconnected" on EOF)
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owner_tab_attach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"allowed_origin":"https://app.example","purpose":"inspect"}}}"#,
+            // lease-5 (explicitly detached -> MUST NOT be detached again on EOF)
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"owner_tab_attach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"allowed_origin":"https://app.example","purpose":"inspect-2"}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"owner_tab_detach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"lease_id":"lease-5","recovery_digest":"0000000000000000000000000000000000000000000000000000000000000005"}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut output = Vec::new();
+        server
+            .serve_io(requests.as_bytes(), &mut output)
+            .await
+            .expect("serve_io completes on EOF");
+
+        let st = client.state.lock().expect("lock");
+        assert_eq!(
+            st.closed,
+            vec![
+                ("sess-2".to_owned(), true),  // explicit keep_tabs handoff only once
+                ("sess-1".to_owned(), false), // leaked owned session auto-closed on EOF
+            ]
+        );
+        assert_eq!(
+            st.detached,
+            vec![
+                ("lease-5".to_owned(), "normal".to_owned()),
+                ("lease-4".to_owned(), "mcp_disconnected".to_owned()),
+            ]
+        );
+        assert_eq!(st.revoked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_serve_io_cleans_up_on_framing_error_and_bounds_shutdown_timeout() {
+        let client = RecordingClient::default();
+        let caller = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "mcp-agent".to_owned(),
+            task_id: "mcp-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(client.clone())
+            .with_enforced_caller(caller.clone())
+            .with_allow_owner_tabs(true);
+
+        // Open a session, then send an oversized frame -> FrameTooLarge error STILL cleans up.
+        let open_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"oversized"}}}"#;
+        let mut payload = format!("{open_line}\n").into_bytes();
+        payload.extend(vec![b'x'; CONTROL_REQUEST_LIMIT + 16]);
+        payload.push(b'\n');
+
+        let mut output = Vec::new();
+        let err = server
+            .serve_io(payload.as_slice(), &mut output)
+            .await
+            .expect_err("oversized frame must error");
+        assert!(matches!(
+            err,
+            ClientError::Transport(TransportError::FrameTooLarge { .. })
+        ));
+        assert_eq!(
+            client.state.lock().expect("lock").closed,
+            vec![("sess-1".to_owned(), false)]
+        );
+
+        // Hung close_session during EOF cleanup is bounded by cleanup_timeout.
+        let slow_client = RecordingClient::default();
+        slow_client.state.lock().expect("lock").hang_close = true;
+        let bounded = McpServer::new(slow_client)
+            .with_enforced_caller(caller)
+            .with_cleanup_timeout(Duration::from_millis(50));
+        let mut output = Vec::new();
+        let started = std::time::Instant::now();
+        bounded
+            .serve_io(format!("{open_line}\n").as_bytes(), &mut output)
+            .await
+            .expect("EOF returns promptly despite hung cleanup");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
