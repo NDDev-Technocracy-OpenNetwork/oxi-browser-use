@@ -1,5 +1,6 @@
-import { cpSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { ICON_SIZES, renderIcon } from "./icons.ts";
 
 const pkgRoot = join(import.meta.dir, "..");
 const distDir = join(pkgRoot, "dist");
@@ -22,6 +23,17 @@ if (!result.success) {
   process.exit(1);
 }
 
-cpSync(join(pkgRoot, "manifest.json"), join(distDir, "manifest.json"));
-cpSync(join(pkgRoot, "managed_schema.json"), join(distDir, "managed_schema.json"));
-cpSync(join(pkgRoot, "_locales"), join(distDir, "_locales"), { recursive: true });
+for (const file of [
+  "manifest.json",
+  "managed_schema.json",
+  "popup.html",
+  "popup.css",
+  "_locales",
+]) {
+  cpSync(join(pkgRoot, file), join(distDir, file), { recursive: true });
+}
+
+mkdirSync(join(distDir, "icons"));
+for (const size of ICON_SIZES) {
+  writeFileSync(join(distDir, `icons/icon-${size}.png`), renderIcon(size));
+}

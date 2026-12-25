@@ -1,31 +1,1141 @@
-export const NATIVE_HOST_NAME = "ai.nddev.oxi.browser_use";
+// Service worker: connects to the native host, enforces policy, and routes messages between the
+// host, owned tab groups, the shared personal tab, and `chrome.debugger`.
 
-export const RESTRICTED_SCHEMES = ["chrome-extension:", "chrome:", "devtools:", "edge:"] as const;
+import type { ChromeApi, ChromePort, ChromeTab, Debuggee, MessageSender } from "./chrome.ts";
+import { extensionApi } from "./chrome.ts";
+import { NATIVE_HOST_NAME, PROTOCOL_VERSION } from "./contract.generated.ts";
+import type { SessionTitle } from "./groups.ts";
+import { GroupRegistry, sha256Hex } from "./groups.ts";
+import { HANDOFF_DONE, HandoffRequests, notifyOwner, PersonalTab } from "./handoff.ts";
+import type { EffectiveSettings, ManagedSettings, OwnerSettings } from "./policy.ts";
+import {
+  addProtectedDomain,
+  assertUrlAllowed,
+  CONSENT_REVISION,
+  checkCdpAllowed,
+  isRestrictedUrl,
+  isUrlProtected,
+  overlaySettings,
+  parseManagedSettings,
+  parseOwnerSettings,
+} from "./policy.ts";
+import type { PopupState } from "./popup.ts";
+import type {
+  CdpCommand,
+  CleanupReportMessage,
+  ExtensionMessage,
+  HostMessage,
+  HostPolicy,
+  JsonObject,
+  OwnershipProof,
+  TabInfo,
+} from "./protocol.ts";
+import {
+  describeError,
+  ExtensionError,
+  isObject,
+  isTelemetryMode,
+  MAX_MESSAGE_BYTES,
+  PartAssembler,
+  parseHostMessage,
+} from "./protocol.ts";
+import { DebuggerSupervisor, withTimeout } from "./restore.ts";
 
-export interface OwnedTabGroup {
-  readonly groupId: string;
-  readonly recoveryDigest: string;
-  readonly verifiedTabIds: ReadonlySet<number>;
+export { NATIVE_HOST_NAME } from "./contract.generated.ts";
+export {
+  checkCdpAllowed,
+  isDomainProtected,
+  isRestrictedUrl,
+  RESTRICTED_SCHEMES,
+} from "./policy.ts";
+
+const SETTINGS_KEY = "ownerSettings";
+const INSTALL_KEY = "installId";
+const RECONNECT_ALARM = "reconnect";
+/** Shortest period Chrome accepts. The alarm also wakes a service worker that Chrome stopped. */
+const RECONNECT_ALARM_MINUTES = 0.5;
+const MAX_BACKOFF_MS = 30_000;
+const API_TIMEOUT_MS = 5_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const RELOAD_DELAY_MS = 250;
+const SHARE_MENU = "share-tab";
+const REVOKE_MENU = "revoke-tab";
+const CAPABILITIES = ["cdp", "tab_groups", "handoff"];
+
+export type ConnectionState =
+  | "starting"
+  | "consent_required"
+  | "paused"
+  | "policy_unreadable"
+  | "host_unavailable"
+  | "version_mismatch"
+  | "host_disabled"
+  | "ready";
+
+interface ChildTarget {
+  readonly tabId: number;
+  readonly targetId: string;
+  /** Child session of a protected or foreign page. Nothing from it reaches the host. */
+  blocked: boolean;
 }
 
-export function isRestrictedUrl(rawUrl: string): boolean {
-  const lower = rawUrl.trim().toLowerCase();
-  return RESTRICTED_SCHEMES.some((scheme) => lower.startsWith(scheme));
-}
-
-export function isDomainProtected(hostname: string, protectedDomains: readonly string[]): boolean {
-  const normalizedHost = hostname.trim().toLowerCase();
-  if (normalizedHost.length === 0) {
-    return false;
+/** The brand is all an extension can see; the host knows the release channel from its parent. */
+export function browserChannel(brands: readonly { brand: string }[]): string {
+  const names = new Set(brands.map(({ brand }) => brand));
+  if (names.has("Microsoft Edge")) {
+    return "edge";
   }
-  for (const entry of protectedDomains) {
-    const pattern = entry.trim().toLowerCase();
-    if (pattern.length === 0) {
-      continue;
+  if (names.has("Brave")) {
+    return "brave";
+  }
+  return names.has("Google Chrome") ? "chrome" : "chromium";
+}
+
+/** Whether the text of a message alone exceeds the frame limit of the host. */
+export function exceedsFrame(value: unknown, limit = MAX_MESSAGE_BYTES): boolean {
+  let total = 0;
+  const pending = [value];
+  while (pending.length > 0 && total <= limit) {
+    const next = pending.pop();
+    if (typeof next === "string") {
+      total += next.length;
+    } else if (typeof next === "object" && next !== null) {
+      for (const child of Object.values(next)) {
+        pending.push(child);
+      }
     }
-    if (normalizedHost === pattern || normalizedHost.endsWith(`.${pattern}`)) {
+  }
+  return total > limit;
+}
+
+export class ExtensionController {
+  private readonly api: ChromeApi;
+  private readonly groups: GroupRegistry;
+  private readonly personal: PersonalTab;
+  private readonly handoffs: HandoffRequests;
+  private readonly supervisor: DebuggerSupervisor;
+  private readonly assembler = new PartAssembler();
+  private readonly pageUrls = new Map<number, string>();
+  private readonly targetIds = new Map<number, string>();
+  private readonly children = new Map<string, ChildTarget>();
+  /** Tabs whose debugging the owner stopped, or that could not be restored. */
+  private readonly stopped = new Set<number>();
+  private tabEvents: Promise<void> = Promise.resolve();
+  private initialized: Promise<void> = Promise.resolve();
+  private owner: OwnerSettings = parseOwnerSettings(undefined);
+  private managed: ManagedSettings = parseManagedSettings({});
+  private hostPolicy: HostPolicy | undefined;
+  private settings: EffectiveSettings;
+  private state: ConnectionState = "starting";
+  private port: ChromePort | undefined;
+  private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private failures = 0;
+  private pendingUpdate: string | undefined;
+  private loaded = false;
+  private reloading = false;
+
+  constructor(api: ChromeApi) {
+    this.api = api;
+    this.settings = overlaySettings(this.owner, this.managed, undefined);
+    this.groups = new GroupRegistry(api, {
+      onAdopted: (sessionId, tab) => {
+        this.reportTab(sessionId, "created", tab);
+      },
+      onReleased: (sessionId, tabId) => {
+        this.tabReleased(sessionId, tabId);
+      },
+      onReplaced: (sessionId, oldTabId, newTabId) => {
+        this.tabReleased(sessionId, oldTabId);
+        void this.reportLiveTab(sessionId, "created", newTabId);
+      },
+    });
+    this.personal = new PersonalTab(api, {
+      onGranted: (sessionId, tabId) => {
+        this.granted(sessionId, tabId);
+      },
+      onRevoked: async (sessionId, tabId) => {
+        if (sessionId !== undefined) {
+          this.send({
+            type: "handoff_state",
+            session_id: sessionId,
+            tab_id: tabId,
+            state: "revoked",
+          });
+        }
+        await Promise.allSettled([this.supervisor.detach(tabId), this.handoffs.clear(tabId)]);
+        this.forgetTab(tabId);
+      },
+    });
+    this.handoffs = new HandoffRequests(api, (sessionId, tabId) => {
+      this.send({
+        type: "handoff_state",
+        session_id: sessionId,
+        tab_id: tabId,
+        state: "user_done",
+      });
+    });
+    this.supervisor = new DebuggerSupervisor(api, {
+      isAgentTab: (tabId) => this.groups.sessionOf(tabId) !== undefined,
+      mayReattach: (tabId) => this.enabled && this.sessionOf(tabId) !== undefined,
+      onLost: (tabId, reason) => {
+        this.debuggerLost(tabId, reason);
+      },
+    });
+  }
+
+  /** False until owner, managed policy, and host handshake all allow agent sessions. */
+  get enabled(): boolean {
+    return this.state === "ready";
+  }
+
+  /** Registers every listener synchronously, as Chrome requires to wake a service worker. */
+  start(): Promise<void> {
+    const { api } = this;
+    this.initialized = this.initialize();
+    const later = (task: () => unknown): void => {
+      this.initialized.then(task).catch(logFailure);
+    };
+
+    // Chrome runs the service worker after a browser start or an update only if it listens to
+    // these events. Starting it is all they are needed for.
+    api.runtime.onStartup.addListener(() => undefined);
+    api.runtime.onInstalled.addListener(() => undefined);
+
+    api.tabs.onUpdated.addListener((tabId, change, tab) => {
+      later(() => this.tabUpdated(tabId, change, tab));
+    });
+    api.tabs.onRemoved.addListener((tabId) => {
+      later(async () => {
+        await this.handoffs.clear(tabId);
+        await this.groups.tabRemoved(tabId);
+        await this.personal.tabRemoved(tabId);
+        this.finishUpdateWhenIdle();
+        this.broadcast();
+      });
+    });
+    api.tabs.onReplaced.addListener((added, removed) => {
+      later(() => this.groups.tabReplaced(added, removed));
+    });
+    api.tabGroups.onCreated.addListener((group) => {
+      later(() => this.groups.groupSeen(group));
+    });
+    api.tabGroups.onUpdated.addListener((group) => {
+      later(() => this.groups.groupSeen(group));
+    });
+    api.tabGroups.onRemoved.addListener((group) => {
+      later(() => this.groups.groupRemoved(group.id));
+    });
+    api.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
+      later(() => this.groups.adopt(sourceTabId, tabId));
+    });
+    api.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
+      if (frameId === 0 && this.pageUrls.has(tabId)) {
+        this.pageUrls.set(tabId, url);
+      }
+    });
+    api.webNavigation.onCompleted.addListener(({ tabId, frameId }) => {
+      if (frameId === 0) {
+        later(() => this.handoffs.pageLoaded(tabId));
+      }
+    });
+    api.debugger.onEvent.addListener((source, method, params) => {
+      this.debuggerEvent(source, method, params ?? {});
+    });
+    api.debugger.onDetach.addListener(({ tabId, sessionId }, reason) => {
+      if (tabId !== undefined && sessionId === undefined) {
+        this.forgetChildren(tabId);
+        this.supervisor.handleDetach(tabId, reason);
+      }
+    });
+    api.storage.onChanged.addListener((changes, area) => {
+      if (area === "managed" || (area === "local" && SETTINGS_KEY in changes)) {
+        later(() => this.reloadSettings());
+      }
+    });
+    api.alarms.onAlarm.addListener(({ name }) => {
+      if (name === RECONNECT_ALARM) {
+        later(() => (this.state === "policy_unreadable" ? this.reloadSettings() : this.connect()));
+      }
+    });
+    api.notifications.onClicked.addListener((id) => {
+      later(() => this.showHandoffTab(id));
+    });
+    api.notifications.onButtonClicked.addListener((id) => {
+      later(() => this.handoffs.notificationDone(id));
+    });
+    api.contextMenus.onClicked.addListener(({ menuItemId }, tab) => {
+      later(async () => {
+        if (menuItemId === SHARE_MENU && tab !== undefined) {
+          await this.shareTab(tab).catch(async (error: unknown) => {
+            const choose = ExtensionError.from(error).code === "choose_session";
+            const key = choose ? "shareChoose" : "requestFailed";
+            await notifyOwner(this.api, "share-failed", this.api.i18n.getMessage(key));
+          });
+        } else if (menuItemId === REVOKE_MENU) {
+          await this.personal.revoke();
+        }
+        this.broadcast();
+      });
+    });
+    api.runtime.onUpdateAvailable.addListener(({ version }) => {
+      later(() => {
+        this.pendingUpdate = version;
+        this.send({ type: "update_status", state: "pending", version });
+        this.finishUpdateWhenIdle();
+      });
+    });
+    api.runtime.onMessage.addListener((message, sender, respond) => {
+      if (sender.id !== api.runtime.id || !isObject(message)) {
+        return false;
+      }
+      if (message.type === HANDOFF_DONE) {
+        const tabId = sender.tab?.id;
+        if (tabId !== undefined) {
+          later(() => this.handoffs.cardDone(tabId, message.handoffId));
+        }
+        return false;
+      }
+      if (!this.isPopup(sender)) {
+        return false;
+      }
+      this.initialized
+        .then(() => this.popupRequest(message))
+        .then(respond, (error: unknown) => {
+          respond({ state: this.popupState(), error: ExtensionError.from(error).code });
+        });
+      return true;
+    });
+    return this.initialized;
+  }
+
+  private async initialize(): Promise<void> {
+    await this.createMenus().catch(logFailure);
+    await this.reloadSettings();
+  }
+
+  private async createMenus(): Promise<void> {
+    await this.call(this.api.contextMenus.removeAll());
+    for (const [id, label] of [
+      [SHARE_MENU, "shareTab"],
+      [REVOKE_MENU, "revokeTab"],
+    ] as const) {
+      const title = this.api.i18n.getMessage(label);
+      this.api.contextMenus.create({ id, title, contexts: ["action"] }, () => {
+        // Reading `lastError` marks a duplicate item as handled.
+        void this.api.runtime.lastError;
+      });
+    }
+  }
+
+  // Settings and connection
+
+  private async reloadSettings(): Promise<void> {
+    try {
+      // Without the ownership proofs no session may start: saving would overwrite them.
+      if (!this.loaded) {
+        await this.groups.load();
+        await this.personal.load();
+        await this.handoffs.load();
+        this.loaded = true;
+      }
+      const [stored, policy] = await Promise.all([
+        this.call(this.api.storage.local.get(SETTINGS_KEY)),
+        this.call(this.api.storage.managed.get(null)),
+      ]);
+      this.owner = parseOwnerSettings(stored[SETTINGS_KEY]);
+      this.managed = parseManagedSettings(policy);
+    } catch (error) {
+      logFailure(error);
+      await this.stop("policy_unreadable");
+      await this.scheduleAlarm();
+      return;
+    }
+    const before = this.settings.telemetryMode;
+    this.settings = overlaySettings(this.owner, this.managed, this.hostPolicy);
+    if (!this.settings.allowed) {
+      await this.stop(this.settings.consented ? "paused" : "consent_required");
+      await this.call(this.api.alarms.clear(RECONNECT_ALARM));
+      return;
+    }
+    if (this.settings.telemetryMode !== before) {
+      this.sendTelemetryMode();
+    }
+    await this.revokeIfProtected();
+    await this.scheduleAlarm();
+    if (this.port === undefined) {
+      this.setState("starting");
+      await this.connect();
+    }
+    this.broadcast();
+  }
+
+  private scheduleAlarm(): Promise<void> {
+    return this.api.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_ALARM_MINUTES });
+  }
+
+  /** End all agent access now. Owned tabs stay open and can be cleaned up after a reconnect. */
+  private async stop(state: ConnectionState): Promise<void> {
+    this.setState(state);
+    const { port } = this;
+    this.closePort();
+    port?.disconnect();
+    await Promise.allSettled([this.personal.revoke(), this.supervisor.detachAll()]);
+    this.broadcast();
+  }
+
+  private closePort(): void {
+    this.port = undefined;
+    this.hostPolicy = undefined;
+    this.assembler.clear();
+    clearTimeout(this.handshakeTimer);
+    clearTimeout(this.retryTimer);
+  }
+
+  private async connect(): Promise<void> {
+    if (this.port !== undefined || !this.settings.allowed) {
+      return;
+    }
+    const installId = await this.installId();
+    const profileKey = (await sha256Hex(`profile:${installId}`)).slice(0, 32);
+    // Another caller may have connected, or the owner paused, during the awaits above.
+    if (this.port !== undefined || !this.settings.allowed) {
+      return;
+    }
+    const port = this.api.runtime.connectNative(NATIVE_HOST_NAME);
+    this.port = port;
+    port.onDisconnect.addListener(() => {
+      const reason = this.api.runtime.lastError?.message;
+      this.hostDisconnected(port, reason ?? "host closed the connection");
+    });
+    port.onMessage.addListener((message) => {
+      if (this.port === port) {
+        this.receive(message);
+      }
+    });
+    this.handshakeTimer = setTimeout(() => {
+      port.disconnect();
+      this.hostDisconnected(port, "handshake timed out");
+    }, HANDSHAKE_TIMEOUT_MS);
+    const { userAgentData } = navigator as Navigator & {
+      userAgentData?: { brands: { brand: string }[] };
+    };
+    this.send({
+      type: "hello",
+      protocol_version: PROTOCOL_VERSION,
+      extension_version: this.api.runtime.getManifest().version,
+      install_id: installId,
+      browser_channel: browserChannel(userAgentData?.brands ?? []),
+      profile_key: profileKey,
+      capabilities: CAPABILITIES,
+    });
+  }
+
+  private hostDisconnected(port: ChromePort, reason: string): void {
+    if (this.port !== port) {
+      return;
+    }
+    console.info(`native host disconnected: ${reason}`);
+    this.closePort();
+    if (this.state !== "version_mismatch") {
+      this.setState("host_unavailable");
+    }
+    this.supervisor.detachAll().catch(logFailure);
+    this.failures += 1;
+    const delay = Math.min(1_000 * 2 ** (this.failures - 1), MAX_BACKOFF_MS);
+    this.retryTimer = setTimeout(() => {
+      this.connect().catch(logFailure);
+    }, delay);
+    this.broadcast();
+  }
+
+  private async installId(): Promise<string> {
+    const stored = await this.call(this.api.storage.local.get(INSTALL_KEY));
+    const known = stored[INSTALL_KEY];
+    if (typeof known === "string") {
+      return known;
+    }
+    const created = crypto.randomUUID();
+    await this.call(this.api.storage.local.set({ [INSTALL_KEY]: created }));
+    return created;
+  }
+
+  // Host messages
+
+  private receive(raw: unknown): void {
+    try {
+      const complete = isObject(raw) && raw.type === "part" ? this.assembler.accept(raw) : raw;
+      if (complete === undefined) {
+        return;
+      }
+      const message = parseHostMessage(complete);
+      if (message !== undefined) {
+        this.handle(message);
+      }
+    } catch (error) {
+      logFailure(error);
+    }
+  }
+
+  private handle(message: HostMessage): void {
+    switch (message.type) {
+      case "hello_ack":
+        this.handshake(message.protocolVersion, message.policy);
+        return;
+      case "policy_update":
+        if (this.hostPolicy !== undefined) {
+          this.applyHostPolicy(message.policy);
+        }
+        return;
+      case "ping":
+        this.send({ type: "pong", ts_ms: message.tsMs });
+        return;
+      case "cdp_command":
+        this.answerCommand(message.command);
+        return;
+      case "session_open":
+        this.openSession(message).catch((error: unknown) => {
+          this.send({
+            type: "session_opened",
+            session_id: message.proof.sessionId,
+            error: ExtensionError.from(error).toWire(),
+          });
+        });
+        return;
+      case "session_close":
+        this.answerCleanup(message.proof, () => this.closeSession(message.proof, message.keepTabs));
+        return;
+      case "reclaim_verify":
+        this.answerCleanup(message.proof, () => this.groups.verify(message.proof));
+        return;
+      case "handoff_request":
+        this.requestHandoff(message.sessionId, message.tabId, message.message).catch(
+          (error: unknown) => {
+            logFailure(error);
+            this.send({
+              type: "handoff_state",
+              session_id: message.sessionId,
+              tab_id: message.tabId,
+              state: "revoked",
+            });
+          },
+        );
+    }
+  }
+
+  private handshake(version: number, policy: HostPolicy): void {
+    clearTimeout(this.handshakeTimer);
+    if (version !== PROTOCOL_VERSION) {
+      const { port } = this;
+      this.setState("version_mismatch");
+      port?.disconnect();
+      if (port !== undefined) {
+        this.hostDisconnected(port, `unsupported protocol version ${version}`);
+      }
+      return;
+    }
+    this.failures = 0;
+    this.applyHostPolicy(policy);
+    if (this.settings.telemetryMode !== policy.telemetryMode) {
+      this.sendTelemetryMode();
+    }
+    if (this.pendingUpdate !== undefined) {
+      this.send({ type: "update_status", state: "pending", version: this.pendingUpdate });
+    }
+  }
+
+  private applyHostPolicy(policy: HostPolicy): void {
+    this.hostPolicy = policy;
+    // Applied before the next message, so no command can slip past a newly protected domain.
+    this.settings = overlaySettings(this.owner, this.managed, policy);
+    this.setState(policy.enabled ? "ready" : "host_disabled");
+    if (!policy.enabled) {
+      this.supervisor.detachAll().catch(logFailure);
+    }
+    this.revokeIfProtected()
+      .then(() => {
+        this.broadcast();
+      })
+      .catch(logFailure);
+  }
+
+  private sendTelemetryMode(): void {
+    if (this.hostPolicy !== undefined) {
+      this.send({ type: "settings_update", telemetry_mode: this.settings.telemetryMode });
+    }
+  }
+
+  private requireEnabled(): void {
+    if (!this.enabled) {
+      throw new ExtensionError("browser_unavailable", `extension is not ready: ${this.state}`);
+    }
+  }
+
+  private async openSession(message: HostMessage & { type: "session_open" }): Promise<void> {
+    this.requireEnabled();
+    if (this.pendingUpdate !== undefined) {
+      throw new ExtensionError("handoff_in_progress", "an extension update is waiting");
+    }
+    const { proof, explicitHandoff } = message;
+    if (explicitHandoff) {
+      const tabId = await this.personal.open(proof, message.groupTitle);
+      const tabs = tabId === undefined ? [] : [await this.describeTab(tabId)];
+      this.send({ type: "session_opened", session_id: proof.sessionId, group_id: -1, tabs });
+      if (tabId === undefined) {
+        await notifyOwner(this.api, "share-request", this.api.i18n.getMessage("shareRequest"));
+      }
+    } else {
+      if (this.personal.hasSession(proof.sessionId)) {
+        throw new ExtensionError("invalid_configuration", "session is already open");
+      }
+      const { groupId } = await this.groups.open(proof, message.groupTitle, message.groupColor);
+      const tabs = await Promise.all(
+        this.groups.tabIds(proof.sessionId).map((tabId) => this.describeTab(tabId)),
+      );
+      this.send({
+        type: "session_opened",
+        session_id: proof.sessionId,
+        group_id: groupId,
+        tabs,
+      });
+      const shared = await this.personal.claim(proof.sessionId);
+      if (shared !== undefined) {
+        this.granted(proof.sessionId, shared);
+      }
+    }
+    this.broadcast();
+  }
+
+  private answerCleanup(
+    proof: OwnershipProof,
+    operation: () => Promise<CleanupReportMessage>,
+  ): void {
+    operation()
+      .catch((error: unknown): CleanupReportMessage => {
+        logFailure(error);
+        // The browser did not confirm anything, so every recorded tab counts as a survivor.
+        return {
+          type: "cleanup_report",
+          session_id: proof.sessionId,
+          generation: proof.generation,
+          reclaim_digest: proof.reclaimDigest,
+          closed_tabs: [],
+          surviving_tabs: this.groups.tabIds(proof.sessionId),
+          owner_review_groups: [],
+        };
+      })
+      .then((report) => {
+        this.send(report);
+        this.finishUpdateWhenIdle();
+        this.broadcast();
+      })
+      .catch(logFailure);
+  }
+
+  private async closeSession(
+    proof: OwnershipProof,
+    keepTabs: boolean,
+  ): Promise<CleanupReportMessage> {
+    if (await this.personal.close(proof)) {
+      return this.groups.verify(proof);
+    }
+    const tabIds = this.groups.tabIds(proof.sessionId);
+    const report = await this.groups.close(proof, keepTabs, async (owned) => {
+      await this.personal.release(proof.sessionId);
+      await Promise.allSettled(
+        owned.flatMap((tabId) => [this.supervisor.detach(tabId), this.handoffs.clear(tabId)]),
+      );
+    });
+    if (report.surviving_tabs.length === 0) {
+      for (const tabId of tabIds) {
+        this.forgetTab(tabId);
+      }
+    }
+    return report;
+  }
+
+  private granted(sessionId: string, tabId: number): void {
+    this.stopped.delete(tabId);
+    this.send({ type: "handoff_state", session_id: sessionId, tab_id: tabId, state: "granted" });
+    // Carries the target ID, which `handoff_state` has no field for.
+    void this.reportLiveTab(sessionId, "updated", tabId);
+  }
+
+  private async requestHandoff(sessionId: string, tabId: number, message: string): Promise<void> {
+    this.requireEnabled();
+    this.requireAccess(sessionId, tabId);
+    await this.handoffs.request(sessionId, tabId, message);
+  }
+
+  // CDP
+
+  private answerCommand(command: CdpCommand): void {
+    const reply = {
+      type: "cdp_response" as const,
+      id: command.id,
+      session_id: command.sessionId,
+      ...(command.cdpSessionId === undefined ? {} : { cdp_session_id: command.cdpSessionId }),
+    };
+    this.execute(command).then(
+      (result) => {
+        if (exceedsFrame(result)) {
+          const error = { code: "frame_too_large", message: "CDP result exceeds 32 MiB" };
+          this.send({ ...reply, error });
+        } else {
+          this.send({ ...reply, result });
+        }
+      },
+      (error: unknown) => {
+        this.send({ ...reply, error: ExtensionError.from(error).toWire() });
+      },
+    );
+  }
+
+  /** Runs synchronously up to `chrome.debugger` for a known tab, which keeps commands in order. */
+  private async execute(command: CdpCommand): Promise<JsonObject> {
+    this.requireEnabled();
+    const { sessionId, tabId, cdpSessionId, method, params } = command;
+    if (tabId === null) {
+      if (method !== "Target.createTarget") {
+        throw new ExtensionError("cookie_policy_blocked", `${method} needs a tab`);
+      }
+      const url = typeof params.url === "string" ? params.url : "about:blank";
+      assertUrlAllowed(url, this.settings.protectedDomains);
+      const tab = await this.groups.createTab(sessionId, url || "about:blank");
+      return { tab: await this.describeTab(tab.id ?? -1, tab) };
+    }
+    this.requireAccess(sessionId, tabId);
+    // `Page.close` would skip ungrouping, and could close the tab the owner shared.
+    if (method === "Target.closeTarget" || method === "Page.close") {
+      await this.supervisor.detach(tabId);
+      await this.handoffs.clear(tabId);
+      return { success: await this.groups.closeTab(sessionId, tabId) };
+    }
+    if (this.stopped.has(tabId)) {
+      throw new ExtensionError("browser_unavailable", "debugging of this tab was stopped");
+    }
+    if (!this.pageUrls.has(tabId)) {
+      await this.describeTab(tabId);
+      this.requireAccess(sessionId, tabId);
+    }
+    checkCdpAllowed(method, params, {
+      tabUrl: this.pageUrls.get(tabId) ?? "",
+      protectedDomains: this.settings.protectedDomains,
+      isOwnTarget: (id) => this.isOwnTarget(tabId, id),
+    });
+    if (cdpSessionId !== undefined) {
+      const child = this.children.get(cdpSessionId);
+      if (child?.tabId !== tabId || child.blocked) {
+        throw new ExtensionError("unauthorized_caller", "unknown or blocked child session");
+      }
+    }
+    if (method === "Page.navigateToHistoryEntry") {
+      await this.checkHistoryEntry(tabId, params.entryId);
+    }
+    return this.supervisor.send(tabId, cdpSessionId, method, params);
+  }
+
+  private requireAccess(sessionId: string, tabId: number): void {
+    if (!this.groups.owns(sessionId, tabId) && !this.personal.allows(sessionId, tabId)) {
+      throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
+    }
+  }
+
+  private async checkHistoryEntry(tabId: number, entryId: unknown): Promise<void> {
+    const history = await this.supervisor.send(tabId, undefined, "Page.getNavigationHistory", {});
+    const entries = Array.isArray(history.entries) ? history.entries.filter(isObject) : [];
+    const url = entries.find((entry) => entry.id === entryId)?.url;
+    if (typeof url !== "string") {
+      throw new ExtensionError("cdp_error", "no such history entry");
+    }
+    assertUrlAllowed(url, this.settings.protectedDomains);
+  }
+
+  private isOwnTarget(tabId: number, id: string): boolean {
+    if (this.targetIds.get(tabId) === id) {
       return true;
     }
+    const visible = [...this.children].filter(
+      ([, child]) => child.tabId === tabId && !child.blocked,
+    );
+    return visible.some(([sessionId, child]) => sessionId === id || child.targetId === id);
   }
-  return false;
+
+  private isHidden(url: string): boolean {
+    return isRestrictedUrl(url) || isUrlProtected(url, this.settings.protectedDomains);
+  }
+
+  private debuggerEvent(source: Debuggee, method: string, params: JsonObject): void {
+    const { tabId, sessionId: childId } = source;
+    const sessionId = tabId === undefined ? undefined : this.sessionOf(tabId);
+    if (tabId === undefined || sessionId === undefined || !this.enabled) {
+      return;
+    }
+    const child = childId === undefined ? undefined : this.children.get(childId);
+    if (childId !== undefined && (child === undefined || child.blocked)) {
+      return;
+    }
+    if (method === "Page.frameNavigated" && isObject(params.frame)) {
+      const { id, parentId, url } = params.frame;
+      if (typeof url === "string") {
+        if (child === undefined && parentId === undefined) {
+          this.pageUrls.set(tabId, url);
+        } else if (
+          childId !== undefined &&
+          child !== undefined &&
+          child.targetId === id &&
+          this.isHidden(url)
+        ) {
+          this.hideChild(tabId, childId, child);
+          return;
+        }
+      }
+    }
+    if (method === "Target.attachedToTarget" && !this.childAttached(source, params)) {
+      return;
+    }
+    if (method === "Target.detachedFromTarget") {
+      const ended = String(params.sessionId);
+      const known = this.children.get(ended);
+      this.children.delete(ended);
+      if (known === undefined || known.blocked) {
+        return;
+      }
+    }
+    if (this.isHidden(this.pageUrls.get(tabId) ?? "") || exceedsFrame(params)) {
+      return;
+    }
+    this.send({
+      type: "cdp_event",
+      session_id: sessionId,
+      tab_id: tabId,
+      ...(childId === undefined ? {} : { cdp_session_id: childId }),
+      method,
+      params,
+    });
+  }
+
+  /** Records a child session. Returns false when it shows a page the agent must not see. */
+  private childAttached(parent: Debuggee, params: JsonObject): boolean {
+    const { sessionId, targetInfo } = params;
+    if (parent.tabId === undefined || typeof sessionId !== "string" || !isObject(targetInfo)) {
+      return false;
+    }
+    const child = {
+      tabId: parent.tabId,
+      targetId: String(targetInfo.targetId),
+      blocked: false,
+    };
+    this.children.set(sessionId, child);
+    if (this.isHidden(String(targetInfo.url ?? ""))) {
+      this.hideChild(parent.tabId, sessionId, child);
+      return false;
+    }
+    return true;
+  }
+
+  /** Let the frame run undisturbed, since auto-attach may have paused it. */
+  private hideChild(tabId: number, sessionId: string, child: ChildTarget): void {
+    child.blocked = true;
+    const resume = "Runtime.runIfWaitingForDebugger";
+    this.api.debugger.sendCommand({ tabId, sessionId }, resume, {}).catch(() => undefined);
+  }
+
+  private forgetChildren(tabId: number): void {
+    for (const [sessionId, child] of this.children) {
+      if (child.tabId === tabId) {
+        this.children.delete(sessionId);
+      }
+    }
+  }
+
+  private debuggerLost(tabId: number, reason: string): void {
+    const sessionId = this.sessionOf(tabId);
+    if (sessionId === undefined) {
+      return;
+    }
+    this.stopped.add(tabId);
+    this.send({
+      type: "cdp_event",
+      session_id: sessionId,
+      tab_id: tabId,
+      method: "Inspector.detached",
+      params: { reason },
+    });
+    if (this.personal.sharedTabId === tabId) {
+      this.personal
+        .revoke()
+        .then(() => {
+          this.broadcast();
+        })
+        .catch(logFailure);
+    }
+  }
+
+  // Tabs
+
+  private sessionOf(tabId: number): string | undefined {
+    return this.groups.sessionOf(tabId) ?? this.personal.sessionOf(tabId);
+  }
+
+  private async describeTab(tabId: number, known?: ChromeTab): Promise<TabInfo> {
+    const tab = known ?? (await this.call(this.api.tabs.get(tabId)));
+    const url = tab.url || tab.pendingUrl || "about:blank";
+    this.pageUrls.set(tabId, url);
+    let targetId = this.targetIds.get(tabId);
+    if (targetId === undefined) {
+      const targets = await this.call(this.api.debugger.getTargets());
+      targetId = targets.find((target) => target.tabId === tabId)?.id ?? "";
+      if (targetId !== "" && this.sessionOf(tabId) !== undefined) {
+        this.targetIds.set(tabId, targetId);
+      }
+    }
+    const hidden = this.isHidden(url);
+    return {
+      tab_id: tabId,
+      target_id: targetId,
+      url: hidden ? "" : url,
+      title: hidden ? "" : (tab.title ?? ""),
+    };
+  }
+
+  /** Tab events wait for target IDs, so a queue keeps them in the order Chrome reported them. */
+  private reportTab(sessionId: string, event: "created" | "updated", tab: ChromeTab): void {
+    this.tabEvents = this.tabEvents
+      .then(async () => {
+        const info = await this.describeTab(tab.id ?? -1, tab);
+        this.send({ type: "tab_event", session_id: sessionId, event, tab: info });
+      })
+      .catch(logFailure);
+  }
+
+  private async reportLiveTab(
+    sessionId: string,
+    event: "created" | "updated",
+    tabId: number,
+  ): Promise<void> {
+    try {
+      this.reportTab(sessionId, event, await this.call(this.api.tabs.get(tabId)));
+    } catch (error) {
+      logFailure(error);
+    }
+  }
+
+  private tabReleased(sessionId: string, tabId: number): void {
+    const tab = { tab_id: tabId, target_id: this.targetIds.get(tabId) ?? "", url: "", title: "" };
+    this.supervisor.detach(tabId).catch(logFailure);
+    this.forgetTab(tabId);
+    this.tabEvents = this.tabEvents.then(() => {
+      this.send({ type: "tab_event", session_id: sessionId, event: "removed", tab });
+    });
+  }
+
+  private forgetTab(tabId: number): void {
+    this.pageUrls.delete(tabId);
+    this.targetIds.delete(tabId);
+    this.stopped.delete(tabId);
+    this.forgetChildren(tabId);
+  }
+
+  private async tabUpdated(
+    tabId: number,
+    change: { url?: string; title?: string; groupId?: number; status?: string },
+    tab: ChromeTab,
+  ): Promise<void> {
+    if (change.groupId !== undefined) {
+      await this.groups.regrouped(tabId);
+    }
+    const sessionId = this.sessionOf(tabId);
+    if (sessionId !== undefined && (change.url !== undefined || change.title !== undefined)) {
+      this.reportTab(sessionId, "updated", tab);
+    }
+    if (this.personal.sharedTabId === tabId) {
+      if (change.url !== undefined && this.isHidden(change.url)) {
+        await this.personal.revoke();
+        this.broadcast();
+      } else if (change.status !== undefined) {
+        await this.personal.showIndicator(tabId);
+      }
+    }
+  }
+
+  private async revokeIfProtected(): Promise<void> {
+    const tabId = this.personal.sharedTabId;
+    if (tabId !== undefined) {
+      const tab = await this.call(this.api.tabs.get(tabId));
+      if (this.isHidden(tab.url ?? "")) {
+        await this.personal.revoke();
+      }
+    }
+  }
+
+  /** Sessions a tab can be shared with. Those without tabs of their own come first. */
+  private get sessions(): SessionTitle[] {
+    return [...this.personal.titles, ...this.groups.titles];
+  }
+
+  private async shareTab(tab: ChromeTab, requested?: string): Promise<void> {
+    this.requireEnabled();
+    const { sessions } = this;
+    const [only] = sessions;
+    const sessionId = requested ?? only?.id;
+    // Never guess which agent may see a personal page.
+    if (requested === undefined && sessions.length > 1) {
+      throw new ExtensionError("choose_session", "several sessions are open");
+    }
+    if (requested !== undefined && !sessions.some(({ id }) => id === requested)) {
+      throw new ExtensionError("invalid_configuration", "that session has ended");
+    }
+    if (tab.id === undefined || this.groups.sessionOf(tab.id) !== undefined) {
+      throw new ExtensionError("invalid_configuration", "this tab cannot be shared");
+    }
+    assertUrlAllowed(tab.url ?? "", this.settings.protectedDomains);
+    await this.personal.share(tab.id, sessionId);
+  }
+
+  /** The owner clicked the notification, so bringing the tab forward is what they asked for. */
+  private async showHandoffTab(notificationId: string): Promise<void> {
+    const tabId = this.handoffs.tabOfNotification(notificationId);
+    if (tabId !== undefined) {
+      await this.api.tabs.update(tabId, { active: true });
+      const { windowId } = await this.api.tabs.get(tabId);
+      await this.api.windows.update(windowId, { focused: true });
+    }
+  }
+
+  // Updates
+
+  private finishUpdateWhenIdle(): void {
+    const busy =
+      this.groups.activeCount > 0 ||
+      this.personal.titles.length > 0 ||
+      this.personal.sharedTabId !== undefined ||
+      this.handoffs.count > 0;
+    if (this.pendingUpdate === undefined || busy || this.reloading) {
+      return;
+    }
+    this.reloading = true;
+    this.send({ type: "update_status", state: "ready", version: this.pendingUpdate });
+    setTimeout(() => {
+      this.api.runtime.reload();
+    }, RELOAD_DELAY_MS);
+  }
+
+  // Popup
+
+  private isPopup(sender: MessageSender): boolean {
+    return sender.url?.split(/[?#]/)[0] === this.api.runtime.getURL("popup.html");
+  }
+
+  private async popupRequest(message: JsonObject): Promise<{ state: PopupState }> {
+    const { value } = message;
+    switch (message.type) {
+      case "popup.state":
+        break;
+      case "popup.consent":
+        await this.saveOwner({ acceptedConsent: CONSENT_REVISION, enabled: true });
+        break;
+      case "popup.enabled":
+        await this.saveOwner({ enabled: value === true });
+        break;
+      case "popup.telemetry":
+        if (!isTelemetryMode(value) || this.settings.telemetryLocked) {
+          throw new ExtensionError("invalid_configuration", "telemetry mode cannot be changed");
+        }
+        await this.saveOwner({ telemetryMode: value });
+        break;
+      case "popup.protect": {
+        const domains = addProtectedDomain(this.owner.protectedDomains, String(value));
+        await this.saveOwner({ protectedDomains: domains });
+        break;
+      }
+      case "popup.unprotect":
+        await this.saveOwner({
+          protectedDomains: this.owner.protectedDomains.filter((domain) => domain !== value),
+        });
+        break;
+      case "popup.share": {
+        const query = { active: true, lastFocusedWindow: true };
+        const [tab] = await this.call(this.api.tabs.query(query));
+        if (tab === undefined) {
+          throw new ExtensionError("invalid_configuration", "there is no active tab");
+        }
+        await this.shareTab(tab, typeof value === "string" ? value : undefined);
+        break;
+      }
+      case "popup.revoke":
+        await this.personal.revoke();
+        this.finishUpdateWhenIdle();
+        break;
+      case "popup.dismissReview":
+        await this.groups.dismissReview();
+        break;
+      default:
+        throw new ExtensionError("invalid_message", "unknown popup request");
+    }
+    return { state: this.popupState() };
+  }
+
+  private async saveOwner(change: Partial<OwnerSettings>): Promise<void> {
+    const next = { ...this.owner, ...change };
+    // Stop first: a pause must work even when storage does not answer.
+    if (!next.enabled) {
+      this.owner = next;
+      this.settings = { ...this.settings, allowed: false };
+      await this.stop("paused");
+    }
+    await this.call(this.api.storage.local.set({ [SETTINGS_KEY]: next }));
+    await this.reloadSettings();
+  }
+
+  private popupState(): PopupState {
+    const { settings } = this;
+    return {
+      connection: this.state,
+      enabled: this.owner.enabled && !settings.enabledLocked,
+      enabledLocked: settings.enabledLocked,
+      consented: settings.consented,
+      telemetryMode: settings.telemetryMode,
+      telemetryLocked: settings.telemetryLocked,
+      sessions: this.sessions,
+      ownerReviewGroups: this.groups.reviewCount,
+      tabShared: this.personal.sharedTabId !== undefined,
+      shareWaiting: this.personal.isWaiting,
+      ownerDomains: [...this.owner.protectedDomains],
+      enforcedDomains: settings.protectedDomains.filter(
+        (domain) => !this.owner.protectedDomains.includes(domain),
+      ),
+    };
+  }
+
+  private setState(state: ConnectionState): void {
+    this.state = state;
+  }
+
+  private broadcast(): void {
+    // Rejects when no popup is open.
+    this.api.runtime.sendMessage({ type: "state.changed" }).catch(() => undefined);
+  }
+
+  private send(message: ExtensionMessage): void {
+    try {
+      this.port?.postMessage(message);
+    } catch (error) {
+      logFailure(error);
+    }
+  }
+
+  private call<T>(promise: Promise<T>): Promise<T> {
+    return withTimeout(promise, API_TIMEOUT_MS, "browser call");
+  }
+}
+
+/** Logs to the extension's own console only, without page data. */
+function logFailure(error: unknown): void {
+  console.warn(`oxi-browser-use: ${describeError(error)}`);
+}
+
+const api = extensionApi();
+if (api !== undefined) {
+  new ExtensionController(api).start().catch(logFailure);
 }

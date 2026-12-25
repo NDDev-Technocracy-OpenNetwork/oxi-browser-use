@@ -1,0 +1,562 @@
+// Strict tab ownership. A tab belongs to a session only when this extension created it, or when a
+// page inside such a tab opened it. The proof lives in `storage.session`, which Chrome clears when
+// the browser restarts, so restored groups can never be mistaken for owned ones.
+
+import type { ChromeApi, ChromeTab, ChromeTabGroup } from "./chrome.ts";
+import { MAX_SESSIONS_PER_PROFILE, MAX_TABS_PER_SESSION } from "./contract.generated.ts";
+import type { CleanupReportMessage, OwnerReviewGroup, OwnershipProof } from "./protocol.ts";
+import { ExtensionError, isObject } from "./protocol.ts";
+import { withTimeout } from "./restore.ts";
+
+const SESSION_KEY = "ownedGroups";
+const REVIEW_KEY = "ownerReview";
+const ANCHOR_KEY = "groupAnchors";
+const NO_GROUP = -1;
+const MAX_ANCHORS = 128;
+const MAX_TITLE_LENGTH = 40;
+const API_TIMEOUT_MS = 5_000;
+const REMOVE_TIMEOUT_MS = 3_000;
+const RETRIES = 5;
+const RETRY_DELAY_MS = 100;
+const GROUP_COLORS = "grey blue red yellow green pink purple cyan orange".split(" ");
+
+interface OwnedTab {
+  id: number;
+  /** Popup windows cannot hold tab groups; their tabs are owned without one. */
+  grouped: boolean;
+}
+
+interface SessionGroup {
+  readonly sessionId: string;
+  readonly reclaimDigest: string;
+  readonly title: string;
+  readonly color: string;
+  groupId: number;
+  tabs: OwnedTab[];
+  /** Set once cleanup started: its tabs are already outside the group. */
+  closing: boolean;
+}
+
+/** Survives a browser restart. Identifies a restored group, but proves no ownership of its tabs. */
+interface GroupAnchor {
+  readonly title: string;
+  readonly reclaimDigest: string;
+}
+
+interface ReviewGroup extends GroupAnchor {
+  readonly groupId: number;
+}
+
+export interface SessionTitle {
+  readonly id: string;
+  readonly title: string;
+}
+
+export interface GroupListener {
+  /** A page in an owned tab opened another tab, which now belongs to the same session. */
+  onAdopted(sessionId: string, tab: ChromeTab): void;
+  /** An owned tab was closed, or the owner moved it out of the group. */
+  onReleased(sessionId: string, tabId: number): void;
+  onReplaced(sessionId: string, oldTabId: number, newTabId: number): void;
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** An empty generation is allowed after a host crash, when only the digest is still known. */
+async function isConsistent(proof: OwnershipProof): Promise<boolean> {
+  return (
+    /^[0-9a-f]{64}$/.test(proof.reclaimDigest) &&
+    (proof.generation === "" || (await sha256Hex(proof.generation)) === proof.reclaimDigest)
+  );
+}
+
+/** Label of a session on its tab group and in the popup. */
+export function groupTitle(title: string, digest: string): string {
+  const clean = title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_LENGTH);
+  return `${clean || "agent"} · ${digest.slice(0, 8)}`;
+}
+
+function isSessionGroup(value: unknown): value is SessionGroup {
+  return isObject(value) && typeof value.sessionId === "string" && Array.isArray(value.tabs);
+}
+
+function isAnchor(value: unknown): value is GroupAnchor {
+  return (
+    isObject(value) && typeof value.title === "string" && typeof value.reclaimDigest === "string"
+  );
+}
+
+function isReview(value: unknown): value is ReviewGroup {
+  return isAnchor(value) && typeof (value as { groupId?: unknown }).groupId === "number";
+}
+
+function listOf<T>(value: unknown, guard: (entry: unknown) => entry is T): T[] {
+  return Array.isArray(value) ? value.filter(guard) : [];
+}
+
+function tabIdOf(tab: ChromeTab): number {
+  if (tab.id === undefined) {
+    throw new ExtensionError("browser_error", "Chrome returned a tab without an ID");
+  }
+  return tab.id;
+}
+
+export class GroupRegistry {
+  private readonly api: ChromeApi;
+  private readonly listener: GroupListener;
+  private readonly sessions = new Map<string, SessionGroup>();
+  private anchors: GroupAnchor[] = [];
+  private review: ReviewGroup[] = [];
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(api: ChromeApi, listener: GroupListener) {
+    this.api = api;
+    this.listener = listener;
+  }
+
+  get activeCount(): number {
+    return this.sessions.size;
+  }
+
+  get titles(): SessionTitle[] {
+    return [...this.sessions.values()].map(({ sessionId, title }) => ({ id: sessionId, title }));
+  }
+
+  get reviewCount(): number {
+    return this.review.length;
+  }
+
+  owns(sessionId: string, tabId: number): boolean {
+    const session = this.sessions.get(sessionId);
+    return session?.closing === false && session.tabs.some((tab) => tab.id === tabId);
+  }
+
+  sessionOf(tabId: number): string | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.tabs.some((tab) => tab.id === tabId)) {
+        return session.sessionId;
+      }
+    }
+    return undefined;
+  }
+
+  tabIds(sessionId: string): number[] {
+    return this.sessions.get(sessionId)?.tabs.map((tab) => tab.id) ?? [];
+  }
+
+  /** Load proofs after a service worker start and quarantine groups that have none. */
+  load(): Promise<void> {
+    return this.exclusive(async () => {
+      const [session, local] = await Promise.all([
+        this.call(this.api.storage.session.get([SESSION_KEY, REVIEW_KEY])),
+        this.call(this.api.storage.local.get(ANCHOR_KEY)),
+      ]);
+      this.anchors = listOf(local[ANCHOR_KEY], isAnchor);
+      this.review = listOf(session[REVIEW_KEY], isReview);
+      this.sessions.clear();
+      for (const group of listOf(session[SESSION_KEY], isSessionGroup)) {
+        group.tabs = await this.liveTabs(group);
+        this.sessions.set(group.sessionId, group);
+      }
+      const groups = await this.call(this.api.tabGroups.query({}));
+      const live = new Set(groups.map((group) => group.id));
+      this.review = this.review.filter((entry) => live.has(entry.groupId));
+      for (const group of groups) {
+        this.quarantine(group);
+      }
+      await this.save();
+    });
+  }
+
+  open(proof: OwnershipProof, title: string, color: string): Promise<{ groupId: number }> {
+    return this.exclusive(async () => {
+      if (proof.generation === "" || !(await isConsistent(proof))) {
+        throw new ExtensionError("unauthorized_caller", "generation does not match its digest");
+      }
+      if (this.sessions.has(proof.sessionId)) {
+        throw new ExtensionError("invalid_configuration", "session is already open");
+      }
+      if (this.sessions.size >= MAX_SESSIONS_PER_PROFILE) {
+        throw new ExtensionError("browser_unavailable", "too many sessions on this profile");
+      }
+      const session: SessionGroup = {
+        sessionId: proof.sessionId,
+        reclaimDigest: proof.reclaimDigest,
+        title: groupTitle(title, proof.reclaimDigest),
+        color: GROUP_COLORS.includes(color) ? color : "blue",
+        groupId: NO_GROUP,
+        tabs: [],
+        closing: false,
+      };
+      this.sessions.set(session.sessionId, session);
+      // Saved before the group exists: a crash must never leave a group nobody recognizes.
+      this.anchors = [...this.anchors, session]
+        .slice(-MAX_ANCHORS)
+        .map((entry) => ({ title: entry.title, reclaimDigest: entry.reclaimDigest }));
+      try {
+        await this.addTab(session, "about:blank");
+      } catch (error) {
+        await this.removeOwned(session).catch(() => undefined);
+        if (session.tabs.length === 0) {
+          this.forget(session);
+        }
+        await this.save().catch(() => undefined);
+        throw error;
+      }
+      return { groupId: session.groupId };
+    });
+  }
+
+  createTab(sessionId: string, url: string): Promise<ChromeTab> {
+    return this.exclusive(async () => {
+      const session = this.active(sessionId);
+      if (session.tabs.length >= MAX_TABS_PER_SESSION) {
+        throw new ExtensionError("browser_unavailable", "too many tabs in this session");
+      }
+      return this.addTab(session, url);
+    });
+  }
+
+  /** Close one owned tab. Returns `false` when Chrome still reports it afterwards. */
+  closeTab(sessionId: string, tabId: number): Promise<boolean> {
+    return this.exclusive(async () => {
+      const session = this.active(sessionId);
+      const tab = (await this.liveTabs(session)).find((entry) => entry.id === tabId);
+      if (tab === undefined) {
+        throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
+      }
+      if (tab.grouped) {
+        const members = await this.call(this.api.tabs.query({ groupId: session.groupId }));
+        if (members.every((member) => member.id === tabId)) {
+          await this.ungroup([tabId]);
+          tab.grouped = false;
+        }
+      }
+      session.tabs = session.tabs.map((entry) => (entry.id === tabId ? tab : entry));
+      const survivors = await this.removeTabs([tabId]);
+      session.tabs = session.tabs.filter((entry) => entry.id !== tabId || survivors.length > 0);
+      await this.save();
+      if (survivors.length === 0) {
+        this.listener.onReleased(sessionId, tabId);
+      }
+      return survivors.length === 0;
+    });
+  }
+
+  /** Close (or release) every verified tab and report what Chrome still shows afterwards. */
+  close(
+    proof: OwnershipProof,
+    keepTabs: boolean,
+    beforeClose: (tabIds: number[]) => Promise<void>,
+  ): Promise<CleanupReportMessage> {
+    return this.exclusive(async () => {
+      const session = await this.proven(proof);
+      if (session === undefined) {
+        return this.report(proof, [], await this.unproven(proof));
+      }
+      const owned = await this.liveTabs(session);
+      await beforeClose(owned.map((tab) => tab.id));
+      if (keepTabs) {
+        const grouped = owned.filter((tab) => tab.grouped).map((tab) => tab.id);
+        // Released tabs belong to the owner now, even if Chrome refuses to take the group away.
+        await this.ungroup(grouped).catch(() => undefined);
+        this.forget(session);
+        await this.save();
+        return this.report(proof, [], []);
+      }
+      const survivors = await this.removeOwned(session);
+      if (survivors.length === 0) {
+        this.forget(session);
+      }
+      await this.save();
+      const closed = owned.map((tab) => tab.id).filter((id) => !survivors.includes(id));
+      return this.report(proof, closed, survivors);
+    });
+  }
+
+  /** Read back the verified tabs of a session. Never changes the browser. */
+  verify(proof: OwnershipProof): Promise<CleanupReportMessage> {
+    return this.exclusive(async () => {
+      const session = await this.proven(proof);
+      const live =
+        session === undefined
+          ? await this.unproven(proof)
+          : (await this.liveTabs(session)).map((tab) => tab.id);
+      return this.report(proof, [], live);
+    });
+  }
+
+  /** The owner has looked at the quarantined groups. Their tabs stay as they are. */
+  dismissReview(): Promise<void> {
+    return this.exclusive(async () => {
+      const digests = new Set(this.review.map((entry) => entry.reclaimDigest));
+      this.anchors = this.anchors.filter((anchor) => !digests.has(anchor.reclaimDigest));
+      this.review = [];
+      await this.save();
+    });
+  }
+
+  /** A page in `sourceTabId` opened `tabId`. Chrome reports only page-initiated tabs this way. */
+  adopt(sourceTabId: number, tabId: number): Promise<void> {
+    return this.exclusive(async () => {
+      const owner = this.sessionOf(sourceTabId);
+      const session = owner === undefined ? undefined : this.sessions.get(owner);
+      if (session === undefined || this.sessionOf(tabId) !== undefined) {
+        return;
+      }
+      if (session.closing || session.tabs.length >= MAX_TABS_PER_SESSION) {
+        await this.removeTabs([tabId]);
+        return;
+      }
+      const entry: OwnedTab = { id: tabId, grouped: false };
+      session.tabs.push(entry);
+      await this.save();
+      try {
+        await this.joinGroup(session, entry);
+      } catch {
+        // Popup windows cannot hold groups. The tab stays owned through its recorded ID.
+      }
+      await this.save();
+      this.listener.onAdopted(session.sessionId, await this.call(this.api.tabs.get(tabId)));
+    });
+  }
+
+  /** Release a tab that the owner dragged out of its group. */
+  regrouped(tabId: number): Promise<void> {
+    return this.exclusive(async () => {
+      const session = this.sessions.get(this.sessionOf(tabId) ?? "");
+      if (session === undefined || session.closing) {
+        return;
+      }
+      const live = await this.liveTabs(session);
+      if (!live.some((tab) => tab.id === tabId)) {
+        await this.drop(session, tabId);
+      }
+    });
+  }
+
+  tabRemoved(tabId: number): Promise<void> {
+    return this.exclusive(async () => {
+      const session = this.sessions.get(this.sessionOf(tabId) ?? "");
+      if (session !== undefined) {
+        await this.drop(session, tabId);
+      }
+    });
+  }
+
+  tabReplaced(newTabId: number, oldTabId: number): Promise<void> {
+    return this.exclusive(async () => {
+      const session = this.sessions.get(this.sessionOf(oldTabId) ?? "");
+      if (session !== undefined) {
+        session.tabs = session.tabs.map((tab) =>
+          tab.id === oldTabId ? { ...tab, id: newTabId } : tab,
+        );
+        await this.save();
+        this.listener.onReplaced(session.sessionId, oldTabId, newTabId);
+      }
+    });
+  }
+
+  /** Chrome can restore a group long after startup, for example with "Reopen closed window". */
+  groupSeen(group: ChromeTabGroup): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.quarantine(group)) {
+        await this.save();
+      }
+    });
+  }
+
+  groupRemoved(groupId: number): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.review.some((entry) => entry.groupId === groupId)) {
+        this.review = this.review.filter((entry) => entry.groupId !== groupId);
+        await this.save();
+      }
+    });
+  }
+
+  /** Runs operations one at a time, so ownership is never read halfway through a change. */
+  private exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(operation);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  private call<T>(promise: Promise<T>): Promise<T> {
+    return withTimeout(promise, API_TIMEOUT_MS, "browser call");
+  }
+
+  private active(sessionId: string): SessionGroup {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined || session.closing) {
+      throw new ExtensionError("unauthorized_caller", "unknown or closing session");
+    }
+    return session;
+  }
+
+  private async proven(proof: OwnershipProof): Promise<SessionGroup | undefined> {
+    const session = this.sessions.get(proof.sessionId);
+    const matches = session?.reclaimDigest === proof.reclaimDigest && (await isConsistent(proof));
+    return matches ? session : undefined;
+  }
+
+  /** Tabs that survive because the caller did not prove ownership of an existing session. */
+  private async unproven(proof: OwnershipProof): Promise<number[]> {
+    const session = this.sessions.get(proof.sessionId);
+    return session === undefined ? [] : (await this.liveTabs(session)).map((tab) => tab.id);
+  }
+
+  private async report(
+    proof: OwnershipProof,
+    closed: number[],
+    surviving: number[],
+  ): Promise<CleanupReportMessage> {
+    return {
+      type: "cleanup_report",
+      session_id: proof.sessionId,
+      generation: proof.generation,
+      reclaim_digest: proof.reclaimDigest,
+      closed_tabs: closed,
+      surviving_tabs: surviving,
+      owner_review_groups: await Promise.all(
+        this.review.map(async ({ groupId }): Promise<OwnerReviewGroup> => {
+          const tabs = await this.call(this.api.tabs.query({ groupId }));
+          return { group_id: String(groupId), tab_count: tabs.length };
+        }),
+      ),
+    };
+  }
+
+  /** Recorded tabs that Chrome still shows where this extension put them. */
+  private async liveTabs(session: SessionGroup): Promise<OwnedTab[]> {
+    const all = await this.call(this.api.tabs.query({}));
+    const groupOf = new Map(all.map((tab) => [tab.id, tab.groupId]));
+    return session.tabs.filter((tab) => {
+      const groupId = groupOf.get(tab.id);
+      return groupId !== undefined && (!tab.grouped || groupId === session.groupId);
+    });
+  }
+
+  private async addTab(session: SessionGroup, url: string): Promise<ChromeTab> {
+    const tab = await this.call(this.api.tabs.create({ url, active: false }));
+    const entry: OwnedTab = { id: tabIdOf(tab), grouped: false };
+    session.tabs.push(entry);
+    await this.save();
+    await this.joinGroup(session, entry);
+    await this.save();
+    return tab;
+  }
+
+  private async joinGroup(session: SessionGroup, tab: OwnedTab): Promise<void> {
+    const groups = await this.call(this.api.tabGroups.query({}));
+    if (groups.some((group) => group.id === session.groupId)) {
+      await this.call(this.api.tabs.group({ tabIds: [tab.id], groupId: session.groupId }));
+      tab.grouped = true;
+      return;
+    }
+    const { windowId } = await this.call(this.api.tabs.get(tab.id));
+    session.groupId = await this.call(
+      this.api.tabs.group({ tabIds: [tab.id], createProperties: { windowId } }),
+    );
+    tab.grouped = true;
+    const { title, color } = session;
+    await this.call(this.api.tabGroups.update(session.groupId, { title, color }));
+  }
+
+  /** Ungroup, then remove, then read back. Returns the owned tabs that still exist. */
+  private async removeOwned(session: SessionGroup): Promise<number[]> {
+    session.tabs = await this.liveTabs(session);
+    const grouped = session.tabs.filter((tab) => tab.grouped);
+    // Removing the last tab of a group leaves a ghost in Chrome's saved tab groups. A tab whose
+    // ungrouping fails is therefore kept and reported as a survivor.
+    try {
+      await this.ungroup(grouped.map((tab) => tab.id));
+    } catch {
+      return session.tabs.map((tab) => tab.id);
+    }
+    for (const tab of grouped) {
+      tab.grouped = false;
+    }
+    session.closing = true;
+    await this.save();
+    const survivors = await this.removeTabs(session.tabs.map((tab) => tab.id));
+    session.tabs = session.tabs.filter((tab) => survivors.includes(tab.id));
+    return survivors;
+  }
+
+  /** Chrome rejects tab strip edits while the owner is dragging a tab, so this retries briefly. */
+  private async ungroup(tabIds: number[]): Promise<void> {
+    if (tabIds.length === 0) {
+      return;
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.call(this.api.tabs.ungroup(tabIds));
+        return;
+      } catch (error) {
+        if (attempt >= RETRIES) {
+          throw error;
+        }
+        await delay(RETRY_DELAY_MS);
+      }
+    }
+  }
+
+  private async removeTabs(tabIds: number[]): Promise<number[]> {
+    // One call per tab: Chrome stops a batch at the first tab that no longer exists.
+    await Promise.allSettled(
+      tabIds.map((id) => withTimeout(this.api.tabs.remove([id]), REMOVE_TIMEOUT_MS, "tab removal")),
+    );
+    for (let attempt = 1; ; attempt += 1) {
+      const live = new Set((await this.call(this.api.tabs.query({}))).map((tab) => tab.id));
+      const survivors = tabIds.filter((id) => live.has(id));
+      if (survivors.length === 0 || attempt >= RETRIES) {
+        return survivors;
+      }
+      await delay(RETRY_DELAY_MS);
+    }
+  }
+
+  private async drop(session: SessionGroup, tabId: number): Promise<void> {
+    session.tabs = session.tabs.filter((tab) => tab.id !== tabId);
+    if (session.closing && session.tabs.length === 0) {
+      this.forget(session);
+    }
+    await this.save();
+    this.listener.onReleased(session.sessionId, tabId);
+  }
+
+  private forget(session: SessionGroup): void {
+    this.sessions.delete(session.sessionId);
+    this.anchors = this.anchors.filter((anchor) => anchor.reclaimDigest !== session.reclaimDigest);
+  }
+
+  private quarantine(group: ChromeTabGroup): boolean {
+    const anchor = this.anchors.find((entry) => entry.title === group.title);
+    const active = [...this.sessions.values()].some((session) => session.title === group.title);
+    if (anchor === undefined || active || this.review.some((entry) => entry.groupId === group.id)) {
+      return false;
+    }
+    this.review.push({ ...anchor, groupId: group.id });
+    return true;
+  }
+
+  private async save(): Promise<void> {
+    await this.call(
+      this.api.storage.session.set({
+        [SESSION_KEY]: [...this.sessions.values()],
+        [REVIEW_KEY]: this.review,
+      }),
+    );
+    await this.call(this.api.storage.local.set({ [ANCHOR_KEY]: this.anchors }));
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}

@@ -1,18 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildMinimalExecutorEnv, resolveContainedArtifactPath } from "./security.ts";
+import { PassThrough } from "node:stream";
+import {
+  assertSandboxedChromiumLaunch,
+  buildBadgeOverlayCss,
+  buildMinimalExecutorEnv,
+  cleanHtmlString,
+  computeBadgePlacements,
+  createSmartDiff,
+  EXECUTOR_PROTOCOL_VERSION,
+  type ExecutionResponse,
+  ExecutionSteps,
+  ExecutorEngine,
+  filterLinesWithContext,
+  foldConsecutiveLines,
+  formatAccessibilitySnapshot,
+  formatBoundedOutput,
+  getLatestLogs,
+  intersectRects,
+  normalizeSnapshotRef,
+  PageLogCollector,
+  type RawAxNode,
+  type RawDomNode,
+  readPngDimensions,
+  renderSemanticTreeToCleanHtml,
+  renderSemanticTreeToMarkdown,
+  resolveContainedArtifactPath,
+  runNdjsonLoop,
+  type SemanticElementNode,
+  sanitizeArtifactFilename,
+  scrubSensitiveText,
+  UnixCdpWebSocketTransport,
+  validateSessionToken,
+  validateUnixSocketPath,
+} from "./index.ts";
 
-describe("executor security boundary", () => {
-  test("rejects artifact path traversal outside session directory", () => {
+describe("executor security boundary & realpath jail", () => {
+  test("rejects lexical traversal, absolute paths, and NUL bytes", () => {
     const dir = mkdtempSync(join(tmpdir(), "oxi-bu-exec-"));
     try {
       const ok = resolveContainedArtifactPath(dir, "shots/page.png");
       expect(ok.endsWith("/shots/page.png")).toBe(true);
       expect(() => resolveContainedArtifactPath(dir, "../escape.txt")).toThrow();
+      expect(() => resolveContainedArtifactPath(dir, "shots/../../escape.txt")).toThrow();
+      expect(() => resolveContainedArtifactPath(dir, "/etc/passwd")).toThrow();
+      expect(() => resolveContainedArtifactPath(dir, "shots/bad\0name.png")).toThrow();
+      expect(() => resolveContainedArtifactPath(dir, "")).toThrow();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects existing directory symlinks, file symlinks, and dangling symlink escapes", () => {
+    const root = mkdtempSync(join(tmpdir(), "oxi-bu-jail-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "oxi-bu-jail-out-"));
+    try {
+      writeFileSync(join(outside, "secret.txt"), "top-secret");
+      mkdirSync(join(root, "nested"), { recursive: true });
+
+      // Directory symlink pointing outside root
+      symlinkSync(outside, join(root, "escape-dir"));
+      expect(() => resolveContainedArtifactPath(root, "escape-dir/secret.txt")).toThrow(
+        /escapes session boundary/,
+      );
+      expect(() => resolveContainedArtifactPath(root, "escape-dir/new-file.png")).toThrow(
+        /escapes session boundary/,
+      );
+
+      // Direct file symlink pointing outside root
+      symlinkSync(join(outside, "secret.txt"), join(root, "escape-file.txt"));
+      expect(() => resolveContainedArtifactPath(root, "escape-file.txt")).toThrow(
+        /escapes session boundary/,
+      );
+
+      // Dangling symlink pointing to non-existent file outside root
+      symlinkSync(join(outside, "nonexistent-target.png"), join(root, "dangling.png"));
+      expect(() => resolveContainedArtifactPath(root, "dangling.png")).toThrow(
+        /escapes session boundary/,
+      );
+
+      // Relative symlink pointing safely inside root stays allowed
+      symlinkSync("./nested", join(root, "safe-alias"));
+      const contained = resolveContainedArtifactPath(root, "safe-alias/ok.png");
+      expect(contained.endsWith("/nested/ok.png")).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 
@@ -27,5 +106,692 @@ describe("executor security boundary", () => {
       "TMP",
       "TMPDIR",
     ]);
+  });
+
+  test("enforces chromiumSandbox: true and rejects forbidden flags", () => {
+    expect(() => assertSandboxedChromiumLaunch({ chromiumSandbox: true })).not.toThrow();
+    expect(() => assertSandboxedChromiumLaunch({ chromiumSandbox: false })).toThrow(
+      /chromiumSandbox/,
+    );
+    expect(() =>
+      assertSandboxedChromiumLaunch({ chromiumSandbox: true, args: ["--no-sandbox"] }),
+    ).toThrow(/forbidden Chromium argument/);
+    expect(() =>
+      assertSandboxedChromiumLaunch({
+        chromiumSandbox: true,
+        args: ["--user-data-dir=/home/user/.config/google-chrome"],
+      }),
+    ).toThrow(/--user-data-dir/);
+  });
+
+  test("validates session tokens, filenames, Unix socket paths, and scrubs secrets", () => {
+    expect(validateSessionToken("0123456789abcdef0123456789abcdef")).toHaveLength(32);
+    expect(() => validateSessionToken("short")).toThrow();
+    expect(() => validateSessionToken("bad/token/with/slashes/0123456789")).toThrow();
+
+    expect(sanitizeArtifactFilename("../../evil/report (1).csv")).toBe("report__1_.csv");
+    expect(sanitizeArtifactFilename("...")).toBe("download.bin");
+
+    const dir = mkdtempSync(join(tmpdir(), "oxi-bu-sockchk-"));
+    try {
+      const regularFile = join(dir, "not-a-sock");
+      writeFileSync(regularFile, "x");
+      expect(() => validateUnixSocketPath(regularFile)).toThrow(/not a Unix domain socket/);
+      symlinkSync(regularFile, join(dir, "sym.sock"));
+      expect(() => validateUnixSocketPath(join(dir, "sym.sock"))).toThrow(/symlinked/);
+      expect(() => validateUnixSocketPath(`/${"a".repeat(120)}.sock`)).toThrow(/sun_path/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const syntheticPat = ["ghp", "_", "1234567890abcdef1234567890"].join("");
+    const scrubbed = scrubSensitiveText(
+      `Authorization: Bearer abc123.def456 https://example.org/?token=secret99&ok=1 ${syntheticPat}`,
+    );
+    expect(scrubbed).not.toContain("abc123");
+    expect(scrubbed).not.toContain("secret99");
+    expect(scrubbed).not.toContain(syntheticPat);
+    expect(scrubbed).toContain("ok=1");
+  });
+});
+
+function encodeServerWsFrame(opcode: number, payload: Buffer, fin = true): Buffer {
+  const len = payload.length;
+  const headerLen = len < 126 ? 2 : 4;
+  const out = Buffer.allocUnsafe(headerLen + len);
+  out[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+  if (len < 126) {
+    out[1] = len;
+  } else {
+    out[1] = 126;
+    out.writeUInt16BE(len, 2);
+  }
+  payload.copy(out, headerLen);
+  return out;
+}
+
+describe("UnixCdpWebSocketTransport over AF_UNIX", () => {
+  test("connects over AF_UNIX with zero Origin header, exchanges JSON frames, and answers PING", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oxi-ws-"));
+    const sockPath = join(dir, "cdp.sock");
+    let capturedRequestHeaders = "";
+    const serverReceived: string[] = [];
+
+    const server = createServer((socket: Socket) => {
+      let upgraded = false;
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!upgraded) {
+          const end = buf.indexOf("\r\n\r\n");
+          if (end === -1) {
+            return;
+          }
+          capturedRequestHeaders = buf.subarray(0, end).toString("utf8");
+          buf = buf.subarray(end + 4);
+          const keyMatch = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(capturedRequestHeaders);
+          const wsKey = keyMatch?.[1]?.trim() ?? "";
+          const accept = createHash("sha1")
+            .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+            .digest("base64");
+          socket.write(
+            [
+              "HTTP/1.1 101 Switching Protocols",
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              `Sec-WebSocket-Accept: ${accept}`,
+              "",
+              "",
+            ].join("\r\n"),
+          );
+          upgraded = true;
+          // Send a PING frame followed by a fragmented JSON response.
+          socket.write(encodeServerWsFrame(0x9, Buffer.from("ping-1")));
+        }
+
+        // Decode masked client frames
+        while (buf.length >= 6) {
+          const opcode = (buf[0] ?? 0) & 0x0f;
+          const payloadLen = (buf[1] ?? 0) & 0x7f;
+          if (buf.length < 2 + 4 + payloadLen) {
+            break;
+          }
+          const mask = buf.subarray(2, 6);
+          const masked = buf.subarray(6, 6 + payloadLen);
+          const unmasked = Buffer.allocUnsafe(payloadLen);
+          for (let i = 0; i < payloadLen; i += 1) {
+            unmasked[i] = (masked[i] ?? 0) ^ (mask[i & 3] ?? 0);
+          }
+          buf = buf.subarray(6 + payloadLen);
+
+          if (opcode === 0x1) {
+            const text = unmasked.toString("utf8");
+            serverReceived.push(text);
+            // Reply with a 2-fragment text frame.
+            const reply = JSON.stringify({ id: 1, result: { product: "Chromium/Mock" } });
+            const mid = Math.floor(reply.length / 2);
+            socket.write(encodeServerWsFrame(0x1, Buffer.from(reply.slice(0, mid)), false));
+            socket.write(encodeServerWsFrame(0x0, Buffer.from(reply.slice(mid)), true));
+          } else if (opcode === 0xa) {
+            serverReceived.push(`PONG:${unmasked.toString("utf8")}`);
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+    try {
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: sockPath,
+        requestPath: "/session/0123456789abcdef0123456789abcdef",
+      });
+
+      const receivedMessages: object[] = [];
+      const gotReply = new Promise<void>((resolve) => {
+        Object.assign(transport, {
+          onmessage: (msg: object) => {
+            receivedMessages.push(msg);
+            resolve();
+          },
+        });
+      });
+
+      await transport.connect(5_000);
+      expect(capturedRequestHeaders).toContain(
+        "GET /session/0123456789abcdef0123456789abcdef HTTP/1.1",
+      );
+      expect(capturedRequestHeaders.toLowerCase()).not.toContain("origin:");
+
+      transport.send({ id: 1, method: "Browser.getVersion" });
+      await gotReply;
+
+      expect(receivedMessages).toEqual([{ id: 1, result: { product: "Chromium/Mock" } }]);
+      expect(serverReceived).toContain("PONG:ping-1");
+      transport.close();
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("output bounding, console folding & AsyncLocalStorage abort loop", () => {
+  test("folds consecutive identical lines with (xN)", () => {
+    expect(foldConsecutiveLines(["a", "a", "a", "b", "c", "c", "a"])).toEqual([
+      "a (x3)",
+      "b",
+      "c (x2)",
+      "a",
+    ]);
+  });
+
+  test("caps total output at 10_000 chars while reserving warning and console budgets", () => {
+    const hugePrimary = "X".repeat(25_000);
+    const bounded = formatBoundedOutput({
+      primaryOutput: hugePrimary,
+      consoleLines: ["poll tick", "poll tick", "poll tick", "poll tick"],
+      warnings: ["Deprecated selector used"],
+      maxChars: 10_000,
+    });
+
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.output.length).toBeLessThanOrEqual(10_000);
+    expect(bounded.output).toContain("poll tick (x4)");
+    expect(bounded.output).toContain("Deprecated selector used");
+    expect(bounded.output).toContain("[truncated ");
+  });
+
+  test("non-destructive timeout abort preserves state and isolates late console noise", async () => {
+    const engine = new ExecutorEngine({ maxOutputChars: 10_000 });
+
+    const r1 = await engine.execute({
+      id: "exec-1",
+      code: `
+        state.counter = 41;
+        await steps.step("seed", () => { state.counter += 1; });
+        console.log("repeat-line");
+        console.log("repeat-line");
+        return { counter: state.counter };
+      `,
+    });
+    expect(r1.ok).toBe(true);
+    expect(r1.output).toContain('"counter": 42');
+    expect(r1.output).toContain("repeat-line (x2)");
+    expect(r1.steps.some((s) => s.name === "seed" && s.status === "ok")).toBe(true);
+
+    const r2 = await engine.execute({
+      id: "exec-timeout",
+      timeout_ms: 60,
+      code: `
+        state.beforeTimeout = "preserved";
+        setTimeout(() => console.log("LATE_STALE_CONSOLE"), 90);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return "never";
+      `,
+    });
+    expect(r2.ok).toBe(false);
+    expect(r2.aborted).toBe(true);
+    expect(r2.timed_out).toBe(true);
+    expect(r2.output).toContain("persistent state preserved");
+
+    // Wait past the stale timer, then verify state persisted and next execution output is clean.
+    await Bun.sleep(110);
+    const r3 = await engine.execute({
+      id: "exec-3",
+      code: `return { counter: state.counter, tag: state.beforeTimeout };`,
+    });
+    expect(r3.ok).toBe(true);
+    expect(r3.output).toContain('"counter": 42');
+    expect(r3.output).toContain('"tag": "preserved"');
+    expect(r3.output).not.toContain("LATE_STALE_CONSOLE");
+  });
+
+  test("NDJSON loop emits ready banner, executes commands, and handles out-of-band abort", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const lines: string[] = [];
+    let partial = "";
+    output.setEncoding("utf8");
+    output.on("data", (chunk: string) => {
+      partial += chunk;
+      let idx = partial.indexOf("\n");
+      while (idx !== -1) {
+        lines.push(partial.slice(0, idx));
+        partial = partial.slice(idx + 1);
+        idx = partial.indexOf("\n");
+      }
+    });
+
+    const engine = new ExecutorEngine();
+    const loopPromise = runNdjsonLoop(input, output, engine);
+
+    input.write(`${JSON.stringify({ id: "req-1", code: "state.token = 'ok'; return 7;" })}\n`);
+    input.write(
+      `${JSON.stringify({
+        id: "req-hang",
+        timeout_ms: 5_000,
+        code: "state.entered = true; await new Promise((r) => setTimeout(r, 4000)); return 'done';",
+      })}\n`,
+    );
+    await Bun.sleep(40);
+    input.write(`${JSON.stringify({ abort: "req-hang" })}\n`);
+    input.write(`${JSON.stringify({ id: "req-after", code: "return state;" })}\n`);
+    input.write(`${JSON.stringify({ shutdown: true })}\n`);
+    input.end();
+
+    await loopPromise;
+
+    const parsed = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(parsed[0]).toEqual({ ready: true, protocol_version: EXECUTOR_PROTOCOL_VERSION });
+
+    const res1 = parsed.find((m) => m.id === "req-1") as unknown as ExecutionResponse;
+    const resHang = parsed.find((m) => m.id === "req-hang") as unknown as ExecutionResponse;
+    const resAfter = parsed.find((m) => m.id === "req-after") as unknown as ExecutionResponse;
+
+    expect(res1.ok).toBe(true);
+    expect(res1.output).toBe("7");
+    expect(resHang.ok).toBe(false);
+    expect(resHang.aborted).toBe(true);
+    expect(resHang.timed_out).toBe(false);
+    expect(resAfter.ok).toBe(true);
+    expect(resAfter.output).toContain('"token": "ok"');
+    expect(resAfter.output).toContain('"entered": true');
+  });
+
+  test("ExecutionSteps records timings and error statuses", async () => {
+    const steps = new ExecutionSteps();
+    const res = await steps.step("fetch", () => "ok");
+    expect(res).toBe("ok");
+    await expect(
+      steps.step("fail-op", () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(steps.records()).toHaveLength(2);
+    expect(steps.records()[0]?.status).toBe("ok");
+    expect(steps.records()[1]?.status).toBe("error");
+    expect(steps.summary()).toContain("fetch:");
+  });
+});
+
+describe("ARIA accessibility snapshot formatting, search & smart diff", () => {
+  const sampleDom: readonly RawDomNode[] = [
+    { nodeId: 1, backendNodeId: 100, nodeType: 9, nodeName: "#document" },
+    {
+      nodeId: 2,
+      parentId: 1,
+      backendNodeId: 101,
+      nodeType: 1,
+      nodeName: "DIV",
+      localName: "div",
+      attributes: ["id", "host"],
+      shadowRoots: [
+        {
+          nodeId: 10,
+          parentId: 2,
+          backendNodeId: 110,
+          nodeType: 11,
+          nodeName: "#document-fragment",
+          shadowRootType: "open",
+        },
+      ],
+    },
+    {
+      nodeId: 11,
+      parentId: 10,
+      backendNodeId: 111,
+      nodeType: 1,
+      nodeName: "BUTTON",
+      localName: "button",
+      attributes: ["data-testid", "shadow-save"],
+    },
+    {
+      nodeId: 12,
+      parentId: 1,
+      backendNodeId: 112,
+      nodeType: 1,
+      nodeName: "INPUT",
+      localName: "input",
+      attributes: ["id", "pwd", "type", "password"],
+    },
+  ];
+
+  const sampleAx: readonly RawAxNode[] = [
+    { nodeId: "1", role: { value: "RootWebArea" }, name: { value: "Settings" }, childIds: ["2"] },
+    { nodeId: "2", role: { value: "generic" }, childIds: ["3", "4", "6"] },
+    {
+      nodeId: "3",
+      role: { value: "heading" },
+      name: { value: "Account Security" },
+      properties: [{ name: "level", value: { value: 1 } }],
+      childIds: ["3t"],
+    },
+    { nodeId: "3t", role: { value: "StaticText" }, name: { value: "Account Security" } },
+    {
+      nodeId: "4",
+      role: { value: "textbox" },
+      name: { value: "Password" },
+      value: { value: "hunter2" },
+      backendDOMNodeId: 112,
+      properties: [{ name: "required", value: { value: true } }],
+    },
+    {
+      nodeId: "6",
+      role: { value: "button" },
+      name: { value: "Save Changes" },
+      backendDOMNodeId: 111,
+    },
+  ];
+
+  test("flattens generic wrappers, redacts password values, tracks Shadow DOM refs, and supports outline/interactiveOnly/search", () => {
+    const snap = formatAccessibilitySnapshot(sampleAx, sampleDom, {}, [
+      {
+        frameName: "billing",
+        frameUrl: "http://127.0.0.1/iframe-child",
+        axNodes: [
+          {
+            nodeId: "f1",
+            role: { value: "button" },
+            name: { value: "Confirm Invoice" },
+          },
+        ],
+        domNodes: [],
+      },
+    ]);
+
+    expect(snap.text).not.toContain("- generic");
+    expect(snap.text).toContain('- heading "Account Security" [level=1]');
+    expect(snap.text).toContain("[REDACTED_PASSWORD]");
+    expect(snap.text).not.toContain("hunter2");
+    expect(snap.text).toContain('- button "Save Changes" [ref=e2] [shadow]');
+    expect(snap.text).toContain('- iframe "billing":');
+    expect(snap.text).toContain('- button "Confirm Invoice" [ref=e3]');
+    expect(snap.frameCount).toBe(2);
+    expect(snap.shadowElementCount).toBe(1);
+    expect(snap.refs.get("e2")?.testId).toBe("shadow-save");
+    expect(snap.refs.get("e2")?.inShadowDom).toBe(true);
+
+    const interactive = formatAccessibilitySnapshot(sampleAx, sampleDom, { interactiveOnly: true });
+    expect(interactive.text).not.toContain("heading");
+    expect(interactive.text).toContain("Save Changes");
+
+    const outline = formatAccessibilitySnapshot(sampleAx, sampleDom, { outline: true });
+    expect(outline.text).toContain('heading "Account Security"');
+
+    const longText = Array.from({ length: 30 }, (_, i) => `line-${i + 1}`).join("\n");
+    const searched = filterLinesWithContext(longText, /line-(3|27)\b/, 5);
+    expect(searched).toContain("line-1");
+    expect(searched).toContain("line-8");
+    expect(searched).toContain("...");
+    expect(searched).toContain("line-22");
+    expect(searched).toContain("line-30");
+
+    expect(normalizeSnapshotRef("@E12")).toBe("e12");
+    expect(normalizeSnapshotRef("[ref=e4]")).toBe("e4");
+    expect(() => normalizeSnapshotRef("bad")).toThrow();
+  });
+
+  test("createSmartDiff returns No changes, compact unified diff, or full fallback accurately", () => {
+    const base = Array.from({ length: 20 }, (_, i) => `- listitem "Item ${i + 1}"`).join("\n");
+    expect(createSmartDiff(base, base)).toEqual({
+      kind: "unchanged",
+      text: "No changes",
+      changedRatio: 0,
+      addedLines: 0,
+      removedLines: 0,
+    });
+
+    const minorEdit = base.replace('Item 10"', 'Item 10 (updated)"');
+    const diffRes = createSmartDiff(base, minorEdit);
+    expect(diffRes.kind).toBe("diff");
+    expect(diffRes.text).toContain("@@");
+    expect(diffRes.text).toContain('-- listitem "Item 10"'.slice(1));
+    expect(diffRes.text).toContain('+- listitem "Item 10 (updated)"');
+    expect(diffRes.text.length).toBeLessThan(minorEdit.length);
+
+    const fullRewrite = Array.from({ length: 20 }, (_, i) => `- row "Completely New ${i}"`).join(
+      "\n",
+    );
+    const fullRes = createSmartDiff(base, fullRewrite);
+    expect(fullRes.kind).toBe("full");
+    expect(fullRes.text).toBe(fullRewrite);
+  });
+});
+
+describe("visual geometry, PNG IHDR parsing & badge clamping", () => {
+  test("parses PNG IHDR dimensions and rejects malformed buffers", () => {
+    const png = Buffer.alloc(24);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    png.writeUInt32BE(13, 8);
+    png.write("IHDR", 12, "ascii");
+    png.writeUInt32BE(1600, 16);
+    png.writeUInt32BE(1200, 20);
+    expect(readPngDimensions(png)).toEqual({ width: 1600, height: 1200 });
+    expect(() => readPngDimensions(Buffer.from("not-a-png"))).toThrow();
+  });
+
+  test("clamps corner/edge badges inside viewport with zero cropped badges and skips offscreen elements", () => {
+    const viewport = { width: 800, height: 600 };
+    const result = computeBadgePlacements(
+      [
+        {
+          ref: "e1",
+          role: "button",
+          name: "Top Left",
+          elementBox: { x: 0, y: 0, width: 60, height: 24 },
+          clippedBox: { x: 0, y: 0, width: 60, height: 24 },
+          clippedByAncestor: false,
+        },
+        {
+          ref: "e2",
+          role: "button",
+          name: "Top Right",
+          elementBox: { x: 750, y: 0, width: 50, height: 24 },
+          clippedBox: { x: 750, y: 0, width: 50, height: 24 },
+          clippedByAncestor: false,
+        },
+        {
+          ref: "e3",
+          role: "button",
+          name: "Bottom Right",
+          elementBox: { x: 760, y: 580, width: 40, height: 20 },
+          clippedBox: { x: 760, y: 580, width: 40, height: 20 },
+          clippedByAncestor: false,
+        },
+        {
+          ref: "e4",
+          role: "button",
+          name: "Fully Offscreen",
+          elementBox: { x: 0, y: 1200, width: 80, height: 24 },
+          clippedBox: { x: 0, y: 1200, width: 80, height: 24 },
+          clippedByAncestor: false,
+        },
+        {
+          ref: "e5",
+          role: "button",
+          name: "Clipped By Ancestor",
+          elementBox: { x: 400, y: 20, width: 80, height: 24 },
+          clippedBox: null,
+          clippedByAncestor: true,
+        },
+      ],
+      viewport,
+    );
+
+    expect(result.clippedBadgeCount).toBe(0);
+    expect(result.skippedOffscreenCount).toBe(2);
+    expect(result.placements).toHaveLength(3);
+    for (const p of result.placements) {
+      expect(p.badgeBox.x).toBeGreaterThanOrEqual(0);
+      expect(p.badgeBox.y).toBeGreaterThanOrEqual(0);
+      expect(p.badgeBox.x + p.badgeBox.width).toBeLessThanOrEqual(viewport.width);
+      expect(p.badgeBox.y + p.badgeBox.height).toBeLessThanOrEqual(viewport.height);
+    }
+
+    const css = buildBadgeOverlayCss(result.placements);
+    expect(css).toContain('[data-oxi-a11y-badge="e1"]');
+    expect(css).toContain("caret-color: transparent !important;");
+    expect(
+      intersectRects({ x: 0, y: 0, width: 10, height: 10 }, { x: 20, y: 20, width: 5, height: 5 }),
+    ).toBeNull();
+  });
+});
+
+describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
+  test("converts semantic DOM tree (including Shadow roots, tables, code, lists) while stripping nav/script bloat", () => {
+    const docTree: SemanticElementNode = {
+      kind: "element",
+      tag: "body",
+      attrs: {},
+      children: [
+        {
+          kind: "element",
+          tag: "nav",
+          attrs: {},
+          children: [{ kind: "text", text: "NAV_NOISE_SHOULD_STRIP" }],
+        },
+        {
+          kind: "element",
+          tag: "script",
+          attrs: {},
+          children: [{ kind: "text", text: "SCRIPT_NOISE" }],
+        },
+        {
+          kind: "element",
+          tag: "main",
+          attrs: {},
+          children: [
+            {
+              kind: "element",
+              tag: "h1",
+              attrs: {},
+              children: [{ kind: "text", text: "Release Notes" }],
+            },
+            {
+              kind: "element",
+              tag: "p",
+              attrs: {},
+              children: [
+                { kind: "text", text: "Read " },
+                {
+                  kind: "element",
+                  tag: "a",
+                  attrs: { href: "/docs" },
+                  children: [{ kind: "text", text: "the guide" }],
+                },
+                { kind: "text", text: "." },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "table",
+              attrs: {},
+              children: [
+                {
+                  kind: "element",
+                  tag: "tr",
+                  attrs: {},
+                  children: [
+                    {
+                      kind: "element",
+                      tag: "th",
+                      attrs: {},
+                      children: [{ kind: "text", text: "Col" }],
+                    },
+                    {
+                      kind: "element",
+                      tag: "th",
+                      attrs: {},
+                      children: [{ kind: "text", text: "Val" }],
+                    },
+                  ],
+                },
+                {
+                  kind: "element",
+                  tag: "tr",
+                  attrs: {},
+                  children: [
+                    {
+                      kind: "element",
+                      tag: "td",
+                      attrs: {},
+                      children: [{ kind: "text", text: "a | b" }],
+                    },
+                    {
+                      kind: "element",
+                      tag: "td",
+                      attrs: {},
+                      children: [{ kind: "text", text: "42" }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "pre",
+              attrs: {},
+              children: [
+                {
+                  kind: "element",
+                  tag: "code",
+                  attrs: { class: "language-rust" },
+                  children: [{ kind: "text", text: "fn main() {}" }],
+                },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "div",
+              attrs: {},
+              fromShadowRoot: true,
+              children: [{ kind: "text", text: "Shadow Content Present" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const md = renderSemanticTreeToMarkdown(docTree, { baseUrl: "https://example.org" });
+    expect(md.markdown).toContain("# Release Notes");
+    expect(md.markdown).toContain("[the guide](https://example.org/docs)");
+    expect(md.markdown).toContain("| Col | Val |");
+    expect(md.markdown).toContain("| a \\| b | 42 |");
+    expect(md.markdown).toContain("```rust\nfn main() {}\n```");
+    expect(md.markdown).toContain("Shadow Content Present");
+    expect(md.markdown).not.toContain("NAV_NOISE_SHOULD_STRIP");
+    expect(md.markdown).not.toContain("SCRIPT_NOISE");
+    expect(md.stats.shadowRootsPierced).toBeGreaterThanOrEqual(1);
+
+    const html = renderSemanticTreeToCleanHtml(docTree);
+    expect(html).toContain("<h1>Release Notes</h1>");
+    expect(html).not.toContain("SCRIPT_NOISE");
+
+    const cleanedStr = cleanHtmlString(
+      '<div><!-- comment --><script>bad()</script><p style="color:red">Hi</p></div>',
+    );
+    expect(cleanedStr).toContain("<p>Hi</p>");
+    expect(cleanedStr).not.toContain("bad()");
+  });
+
+  test("PageLogCollector enforces ring buffer capacity, folds consecutive duplicates, and filters", () => {
+    const collector = new PageLogCollector(12);
+    for (let i = 0; i < 15; i += 1) {
+      collector.push({
+        timestampMs: 1000 + i,
+        pageUrl: "http://127.0.0.1/app",
+        source: "console",
+        level: i % 3 === 0 ? "error" : "log",
+        text: i >= 12 ? "repeated-ping" : `msg-${i}`,
+      });
+    }
+    expect(collector.all()).toHaveLength(12);
+    const folded = getLatestLogs(collector, { foldConsecutive: true });
+    expect(folded.at(-1)?.text).toBe("repeated-ping");
+    expect(folded.at(-1)?.count).toBeGreaterThanOrEqual(2);
+
+    const errorsOnly = getLatestLogs(collector, { level: "error" });
+    expect(errorsOnly.every((e) => e.level === "error")).toBe(true);
   });
 });
