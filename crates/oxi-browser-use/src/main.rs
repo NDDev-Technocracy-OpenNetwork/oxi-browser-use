@@ -23,6 +23,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
 
+/// Shown instead of the reply itself, which may carry an ownership proof.
+const UNEXPECTED_REPLY: &str = "daemon answered unexpectedly";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "oxi-browser-use",
@@ -294,7 +297,7 @@ async fn execute(command: Command, json: bool) -> Result<Outcome, HostError> {
                     Reply::Revoked { drained_sessions } => {
                         format!("revoked {drained_sessions} session(s)")
                     }
-                    other => format!("{other:?}"),
+                    _ => UNEXPECTED_REPLY.to_owned(),
                 },
             )?;
         }
@@ -385,7 +388,7 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
                 recovery_digest,
             } = request(socket, &open).await?
             else {
-                return Err(HostError::Invalid("daemon answered unexpectedly".into()));
+                return Err(HostError::Invalid(UNEXPECTED_REPLY.into()));
             };
             let mut opened = json!({
                 "session_id": session_id,
@@ -423,7 +426,7 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
-                other => format!("{other:?}"),
+                _ => UNEXPECTED_REPLY.to_owned(),
             })
         }
         SessionCommand::Ownership { session_id } => {
@@ -457,10 +460,10 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
 fn describe_closed(reply: &Reply) -> String {
     match reply {
         Reply::SessionClosed(report) => format!(
-            "closed {}: {} tab(s) closed, {} preserved",
-            report.session_id, report.closed_tabs, report.preserved_tabs
+            "session closed: {} tab(s) closed, {} preserved",
+            report.closed_tabs, report.preserved_tabs
         ),
-        other => format!("{other:?}"),
+        _ => UNEXPECTED_REPLY.to_owned(),
     }
 }
 
@@ -539,7 +542,7 @@ async fn show_targets(socket: &Path, query: Request, json: bool) -> Result<(), H
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        other => format!("{other:?}"),
+        _ => UNEXPECTED_REPLY.to_owned(),
     })
 }
 
