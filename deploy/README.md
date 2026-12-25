@@ -3,24 +3,42 @@
 This directory contains official enterprise policy templates, Native Messaging host manifest
 templates, and non-disruptive installation/rollback scripts for `oxi-browser-use`.
 
+## Official Release Extension Identity
+
+All official `oxi-browser-use` releases are published exclusively to **GitHub Releases** (signed
+CRX3 + Omaha v2 `update.xml` + SLSA build provenance) with zero external Chrome Web Store or
+third-party registry publishing until verified fleet rollout completes:
+
+- **Permanent deterministic Chrome CRX3 Extension ID:** `ncglmljpkcjkpdcbhnhdajcbagigoble`
+- **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256:**
+  `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a`
+
+`scripts/install-host.sh` defaults to `ncglmljpkcjkpdcbhnhdajcbagigoble` and still accepts
+`--extension-id <32-char-a-p>` overrides for local unpacked development builds.
+
 ## Layout
 
 - `policies/linux/oxi-browser-use.json.example` — Linux Chromium/Chrome managed policy template
   configuring `ExtensionSettings` (`force_installed` + HTTPS GitHub Releases `update.xml`) and
-  `3rdparty.extensions.<EXTENSION_ID>.policy` matching `packages/extension/managed_schema.json`.
+  `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble.policy` matching
+  `packages/extension/managed_schema.json`.
 - `policies/macos/chrome-enterprise-core.md` — Official macOS Chrome Enterprise Core
   (`/Library/Google/Chrome/CloudManagementEnrollmentToken`) enrollment guide (works across Chrome
   Beta without Apple MDM and avoids local plist `ExtensionSettings` conflicts).
 - `native-messaging/ai.nddev.oxi.browser_use.json.example` — Native Messaging host manifest
-  template for Linux and macOS user/system directories.
+  template for Linux and macOS user/system directories pinned to
+  `chrome-extension://ncglmljpkcjkpdcbhnhdajcbagigoble/`.
 - `scripts/install-host.sh` — Non-disruptive atomic installer for the host binary, Native Messaging
-  manifest(s), and Linux managed policy JSON (`--dry-run`, `--root`, `--channel`). Preserves all
-  unrelated manifests and policies and never force-restarts Chrome.
+  manifest(s), per-user `admission.json`, and Linux managed policy JSON (`--dry-run`, `--root`,
+  `--channel`, optional `--extension-id` override). Preserves all unrelated manifests and policies
+  and never force-restarts Chrome.
 - `scripts/rollback-host.sh` — One-command rollback restoring the previous host binary (`.previous`)
-  and reverting only `oxi-browser-use`-owned manifests and policy files (`--dry-run`, `--root`).
+  and reverting only `oxi-browser-use`-owned manifests, `admission.json`, and Linux policy files
+  (`--dry-run`, `--root`, `--rollback-policy`).
 - `scripts/verify-deploy-fixtures.sh` — Self-contained temp-directory validation suite checking
-  JSON schema conformance against `packages/extension/managed_schema.json`, preservation of
-  unrelated native hosts and policies, and `0755`/`0644` permissions.
+  JSON schema conformance against `packages/extension/managed_schema.json`, default official
+  extension ID install and `--extension-id` override/rollback, preservation of unrelated native
+  hosts and policies, and `0755`/`0644` permissions.
 
 ## Native Messaging Manifest Paths
 

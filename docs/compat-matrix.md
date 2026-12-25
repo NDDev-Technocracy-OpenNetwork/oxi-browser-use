@@ -5,7 +5,14 @@
 Messaging. Every support tier below reflects verified architecture and official vendor channels —
 never private browser APIs, profile-directory hacks, or security-control bypasses.
 
-## Release Binaries
+## Release Binaries & Official Extension Identity
+
+Official binaries and signed CRX3 packages are published exclusively via **GitHub Releases** (no
+external Chrome Web Store or third-party package registry publishing until verified fleet rollout):
+
+- **Permanent deterministic Chrome CRX3 Extension ID:** `ncglmljpkcjkpdcbhnhdajcbagigoble`
+- **Public X.509 `SubjectPublicKeyInfo` (SPKI) DER SHA-256:**
+  `d26bcb9fa29af3217d7309210686e1b476a2a82bd4e151910773018e9a465a0a`
 
 | Target Triple | Platform | Verification |
 |---|---|---|
@@ -47,8 +54,10 @@ Operational notes for Tier 2 channels:
   ephemeral temporary profiles and `chromiumSandbox: true` enforced.
 - **Channel identification:** Browser extensions can inspect only the browser brand
   (`Google Chrome`, `Chromium`, `Brave`, `Microsoft Edge`) via `navigator.userAgentData.brands`.
-  The local `oxi-browser-use` daemon distinguishes `chrome-beta`, `chrome`, `chrome-dev`, and
-  `chrome-canary` from the host process context and Native Messaging registration.
+  The local `oxi-browser-use` native bridge resolves `chrome-beta`, `chrome`, `chrome-dev`,
+  `chrome-canary`, and `chrome-for-testing` automatically by inspecting the parent browser process
+  (through wrapper shells where needed) with profile-directory fallback, while preserving explicit
+  brand reports such as `edge` and `brave`.
 - **Profile disambiguation:** If multiple installations share the same profile key (for example,
   two Chrome Beta profiles both presenting the same profile key), the daemon qualifies targets as
   `profile#install_id` so commands never attach to the wrong profile.
@@ -67,7 +76,7 @@ Operational notes for Tier 2 channels:
 | Capability | Requirement | Enforcement Point |
 |---|---|---|
 | Tab-scoped CDP relay | MV3 `chrome.debugger` v1.3, flat child sessions only | `packages/extension/src/restore.ts`, `crates/oxi-browser-use/src/cdp_relay.rs` |
-| Isolated tab ownership | `chrome.tabGroups` + `chrome.storage.session` proof | `packages/extension/src/groups.ts` |
+| Isolated tab ownership & owner-tab guardrails | `chrome.tabGroups` + `chrome.storage.session` proof (`isolated_group` default; detach-only `owner_borrowed` for explicitly authorized/shared user tabs) | `packages/extension/src/groups.ts` |
 | Policy schema delivery | `chrome.storage.managed` + `managed_schema.json` | `packages/extension/src/policy.ts` |
 | Native transport | Stdio length-prefixed Native Messaging (500 KiB outbound chunking / 32 MiB inbound drain) | `crates/oxi-browser-use/src/native_bridge.rs` |
 | Explicit human handoff | Isolated-world closed Shadow DOM card (CSP & Trusted Types safe) + OS notifications | `packages/extension/src/handoff.ts` |

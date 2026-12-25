@@ -4,6 +4,6 @@
   "path": "/usr/local/bin/oxi-browser-use",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://REPLACE_WITH_32_CHAR_EXTENSION_ID/"
+    "chrome-extension://ncglmljpkcjkpdcbhnhdajcbagigoble/"
   ]
 }
