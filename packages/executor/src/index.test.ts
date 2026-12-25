@@ -167,6 +167,136 @@ describe("executor security boundary & realpath jail", () => {
     ).not.toThrow();
   });
 
+  test("gates loopback-only remote debugging behind explicit allowLoopbackRemoteDebugging opt-in", () => {
+    const validLoopbackCombos: readonly (readonly string[])[] = [
+      ["--headless=new", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port=0", "--remote-debugging-address=::1"],
+      ["--remote-debugging-port", "0", "--remote-debugging-address", "127.0.0.1"],
+      ["--remote-debugging-port", "0", "--remote-debugging-address", "::1"],
+      ["--remote-debugging-port=0", "--remote-debugging-address", "127.0.0.1"],
+      ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"],
+      ["--REMOTE-DEBUGGING-PORT=0", "--REMOTE-DEBUGGING-ADDRESS=127.0.0.1"],
+    ];
+
+    // Fail-closed by default (omitted or explicit false).
+    for (const args of validLoopbackCombos) {
+      expect(() => assertSandboxedChromiumLaunch({ chromiumSandbox: true, args })).toThrow(
+        /forbidden Chromium argument/,
+      );
+      expect(() =>
+        assertSandboxedChromiumLaunch({
+          chromiumSandbox: true,
+          args,
+          allowLoopbackRemoteDebugging: false,
+        }),
+      ).toThrow(/forbidden Chromium argument/);
+    }
+
+    // Permitted when explicitly opted in with strict ephemeral port 0 + loopback address.
+    for (const args of validLoopbackCombos) {
+      expect(() =>
+        assertSandboxedChromiumLaunch({
+          chromiumSandbox: true,
+          args,
+          allowLoopbackRemoteDebugging: true,
+        }),
+      ).not.toThrow();
+    }
+    expect(() =>
+      assertSandboxedChromiumLaunch({
+        chromiumSandbox: true,
+        args: ["--headless=new"],
+        allowLoopbackRemoteDebugging: true,
+      }),
+    ).not.toThrow();
+
+    // Still rejects non-zero/malformed ports, missing/non-loopback addresses, duplicates,
+    // sandbox downgrades, and --user-data-dir even when opted in.
+    const rejectedEvenWithOptIn: readonly (readonly string[])[] = [
+      ["--remote-debugging-port=9222", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port", "9222", "--remote-debugging-address", "127.0.0.1"],
+      ["--remote-debugging-port=00", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port=-0", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port=", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port"],
+      ["--remote-debugging-port=0 ", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port", " 0", "--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-port=0"],
+      ["--remote-debugging-port", "0"],
+      ["--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-address=::1"],
+      ["--remote-debugging-port=0", "--remote-debugging-address"],
+      ["--remote-debugging-port=0", "--remote-debugging-address="],
+      ["--remote-debugging-port=0", "--remote-debugging-address=0.0.0.0"],
+      ["--remote-debugging-port", "0", "--remote-debugging-address", "0.0.0.0"],
+      ["--remote-debugging-port=0", "--remote-debugging-address=198.51.100.10"],
+      ["--remote-debugging-port=0", "--remote-debugging-address=::"],
+      ["--remote-debugging-port=0", "--remote-debugging-address=localhost"],
+      ["--remote-debugging-port=0", "--remote-debugging-address=[::1]"],
+      ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1 "],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-port=9222",
+        "--remote-debugging-address=127.0.0.1",
+      ],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+      ],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-address=0.0.0.0",
+      ],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-address=::1",
+      ],
+      ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-sandbox"],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--disable-gpu-sandbox",
+      ],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--disable-features=SitePerProcess",
+      ],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--user-data-dir=/tmp/profile",
+      ],
+      [
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--user-data-dir",
+        "/tmp/profile",
+      ],
+    ];
+    for (const args of rejectedEvenWithOptIn) {
+      expect(() =>
+        assertSandboxedChromiumLaunch({
+          chromiumSandbox: true,
+          args,
+          allowLoopbackRemoteDebugging: true,
+        }),
+      ).toThrow(/security invariant violated/);
+    }
+
+    expect(() =>
+      assertSandboxedChromiumLaunch({
+        chromiumSandbox: false,
+        args: ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"],
+        allowLoopbackRemoteDebugging: true,
+      }),
+    ).toThrow(/chromiumSandbox/);
+  });
+
   test("writeFileNoFollow creates 0600 files and rejects leaf symlinks", () => {
     const root = mkdtempSync(join(tmpdir(), "oxi-bu-nofollow-"));
     const outside = mkdtempSync(join(tmpdir(), "oxi-bu-nofollow-out-"));
