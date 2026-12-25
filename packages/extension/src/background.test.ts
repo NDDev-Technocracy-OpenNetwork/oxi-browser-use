@@ -1460,7 +1460,8 @@ describe("task-scoped owner-borrowed tabs", () => {
       { method: "Fetch.authRequired", params: { requestId: "same-auth" } },
     ]);
 
-    // 4. Fetch.continueRequest refuses off-origin and protected URL rewrites, allowing plain/same-origin.
+    // 4. Fetch.continueRequest refuses EVERY non-null `url` override on borrowed tabs (including
+    //    same-origin rewrites), while allowing plain `Fetch.continueRequest({ requestId })` / `url: null`.
     const cont = (params: JsonObject) =>
       cdp(chrome, {
         session_id: "fetch-scope-1",
@@ -1469,24 +1470,35 @@ describe("task-scoped owner-borrowed tabs", () => {
         params,
       });
     expect((await cont({ requestId: "same-xhr" })).error).toBeUndefined();
-    expect(
-      (await cont({ requestId: "same-xhr", url: "https://app.example/api/orders?v=2" })).error,
-    ).toBeUndefined();
-    expect(
-      (await cont({ requestId: "same-xhr", url: "https://other.example/exfil" })).error,
-    ).toMatchObject({
-      code: "unauthorized_caller",
-      message: "request outside allowed origin",
-    });
-    expect(
-      (await cont({ requestId: "same-xhr", url: "https://secret.app.example/exfil" })).error,
-    ).toMatchObject({
-      code: "unauthorized_caller",
-      message: "request outside allowed origin",
-    });
+    expect((await cont({ requestId: "same-xhr", url: null })).error).toBeUndefined();
+    for (const badUrl of [
+      "https://app.example/api/orders?v=2",
+      "https://other.example/exfil",
+      "https://secret.app.example/exfil",
+      "",
+      123,
+    ]) {
+      expect((await cont({ requestId: "same-xhr", url: badUrl })).error).toMatchObject({
+        code: "unauthorized_caller",
+        message: "Fetch.continueRequest url override is disabled on borrowed owner tabs",
+      });
+    }
     expect(
       (await cont({ requestId: "same-xhr", url: "https://bank.example/vault" })).error?.code,
     ).toBe("protected_domain");
+
+    // Ordinary agent-owned sessions retain Fetch.continueRequest `url` overrides.
+    const { tabId: agentTab } = await openSession(chrome, "agent-fetch-cont");
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "agent-fetch-cont",
+          tab_id: agentTab,
+          method: "Fetch.continueRequest",
+          params: { requestId: "agent-xhr", url: "https://app.example/api/orders?v=2" },
+        })
+      ).error,
+    ).toBeUndefined();
   });
 
   test("fails closed on same-site cross-origin subframes on borrowed tabs while preserving cross-site iframes", async () => {
@@ -1577,7 +1589,7 @@ describe("task-scoped owner-borrowed tabs", () => {
     });
   });
 
-  test("rejects loading or off-origin pendingUrl owner tabs on owner_tab_attach", async () => {
+  test("rejects loading or any non-empty pendingUrl owner tabs on owner_tab_attach", async () => {
     const { chrome } = await start();
     await popup(chrome, "popup.allowOwnerTabs", true);
     const loadingTab = chrome.openUserTab("https://app.example/orders");
@@ -1594,6 +1606,15 @@ describe("task-scoped owner-borrowed tabs", () => {
     }
     const deniedPending = await attachOwnerTab(chrome, { session_id: "inflight-2" });
     expect((deniedPending.reply.error as WireError | undefined)?.code).toBe("target_not_found");
+
+    // Same-origin pendingUrl is also rejected fail-closed.
+    if (entry !== undefined) {
+      entry.pendingUrl = "https://app.example/orders/redirect";
+    }
+    const deniedSameOriginPending = await attachOwnerTab(chrome, { session_id: "inflight-2b" });
+    expect((deniedSameOriginPending.reply.error as WireError | undefined)?.code).toBe(
+      "target_not_found",
+    );
 
     if (entry !== undefined) {
       delete entry.pendingUrl;
@@ -1744,6 +1765,84 @@ describe("task-scoped owner-borrowed tabs", () => {
     const entry = (auditAfter?.entries as JsonObject[] | undefined)?.[0];
     expect(typeof entry?.detached_at).toBe("number");
     expect(entry?.reason).toBe("normal");
+  });
+
+  test("refuses caller-spoofed reason='tab_closed' strict-detach bypass on open tabs while genuine tabs.onRemoved skips strict isolate", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/dashboard");
+    const { proof } = await attachOwnerTab(chrome, { session_id: "spoof-1" });
+    await cdp(chrome, { session_id: "spoof-1", tab_id: appTab, method: "Page.enable" });
+
+    // 1. Caller sends owner_tab_detach with reason: "tab_closed" while debugger.detach fails:
+    //    MUST still enforce strict isolation, fail with cleanup_unconfirmed, and keep audit open.
+    const realDetach = chrome.api.debugger.detach;
+    chrome.api.debugger.detach = async () => {
+      throw new Error("Chrome debugger detach IPC failure");
+    };
+    await host(chrome, {
+      type: "owner_tab_detach",
+      lease_id: "lease-spoof-1",
+      ...proof,
+      reason: "tab_closed",
+    });
+    const failedReply = chrome.port.ofType("owner_tab_detached").at(-1);
+    expect((failedReply?.error as WireError | undefined)?.code).toBe("cleanup_unconfirmed");
+    expect(chrome.attached.has(appTab)).toBe(true);
+    await host(chrome, { type: "owner_tab_audit_query", request_id: "spoof-audit-pending" });
+    expect(chrome.port.ofType("owner_tab_audit_result").at(-1)?.entries).toMatchObject([
+      { lease_id: "lease-spoof-1", detached_at: null, reason: "active" },
+    ]);
+
+    // 2. Once debugger.detach succeeds, retrying reason: "tab_closed" on the still-open tab
+    //    reports tab_preserved: true and sanitizes reason to "caller_requested".
+    chrome.api.debugger.detach = realDetach;
+    await host(chrome, {
+      type: "owner_tab_detach",
+      lease_id: "lease-spoof-1",
+      ...proof,
+      reason: "tab_closed",
+    });
+    const okReply = chrome.port.ofType("owner_tab_detached").at(-1);
+    expect(okReply?.error).toBeUndefined();
+    expect(okReply).toMatchObject({
+      lease_id: "lease-spoof-1",
+      tab_id: appTab,
+      tab_preserved: true,
+      reason: "caller_requested",
+    });
+    expect(chrome.attached.has(appTab)).toBe(false);
+    await host(chrome, { type: "owner_tab_audit_query", request_id: "spoof-audit-done" });
+    expect(chrome.port.ofType("owner_tab_audit_result").at(-1)?.entries).toMatchObject([
+      { lease_id: "lease-spoof-1", reason: "caller_requested" },
+    ]);
+
+    // 3. Genuine tabs.onRemoved on a borrowed tab skips strict isolation cleanly even if
+    //    chrome.debugger.detach hangs, recording reason: "tab_closed" and tab_preserved: false.
+    await attachOwnerTab(chrome, { session_id: "real-close-1" });
+    await cdp(chrome, { session_id: "real-close-1", tab_id: appTab, method: "Page.enable" });
+    chrome.api.debugger.detach = () => new Promise(() => undefined);
+    await chrome.api.tabs.remove([appTab]);
+    await settle();
+    const closedReply = chrome.port.ofType("owner_tab_detached").at(-1);
+    expect(closedReply?.error).toBeUndefined();
+    expect(closedReply).toMatchObject({
+      lease_id: "lease-real-close-1",
+      tab_id: appTab,
+      tab_preserved: false,
+      reason: "tab_closed",
+    });
+    await host(chrome, { type: "owner_tab_audit_query", request_id: "real-close-audit" });
+    const closedAuditEntry = (
+      chrome.port.ofType("owner_tab_audit_result").at(-1)?.entries as JsonObject[] | undefined
+    )?.[0];
+    expect(typeof closedAuditEntry?.detached_at).toBe("number");
+    expect(closedAuditEntry).toMatchObject({
+      lease_id: "lease-real-close-1",
+      reason: "tab_closed",
+    });
+
+    chrome.api.debugger.detach = realDetach;
   });
 });
 

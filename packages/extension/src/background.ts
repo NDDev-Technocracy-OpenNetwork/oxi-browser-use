@@ -50,7 +50,7 @@ import {
   PartAssembler,
   parseHostMessage,
 } from "./protocol.ts";
-import { DebuggerSupervisor, withTimeout } from "./restore.ts";
+import { DebuggerSupervisor, isAlreadyDetachedError, withTimeout } from "./restore.ts";
 
 export { NATIVE_HOST_NAME } from "./contract.generated.ts";
 export {
@@ -234,10 +234,15 @@ export class ExtensionController {
     this.borrowed = new OwnerBorrowedRegistry(api, {
       strictIsolate: (tabId) => this.isolateBorrowedStrict(tabId),
       onDetached: async (lease, reason, tabPreserved) => {
-        await Promise.allSettled([
-          this.supervisor.isolate(lease.tabId),
-          this.handoffs.clear(lease.tabId),
-        ]);
+        if (tabPreserved) {
+          await Promise.allSettled([
+            this.supervisor.isolate(lease.tabId),
+            this.handoffs.clear(lease.tabId),
+          ]);
+        } else {
+          this.supervisor.isolate(lease.tabId).catch(logFailure);
+          await this.handoffs.clear(lease.tabId).catch(logFailure);
+        }
         this.forgetTab(lease.tabId);
         this.send({
           type: "owner_tab_detached",
@@ -324,7 +329,7 @@ export class ExtensionController {
           await this.clearCleanupRetryAlarm();
         }
         await this.personal.tabRemoved(tabId);
-        await this.borrowed.detachByTab(tabId, "tab_closed");
+        await this.borrowed.detachByTab(tabId, "tab_closed", true);
         this.finishUpdateWhenIdle();
         this.broadcast();
       });
@@ -1031,7 +1036,10 @@ export class ExtensionController {
   }
 
   private async detachOwnerTab(request: OwnerTabDetachRequest): Promise<void> {
-    const detached = await this.borrowed.detach(request.leaseId, request.reason, request.proof);
+    // Never let an untrusted caller spoof internal tab-closure semantics or audit logs.
+    const reason =
+      request.reason.trim().toLowerCase() === "tab_closed" ? "caller_requested" : request.reason;
+    const detached = await this.borrowed.detach(request.leaseId, reason, request.proof);
     if (detached === undefined) {
       // Already detached (e.g. by owner or expiry): confirm detach-only without failing.
       this.send({
@@ -1040,7 +1048,7 @@ export class ExtensionController {
         session_id: request.proof.sessionId,
         tab_id: 0,
         tab_preserved: true,
-        reason: request.reason,
+        reason,
       });
     }
   }
@@ -1140,15 +1148,13 @@ export class ExtensionController {
     if (
       borrowedLease !== undefined &&
       method === "Fetch.continueRequest" &&
-      typeof params.url === "string" &&
-      !matchesOwnerTabUrl(
-        params.url,
-        borrowedLease.allowedOrigin,
-        undefined,
-        this.settings.protectedDomains,
-      )
+      params.url !== undefined &&
+      params.url !== null
     ) {
-      throw new ExtensionError("unauthorized_caller", "request outside allowed origin");
+      throw new ExtensionError(
+        "unauthorized_caller",
+        "Fetch.continueRequest url override is disabled on borrowed owner tabs",
+      );
     }
     if (cdpSessionId !== undefined) {
       const child = this.children.get(cdpSessionId);
@@ -1962,9 +1968,17 @@ export class ExtensionController {
       }
     }
     for (const lease of this.borrowed.activeLeases()) {
-      const tab = await this.call(this.api.tabs.get(lease.tabId)).catch(() => undefined);
-      if (tab === undefined) {
-        await this.borrowed.detach(lease.leaseId, "tab_closed").catch(logFailure);
+      let tab: ChromeTab | undefined;
+      let confirmedAbsent = false;
+      try {
+        tab = await this.call(this.api.tabs.get(lease.tabId));
+      } catch (error) {
+        confirmedAbsent = isAlreadyDetachedError(error);
+      }
+      if (confirmedAbsent) {
+        await this.borrowed.detachByTab(lease.tabId, "tab_closed", true).catch(logFailure);
+      } else if (tab === undefined) {
+        await this.borrowed.detach(lease.leaseId, "browser_unavailable").catch(logFailure);
       } else if (this.isHidden(tab.url ?? "")) {
         await this.borrowed.detach(lease.leaseId, "protected_domain").catch(logFailure);
       } else if (
