@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import type { RoutineConsentGrant } from "./contract.generated.ts";
 import {
+  type ActivePasswordFocusProbe,
   buildConsentHitTestExpression,
   type ConsentGateProbe,
   evaluateConsentGate,
   isTabSafePostHandoff,
   type LoginPageProbe,
+  NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
   NON_SECRET_LOGIN_PROBE_EXPRESSION,
   NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
   runAuthorizedLogin,
@@ -22,6 +24,7 @@ function baseRequest(overrides: Partial<SessionLoginRequest> = {}): SessionLogin
     requestId: "req-login-1",
     proof: { sessionId: "s1", generation: "gen-1", reclaimDigest: DIGEST },
     allowedOrigin: ORIGIN,
+    allowedAuthOrigins: [],
     loginUrl: `${ORIGIN}/login`,
     authenticatedUrlPrefix: "/dashboard",
     tabId: undefined,
@@ -40,6 +43,8 @@ function makeProbe(overrides: Partial<LoginPageProbe> = {}): LoginPageProbe {
     opaqueIframeCount: 0,
     visiblePassword: null,
     visibleUsername: null,
+    lockedAccountIdentifier: null,
+    lockedAccountConflict: false,
     submitButton: null,
     mfaDetected: false,
     consentGate: null,
@@ -63,6 +68,7 @@ describe("login probe security invariants", () => {
   test("probe and hit-test expressions never read cookies, storage, raw HTML, or password value", () => {
     const expressions = [
       NON_SECRET_LOGIN_PROBE_EXPRESSION,
+      NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
       NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
       buildConsentHitTestExpression(100, 200, "Continue"),
     ];
@@ -80,10 +86,15 @@ describe("login probe security invariants", () => {
         "getCookies",
         "getRequestPostData",
         "Runtime.getProperties",
+        "defaultValue",
       ]) {
         expect(expr).not.toContain(forbidden);
       }
     }
+    expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).not.toContain(".value");
+    expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).not.toContain('getAttribute("value")');
+    expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).toContain(":-webkit-autofill");
+    expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).toContain("activeElement");
     expect(NON_SECRET_LOGIN_PROBE_EXPRESSION).toContain(":-webkit-autofill");
     expect(NON_SECRET_LOGIN_PROBE_EXPRESSION).toContain("elementFromPoint");
     expect(buildConsentHitTestExpression(100, 200, "Continue")).toContain("elementFromPoint");
@@ -802,6 +813,521 @@ describe("runAuthorizedLogin state machine", () => {
     expect(report.handoff_reason).toBe("login_rejected");
     expect(chrome.attached.size).toBe(0);
   });
+
+  test("selects single saved credential via native Views popup sequence without reading password", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    let nowMs = 1_000;
+    let focused = false;
+    let popupIndex = -1; // -1 closed, 0 cred#1, 1 "Manage passwords..."
+    let committed = false;
+    const keySequence: string[] = [];
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        if (params.y === 120) {
+          focused = true;
+          popupIndex = -1;
+        } else if (params.y === 180 && committed) {
+          const tab = chrome.tabs.get(tabId);
+          if (tab !== undefined) {
+            tab.url = `${ORIGIN}/dashboard`;
+          }
+        }
+        return {};
+      }
+      if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+        const key = String(params.key ?? "");
+        keySequence.push(key);
+        if (key === "ArrowDown") {
+          popupIndex += 1;
+        } else if (key === "ArrowUp") {
+          popupIndex -= 1;
+        } else if (key === "Enter" && popupIndex === 0 && focused) {
+          committed = true;
+        } else if (key === "Escape") {
+          popupIndex = -1;
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        nowMs += 20;
+        const expr = String(params.expression ?? "");
+        const autofilled = committed || popupIndex === 0;
+        if (expr.includes("oxi-active-password-focus-probe")) {
+          const focusState: ActivePasswordFocusProbe = {
+            present: true,
+            focused,
+            autofilled,
+            readyState: "complete",
+          };
+          return { result: { value: focusState } };
+        }
+        const url = chrome.tabs.get(tabId)?.url ?? "";
+        if (url.includes("/dashboard")) {
+          return { result: { value: makeProbe() } };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+      ...deps,
+      now: () => nowMs,
+    });
+    expect(keySequence).toEqual(["ArrowDown", "ArrowDown", "ArrowUp", "Enter", "Escape"]);
+    expect(report.outcome).toBe("authenticated");
+    expect(report.autofill_used).toBe(true);
+    expect(report.final_path).toBe("/dashboard");
+    expect(chrome.attached.size).toBe(0);
+  });
+
+  test("fails closed with account_picker_required when native Views popup has >= 2 saved credentials", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    let nowMs = 1_000;
+    let focused = false;
+    let popupIndex = -1; // 0 cred#1, 1 cred#2, 2 manage
+    const keySequence: string[] = [];
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        if (params.y === 120) {
+          focused = true;
+        }
+        return {};
+      }
+      if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+        const key = String(params.key ?? "");
+        keySequence.push(key);
+        if (key === "ArrowDown") {
+          popupIndex += 1;
+        } else if (key === "Escape") {
+          popupIndex = -1;
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        nowMs += 20;
+        const autofilled = popupIndex === 0 || popupIndex === 1;
+        if (String(params.expression ?? "").includes("oxi-active-password-focus-probe")) {
+          return {
+            result: {
+              value: { present: true, focused, autofilled, readyState: "complete" },
+            },
+          };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+      ...deps,
+      now: () => nowMs,
+    });
+    expect(keySequence).toEqual(["ArrowDown", "ArrowDown", "Escape"]);
+    expect(report.outcome).toBe("owner_handoff_required");
+    expect(report.handoff_reason).toBe("account_picker_required");
+    expect(report.autofill_used).toBe(false);
+    const submitClicks = chrome.commands.filter(
+      (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.y === 180,
+    );
+    expect(submitClicks).toEqual([]);
+  });
+
+  test("fails closed with no_saved_credential and zero Enter when native Views popup has 0 credentials", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    let nowMs = 1_000;
+    let focused = false;
+    const keySequence: string[] = [];
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        if (params.y === 120) {
+          focused = true;
+        }
+        return {};
+      }
+      if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+        keySequence.push(String(params.key ?? ""));
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        nowMs += 20;
+        if (String(params.expression ?? "").includes("oxi-active-password-focus-probe")) {
+          return {
+            result: {
+              value: { present: true, focused, autofilled: false, readyState: "complete" },
+            },
+          };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: false, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+      ...deps,
+      now: () => nowMs,
+    });
+    expect(keySequence).toEqual(["ArrowDown", "Escape"]);
+    expect(report.outcome).toBe("owner_handoff_required");
+    expect(report.handoff_reason).toBe("no_saved_credential");
+    expect(report.autofill_used).toBe(false);
+  });
+
+  test("fails closed without repeated key events on focus loss at Step A, Step B, Step C, or Step D", async () => {
+    // Focus stolen immediately on click (Step A) -> ZERO key events!
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let nowMs = 1_000;
+      const keys: string[] = [];
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+          keys.push(String(params.key ?? ""));
+        }
+        if (method === "Runtime.evaluate") {
+          nowMs += 20;
+          if (String(params.expression ?? "").includes("oxi-active-password-focus-probe")) {
+            return {
+              result: {
+                value: { present: true, focused: false, autofilled: false, readyState: "complete" },
+              },
+            };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                submitButton: { x: 100, y: 180 },
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+        ...deps,
+        now: () => nowMs,
+      });
+      expect(keys).toEqual([]);
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("no_saved_credential");
+    }
+
+    // Focus lost after ArrowDown #1 (Step B) -> stops after 1 ArrowDown, zero Enter/ArrowUp
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let nowMs = 1_000;
+      const keys: string[] = [];
+      let focusCalls = 0;
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+          keys.push(String(params.key ?? ""));
+        }
+        if (method === "Runtime.evaluate") {
+          nowMs += 20;
+          if (String(params.expression ?? "").includes("oxi-active-password-focus-probe")) {
+            focusCalls += 1;
+            return {
+              result: {
+                value: {
+                  present: true,
+                  focused: focusCalls === 1,
+                  autofilled: false,
+                  readyState: "complete",
+                },
+              },
+            };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                submitButton: { x: 100, y: 180 },
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+        ...deps,
+        now: () => nowMs,
+      });
+      expect(keys).toEqual(["ArrowDown"]);
+      expect(report.handoff_reason).toBe("no_saved_credential");
+    }
+
+    // Step D ArrowUp returns autofilled=false (uncertain popup) -> sends Escape, NEVER Enter!
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let nowMs = 1_000;
+      const keys: string[] = [];
+      let focusCalls = 0;
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+          keys.push(String(params.key ?? ""));
+        }
+        if (method === "Runtime.evaluate") {
+          nowMs += 20;
+          if (String(params.expression ?? "").includes("oxi-active-password-focus-probe")) {
+            focusCalls += 1;
+            // 1: after click (false), 2: after ArrowDown#1 (true), 3: after ArrowDown#2 (false), 4: after ArrowUp (false -> uncertain!)
+            return {
+              result: {
+                value: {
+                  present: true,
+                  focused: true,
+                  autofilled: focusCalls === 2,
+                  readyState: "complete",
+                },
+              },
+            };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                submitButton: { x: 100, y: 180 },
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+        ...deps,
+        now: () => nowMs,
+      });
+      expect(keys).toEqual(["ArrowDown", "ArrowDown", "ArrowUp", "Escape"]);
+      expect(report.handoff_reason).toBe("account_picker_required");
+    }
+  });
+
+  test("fails closed with user_presence_or_mfa_required when OS presence cancels autofill after Enter+Escape", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    let nowMs = 1_000;
+    let popupIndex = -1;
+    const keys: string[] = [];
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchKeyEvent" && params.type === "rawKeyDown") {
+        const key = String(params.key ?? "");
+        keys.push(key);
+        if (key === "ArrowDown") {
+          popupIndex += 1;
+        } else if (key === "ArrowUp") {
+          popupIndex -= 1;
+        } else if (key === "Enter" || key === "Escape") {
+          // Simulate OS biometric/keyring cancellation: Enter does NOT commit autofill.
+          popupIndex = -1;
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        nowMs += 20;
+        if (String(params.expression ?? "").includes("oxi-active-password-focus-probe")) {
+          return {
+            result: {
+              value: {
+                present: true,
+                focused: true,
+                autofilled: popupIndex === 0,
+                readyState: "complete",
+              },
+            },
+          };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: false, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, {
+      ...deps,
+      now: () => nowMs,
+    });
+    expect(keys).toEqual(["ArrowDown", "ArrowDown", "ArrowUp", "Enter", "Escape"]);
+    expect(report.outcome).toBe("owner_handoff_required");
+    expect(report.handoff_reason).toBe("user_presence_or_mfa_required");
+    expect(report.autofill_used).toBe(false);
+    expect(
+      chrome.commands.some(
+        (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.y === 180,
+      ),
+    ).toBe(false);
+  });
+
+  test("fails closed with account_picker_required on lockedAccountIdentifier mismatch or conflict before clicking", async () => {
+    for (const override of [
+      { lockedAccountIdentifier: "synth-alice@corp.example", lockedAccountConflict: false },
+      { lockedAccountIdentifier: "synth-bob@corp.example", lockedAccountConflict: true },
+    ]) {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate"
+          ? {
+              result: {
+                value: makeProbe({
+                  anyPasswordInputCount: 1,
+                  visiblePassword: { autofilled: false, x: 100, y: 120 },
+                  submitButton: { x: 100, y: 180 },
+                  ...override,
+                }),
+              },
+            }
+          : {};
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({ accountHint: "synth-bob@corp.example" }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("account_picker_required");
+      expect(report.autofill_used).toBe(false);
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchMouseEvent")).toBe(false);
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchKeyEvent")).toBe(false);
+    }
+  });
+
+  test("permits bounded allowed_auth_origins cross-origin reauth and rejects unlisted third-party redirect", async () => {
+    const idpOrigin = "https://accounts.example";
+    // 1. Valid app -> idp -> app cross-origin reauth
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      const origUpdate = chrome.api.tabs.update;
+      chrome.api.tabs.update = async (id, opts) => {
+        await origUpdate(id, { ...opts, url: `${idpOrigin}/reauth` });
+      };
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          const tab = chrome.tabs.get(tabId);
+          if (tab !== undefined) {
+            tab.url = `${ORIGIN}/dashboard`;
+          }
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const url = chrome.tabs.get(tabId)?.url ?? "";
+          if (url.startsWith(`${ORIGIN}/dashboard`)) {
+            return { result: { value: makeProbe() } };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: true, x: 100, y: 120 },
+                lockedAccountIdentifier: "synth-bob@corp.example",
+                submitButton: { x: 100, y: 180 },
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          allowedAuthOrigins: [idpOrigin],
+          accountHint: "synth-bob@corp.example",
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report.outcome).toBe("authenticated");
+      expect(report.final_origin).toBe(ORIGIN);
+      expect(report.final_path).toBe("/dashboard");
+      expect(report.autofill_used).toBe(true);
+    }
+
+    // 2. Unlisted 3rd-party redirect fails closed with wrong_origin even when allowedAuthOrigins is set
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      const origUpdate = chrome.api.tabs.update;
+      chrome.api.tabs.update = async (id, opts) => {
+        await origUpdate(id, { ...opts, url: "https://unlisted-third-party.example/phish" });
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({ allowedAuthOrigins: [idpOrigin] }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("wrong_origin");
+    }
+
+    // 3. RoutineConsentGrant bound to idpOrigin works ONLY on idpOrigin, never bleeds to ORIGIN
+    const idpGate: ConsentGateProbe = {
+      isModal: true,
+      containerText: "Keep this browser session active",
+      buttons: [{ label: "Continue", x: 100, y: 200 }],
+    };
+    const idpGrant = consentGrant({ origin: idpOrigin });
+    expect(evaluateConsentGate(idpGate, idpOrigin, ORIGIN, [idpGrant], [idpOrigin]).action).toBe(
+      "click",
+    );
+    expect(evaluateConsentGate(idpGate, ORIGIN, ORIGIN, [idpGrant], [idpOrigin]).action).toBe(
+      "handoff_material",
+    );
+  });
 });
 
 describe("isTabSafePostHandoff", () => {
@@ -1265,5 +1791,286 @@ describe("non-secret DOM probe expressions", () => {
       isModal: false,
       buttons: [{ label: "Approve", x: 80, y: 56 }],
     });
+  });
+
+  test("extracts non-secret lockedAccountIdentifier from [data-identifier] and hidden username while rejecting secret patterns", () => {
+    const defaultView = {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    };
+    const ownerDocument = { defaultView };
+    const chip = {
+      nodeType: 1,
+      tagName: "DIV",
+      ownerDocument,
+      getAttribute: (name: string) =>
+        name === "data-identifier" ? "synth-bob@corp.example" : null,
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 200, height: 24 }),
+    };
+    const hiddenUser = {
+      tagName: "INPUT",
+      type: "hidden",
+      value: "synth-bob@corp.example",
+      form: null,
+      ownerDocument,
+      getAttribute: (name: string) =>
+        name === "name" ? "Email" : name === "type" ? "hidden" : null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
+      matches: () => false,
+      closest: () => null,
+    };
+    const pw = {
+      tagName: "INPUT",
+      type: "password",
+      value: "NeverReadSecret!1",
+      form: null,
+      ownerDocument,
+      getAttribute: (name: string) => (name === "type" ? "password" : null),
+      getBoundingClientRect: () => ({ left: 10, top: 60, width: 200, height: 30 }),
+      matches: () => false,
+      closest: () => null,
+    };
+    const doc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/reauth` },
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === "[data-identifier], [data-email]") return [chip];
+        if (sel === "input") return [hiddenUser, pw];
+        return [];
+      },
+    };
+    const probe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, doc);
+    expect(probe.lockedAccountIdentifier).toBe("synth-bob@corp.example");
+    expect(probe.lockedAccountConflict).toBe(false);
+    expect(probe.visibleUsername).toBeNull();
+    expect(JSON.stringify(probe)).not.toContain("NeverReadSecret!1");
+
+    // Secret-like attribute value in [data-identifier] MUST be dropped!
+    const secretChip = {
+      ...chip,
+      getAttribute: (name: string) => (name === "data-identifier" ? "sk-secret12345" : null),
+    };
+    const secretDoc = {
+      ...doc,
+      querySelectorAll: (sel: string) =>
+        sel === "[data-identifier], [data-email]" ? [secretChip] : sel === "input" ? [pw] : [],
+    };
+    const secretProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, secretDoc);
+    expect(secretProbe.lockedAccountIdentifier).toBeNull();
+    expect(JSON.stringify(secretProbe)).not.toContain("sk-secret12345");
+  });
+
+  test("selects localized EN/RU/KK submit buttons (#passwordNext / role=button) while excluding decoys and occluded buttons", () => {
+    const forgotRu = makeMockHitEl("BUTTON", {
+      text: "Забыли пароль?",
+      attrs: { type: "button" },
+      rect: { left: 20, top: 120, width: 140, height: 32 },
+    });
+    const nextRu = makeMockHitEl("BUTTON", {
+      text: "Далее",
+      attrs: { type: "button" },
+      rect: { left: 200, top: 120, width: 100, height: 32 },
+    });
+    const pw = {
+      ...makeMockHitEl("INPUT", {
+        attrs: { type: "password", autocomplete: "current-password" },
+        rect: { left: 20, top: 60, width: 220, height: 30 },
+      }),
+      type: "password",
+      value: "NeverReadRu!1",
+      form: null as object | null,
+      matches: () => false,
+      closest: () => null,
+    };
+    const form = {
+      querySelectorAll: (sel: string) => (sel.includes("button") ? [forgotRu, nextRu] : []),
+    };
+    pw.form = form;
+
+    const ruDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/reauth` },
+      body: { innerText: "" },
+      elementFromPoint: (x: number) => (x >= 200 ? nextRu : forgotRu),
+      querySelector: (sel: string) => (sel === "form" ? form : null),
+      querySelectorAll: (sel: string) => {
+        if (sel === "input") return [pw];
+        if (sel === "#passwordNext button") return [nextRu];
+        return [];
+      },
+    };
+    const ruProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, ruDoc);
+    expect(ruProbe.submitButton).toEqual({ x: 250, y: 136 });
+
+    // Kazakh button "Келесі" alongside decoy "Құпия сөзді ұмыттыңыз ба?"
+    const decoyKk = makeMockHitEl("BUTTON", {
+      text: "Құпия сөзді ұмыттыңыз ба?",
+      attrs: { type: "button" },
+      rect: { left: 20, top: 120, width: 200, height: 32 },
+    });
+    const nextKk = makeMockHitEl("DIV", {
+      text: "Келесі",
+      attrs: { role: "button" },
+      rect: { left: 240, top: 120, width: 100, height: 32 },
+    });
+    const kkForm = {
+      querySelectorAll: (sel: string) => (sel.includes("button") ? [decoyKk, nextKk] : []),
+    };
+    const kkPw = { ...pw, form: kkForm };
+    const kkDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/reauth` },
+      body: { innerText: "" },
+      elementFromPoint: (x: number) => (x >= 240 ? nextKk : decoyKk),
+      querySelector: (sel: string) => (sel === "form" ? kkForm : null),
+      querySelectorAll: (sel: string) => (sel === "input" ? [kkPw] : []),
+    };
+    const kkProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, kkDoc);
+    expect(kkProbe.submitButton).toEqual({ x: 290, y: 136 });
+
+    // Occluded submit button (transparent overlay) -> rejected by deepHitTest
+    const cover = makeMockHitEl("DIV", { opacity: "0" });
+    const occludedDoc = { ...ruDoc, elementFromPoint: () => cover };
+    const occludedProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, occludedDoc);
+    expect(occludedProbe.submitButton).toBeNull();
+  });
+
+  test("detects localized RU/KK MFA, CAPTCHA, and rejection cues and ignores modal login dialogs as modalConsent", () => {
+    for (const mfaPhrase of [
+      "Двухэтапная аутентификация",
+      "Введите код подтверждения",
+      "Используйте ключ доступа",
+      "Подтвердите, что вы не робот",
+      "Екі факторлы аутентификация",
+      "Растау коды",
+    ]) {
+      const heading = makeMockHitEl("H1", { text: mfaPhrase });
+      const doc = {
+        readyState: "complete",
+        location: { origin: ORIGIN, href: `${ORIGIN}/mfa` },
+        body: { innerText: mfaPhrase },
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel.includes("h1") ? [heading] : []),
+      };
+      const probe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, doc);
+      expect(probe.mfaDetected).toBe(true);
+    }
+
+    for (const rejectPhrase of ["Неверный пароль. Повторите попытку", "Қате құпия сөз"]) {
+      const alertEl = makeMockHitEl("P", { text: rejectPhrase, attrs: { role: "alert" } });
+      const doc = {
+        readyState: "complete",
+        location: { origin: ORIGIN, href: `${ORIGIN}/login` },
+        body: { innerText: rejectPhrase },
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel.includes('[role="alert"]') ? [alertEl] : []),
+      };
+      const probe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, doc);
+      expect(probe.loginRejected).toBe(true);
+    }
+
+    // Modal login dialog containing a visible password input MUST NOT become modalConsent!
+    const submitBtn = makeMockHitEl("BUTTON", { text: "Войти" });
+    const modalPw = {
+      ...makeMockHitEl("INPUT", { attrs: { type: "password" } }),
+      type: "password",
+      value: "NeverReadModal!1",
+      form: null,
+      matches: () => false,
+      closest: () => null,
+    };
+    const loginDialog = {
+      ...makeMockHitEl("DIV", {
+        text: "Вход в аккаунт Войти",
+        attrs: { role: "dialog" },
+      }),
+      contains: (node: unknown) => node === loginDialog || node === modalPw || node === submitBtn,
+      querySelectorAll: (sel: string) =>
+        sel === "input" ? [modalPw] : sel.includes("button") ? [submitBtn] : [],
+    };
+    const modalDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/login` },
+      body: { innerText: "" },
+      elementFromPoint: () => submitBtn,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === "input") return [modalPw];
+        if (sel.includes('[role="dialog"]')) return [loginDialog];
+        return [];
+      },
+    };
+    const modalProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, modalDoc);
+    expect(modalProbe.anyPasswordInputCount).toBe(1);
+    expect(modalProbe.consentGate).toBeNull();
+    expect(JSON.stringify(modalProbe)).not.toContain("NeverReadModal!1");
+  });
+
+  test("NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION verifies deepActiveElement across shadow DOM without reading value", () => {
+    const defaultView = {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    };
+    const ownerDocument = { defaultView };
+    let valueGetterTouched = false;
+    const shadowPw = {
+      nodeType: 1,
+      tagName: "INPUT",
+      type: "password",
+      ownerDocument,
+      get value(): string {
+        valueGetterTouched = true;
+        return "MustNeverRead!";
+      },
+      getAttribute: (name: string) => (name === "type" ? "password" : null),
+      getBoundingClientRect: () => ({ left: 20, top: 40, width: 200, height: 32 }),
+      matches: (sel: string) => sel === ":-webkit-autofill",
+    };
+    const otherInput = {
+      nodeType: 1,
+      tagName: "INPUT",
+      type: "text",
+      ownerDocument,
+      getAttribute: (name: string) => (name === "type" ? "text" : null),
+      getBoundingClientRect: () => ({ left: 20, top: 100, width: 200, height: 32 }),
+      matches: () => false,
+    };
+    const shadowRoot = {
+      activeElement: shadowPw as object,
+      querySelectorAll: (sel: string) => (sel === "input" ? [shadowPw] : []),
+    };
+    const host = {
+      nodeType: 1,
+      tagName: "DIV",
+      ownerDocument,
+      shadowRoot,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 200 }),
+    };
+    const doc = {
+      readyState: "complete",
+      activeElement: host as object,
+      querySelectorAll: (sel: string) => (sel === "*" ? [host] : []),
+    };
+
+    const focusedRes = runProbeExpression(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION, doc);
+    expect(focusedRes).toEqual({
+      present: true,
+      focused: true,
+      autofilled: true,
+      readyState: "complete",
+    });
+    expect(valueGetterTouched).toBe(false);
+
+    // Focus stolen to another element -> focused: false
+    doc.activeElement = otherInput;
+    const stolenRes = runProbeExpression(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION, doc);
+    expect(stolenRes).toEqual({
+      present: true,
+      focused: false,
+      autofilled: true,
+      readyState: "complete",
+    });
+    expect(valueGetterTouched).toBe(false);
   });
 });

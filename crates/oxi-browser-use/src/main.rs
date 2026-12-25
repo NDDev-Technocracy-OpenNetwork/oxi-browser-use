@@ -302,7 +302,10 @@ enum SessionCommand {
         /// Exact canonical allowed web origin (`http://` or `https://`).
         #[arg(long)]
         origin: String,
-        /// Login entry URL sharing `--origin`.
+        /// Optional explicit canonical intermediate auth origin (may be repeated, max 4).
+        #[arg(long = "allowed-auth-origin", value_name = "ORIGIN")]
+        allowed_auth_origins: Vec<String>,
+        /// Login entry URL sharing `--origin` or an explicit `--allowed-auth-origin`.
         #[arg(long)]
         login_url: String,
         /// Expected post-auth URL path (`/path...`) or full URL sharing `--origin`.
@@ -862,6 +865,7 @@ async fn run_session(
             digest,
             target,
             origin,
+            allowed_auth_origins,
             login_url,
             authenticated_prefix,
             purpose,
@@ -887,6 +891,7 @@ async fn run_session(
                     session_id,
                     recovery_digest: digest,
                     allowed_origin: origin,
+                    allowed_auth_origins,
                     login_url,
                     authenticated_url_prefix: authenticated_prefix,
                     tab_id,

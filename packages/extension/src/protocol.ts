@@ -7,7 +7,7 @@ import type {
   RoutineConsentGrant,
   TelemetryMode,
 } from "./contract.generated.ts";
-import { DEFAULT_LOGIN_TIMEOUT_MS } from "./contract.generated.ts";
+import { DEFAULT_LOGIN_TIMEOUT_MS, MAX_ALLOWED_AUTH_ORIGINS } from "./contract.generated.ts";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -130,6 +130,7 @@ export interface SessionLoginRequest {
   readonly requestId: string;
   readonly proof: OwnershipProof;
   readonly allowedOrigin: string;
+  readonly allowedAuthOrigins: readonly string[];
   readonly loginUrl: string;
   readonly authenticatedUrlPrefix: string;
   readonly tabId: number | undefined;
@@ -428,6 +429,18 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
       if (accountHint !== undefined && accountHint !== null && typeof accountHint !== "string") {
         throw malformed("account_hint");
       }
+      const rawAuthOrigins = raw.allowed_auth_origins;
+      const allowedAuthOrigins: string[] = [];
+      if (rawAuthOrigins !== undefined && rawAuthOrigins !== null) {
+        if (
+          !Array.isArray(rawAuthOrigins) ||
+          rawAuthOrigins.length > MAX_ALLOWED_AUTH_ORIGINS ||
+          !rawAuthOrigins.every((entry) => typeof entry === "string")
+        ) {
+          throw malformed("allowed_auth_origins");
+        }
+        allowedAuthOrigins.push(...rawAuthOrigins);
+      }
       const rawGrants = raw.allowed_routine_consents;
       const allowedRoutineConsents: RoutineConsentGrant[] = [];
       if (rawGrants !== undefined && rawGrants !== null) {
@@ -461,6 +474,7 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
           requestId: text(raw, "request_id"),
           proof: proof(raw),
           allowedOrigin: text(raw, "allowed_origin"),
+          allowedAuthOrigins,
           loginUrl: text(raw, "login_url"),
           authenticatedUrlPrefix: text(raw, "authenticated_url_prefix"),
           tabId: typeof tabId === "number" ? tabId : undefined,

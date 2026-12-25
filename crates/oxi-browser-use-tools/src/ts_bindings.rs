@@ -17,16 +17,17 @@ use oxi_browser_use_contract::{
     DiagnosticFinding, DoctorReport, EXECUTOR_PROTOCOL_VERSION, ExecutionAbortMessage,
     ExecutionErrorDetail, ExecutionRequestMessage, ExecutionResponse, ExecutionShutdownMessage,
     ExecutionStepRecord, ExecutionStepStatus, ExecutorControlMessage, ExecutorReadyMessage,
-    MAX_ACCOUNT_HINT_CHARS, MAX_CDP_WS_MESSAGE_BYTES, MAX_LOGIN_TIMEOUT_MS, MAX_NDJSON_LINE_BYTES,
-    MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_OWNER_TAB_LEASE_TTL_SECS, MAX_OWNER_TAB_PURPOSE_CHARS,
-    MAX_ROUTINE_CONSENT_GRANTS, MAX_ROUTINE_CONSENT_LABEL_CHARS, MAX_ROUTINE_CONSENT_PROMPT_CHARS,
-    MAX_SESSIONS_PER_PROFILE, MAX_TABS_PER_SESSION, MAX_UNIX_SOCKET_PATH_BYTES,
-    MIN_LOGIN_TIMEOUT_MS, NATIVE_FROM_EXTENSION_LIMIT, NATIVE_HOST_NAME, NATIVE_PART_BYTES,
-    OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request,
-    RetentionPolicy, RoutineConsentDecision, RoutineConsentGrant, Settings, TargetRef,
-    TargetStatus, TaskIdentity, TelemetryMode, WireCloseReason, WireError,
-    WireExtensionCleanupReport, WireExtensionMessage, WireHello, WireHostMessage,
-    WireOwnerHandoffState, WireTabEventKind, WireTabInfo, WireUpdateState,
+    MAX_ACCOUNT_HINT_CHARS, MAX_ALLOWED_AUTH_ORIGINS, MAX_CDP_WS_MESSAGE_BYTES,
+    MAX_LOGIN_TIMEOUT_MS, MAX_NDJSON_LINE_BYTES, MAX_OWNER_TAB_AUDIT_ENTRIES,
+    MAX_OWNER_TAB_LEASE_TTL_SECS, MAX_OWNER_TAB_PURPOSE_CHARS, MAX_ROUTINE_CONSENT_GRANTS,
+    MAX_ROUTINE_CONSENT_LABEL_CHARS, MAX_ROUTINE_CONSENT_PROMPT_CHARS, MAX_SESSIONS_PER_PROFILE,
+    MAX_TABS_PER_SESSION, MAX_UNIX_SOCKET_PATH_BYTES, MIN_LOGIN_TIMEOUT_MS,
+    NATIVE_FROM_EXTENSION_LIMIT, NATIVE_HOST_NAME, NATIVE_PART_BYTES, OwnerTabAuditEntry,
+    OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, RetentionPolicy,
+    RoutineConsentDecision, RoutineConsentGrant, Settings, TargetRef, TargetStatus, TaskIdentity,
+    TelemetryMode, WireCloseReason, WireError, WireExtensionCleanupReport, WireExtensionMessage,
+    WireHello, WireHostMessage, WireOwnerHandoffState, WireTabEventKind, WireTabInfo,
+    WireUpdateState,
 };
 use serde_json::Value;
 use ts_rs::{Config, TS};
@@ -134,6 +135,7 @@ pub fn render_ts_bindings() -> String {
          export const MIN_LOGIN_TIMEOUT_MS = {MIN_LOGIN_TIMEOUT_MS};\n\
          export const MAX_LOGIN_TIMEOUT_MS = {MAX_LOGIN_TIMEOUT_MS};\n\
          export const MAX_ACCOUNT_HINT_CHARS = {MAX_ACCOUNT_HINT_CHARS};\n\
+         export const MAX_ALLOWED_AUTH_ORIGINS = {MAX_ALLOWED_AUTH_ORIGINS};\n\
          export const MAX_ROUTINE_CONSENT_GRANTS = {MAX_ROUTINE_CONSENT_GRANTS};\n\
          export const MAX_ROUTINE_CONSENT_LABEL_CHARS = {MAX_ROUTINE_CONSENT_LABEL_CHARS};\n\
          export const MAX_ROUTINE_CONSENT_PROMPT_CHARS = {MAX_ROUTINE_CONSENT_PROMPT_CHARS};\n\
@@ -270,6 +272,7 @@ mod tests {
             "export const ALLOWED_STORAGE_METHODS =",
             "export const ALLOWED_TARGET_METHODS =",
             "export const LEAVE_PAGE_METHODS =",
+            "export const MAX_ALLOWED_AUTH_ORIGINS = 4;",
             "export const MAX_UNIX_SOCKET_PATH_BYTES = 100;",
             "export const MAX_CDP_WS_MESSAGE_BYTES = 33554432;",
             "export const NATIVE_FROM_EXTENSION_LIMIT = 33554432;",

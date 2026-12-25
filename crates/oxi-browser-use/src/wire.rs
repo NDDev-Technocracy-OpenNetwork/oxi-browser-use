@@ -382,6 +382,7 @@ mod tests {
             generation: "gen".into(),
             reclaim_digest: "a".repeat(64),
             allowed_origin: "https://app.example".into(),
+            allowed_auth_origins: vec!["https://accounts.example".into()],
             login_url: "https://app.example/login".into(),
             authenticated_url_prefix: "https://app.example/dashboard".into(),
             tab_id: Some(7),

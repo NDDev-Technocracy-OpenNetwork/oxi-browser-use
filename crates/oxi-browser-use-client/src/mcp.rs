@@ -242,6 +242,8 @@ struct SessionLoginArgs {
     session_id: String,
     recovery_digest: String,
     allowed_origin: String,
+    #[serde(default)]
+    allowed_auth_origins: Vec<String>,
     login_url: String,
     authenticated_url_prefix: String,
     #[serde(default)]
@@ -868,6 +870,7 @@ where
                     session_id: parsed.session_id,
                     recovery_digest: parsed.recovery_digest,
                     allowed_origin: parsed.allowed_origin,
+                    allowed_auth_origins: parsed.allowed_auth_origins,
                     login_url: parsed.login_url,
                     authenticated_url_prefix: parsed.authenticated_url_prefix,
                     tab_id: parsed.tab_id,
@@ -994,6 +997,11 @@ where
                         "session_id": { "type": "string", "minLength": 1 },
                         "recovery_digest": { "type": "string", "minLength": 64, "maxLength": 64 },
                         "allowed_origin": { "type": "string", "minLength": 1 },
+                        "allowed_auth_origins": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": { "type": "string", "minLength": 1 }
+                        },
                         "login_url": { "type": "string", "minLength": 1 },
                         "authenticated_url_prefix": { "type": "string", "minLength": 1 },
                         "tab_id": { "type": "integer", "minimum": 1 },
@@ -2142,6 +2150,47 @@ mod tests {
         assert_eq!(
             spoof["result"]["structuredContent"]["refusal"]["reason"],
             "mcp_caller_mismatch"
+        );
+
+        let cross_origin = server
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"session_login","arguments":{{"target":{{"device":"hub","browser":"chrome-beta","profile":"Default"}},"session_id":"sess-1","recovery_digest":"{}","allowed_origin":"https://app.example","allowed_auth_origins":["https://accounts.example"],"login_url":"https://accounts.example/reauth","authenticated_url_prefix":"/dashboard","purpose":"Cross-origin reauth"}}}}}}"#,
+                "a".repeat(64)
+            ))
+            .await
+            .expect("cross-origin session_login response");
+        assert_eq!(cross_origin["result"]["isError"], false);
+        assert_eq!(
+            cross_origin["result"]["structuredContent"]["outcome"],
+            "authenticated"
+        );
+
+        let too_many_hops = server
+            .handle_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"session_login","arguments":{{"target":{{"device":"hub","browser":"chrome-beta","profile":"Default"}},"session_id":"sess-1","recovery_digest":"{}","allowed_origin":"https://app.example","allowed_auth_origins":["https://a.example","https://b.example","https://c.example","https://d.example","https://e.example"],"login_url":"https://app.example/login","authenticated_url_prefix":"/dashboard","purpose":"Too many hops"}}}}}}"#,
+                "a".repeat(64)
+            ))
+            .await
+            .expect("too-many-hops session_login response");
+        assert_eq!(too_many_hops["result"]["isError"], true);
+        assert_eq!(
+            too_many_hops["result"]["structuredContent"]["refusal_code"],
+            "invalid_configuration"
+        );
+
+        let tools = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":14,"method":"tools/list"}"#)
+            .await
+            .expect("tools/list response");
+        let login_tool = tools["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == TOOL_SESSION_LOGIN)
+            .expect("session_login tool definition");
+        assert_eq!(
+            login_tool["inputSchema"]["properties"]["allowed_auth_origins"]["maxItems"],
+            4
         );
     }
 }

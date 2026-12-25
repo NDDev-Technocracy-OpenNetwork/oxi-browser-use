@@ -847,6 +847,14 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     expect(await profile.groups()).toEqual([]);
   }
 
+  async function closeAndVerify(session: OpenedSession): Promise<void> {
+    const owned = await stack.ownedTabs(session);
+    const closed = await stack.closeSession(chrome, session);
+    expect(Number(closed.closed_tabs)).toBeGreaterThanOrEqual(1);
+    expect(closed.surviving_tabs).toBe(0);
+    await expectGone(owned);
+  }
+
   test("registers the profile under the release channel of the running browser", async () => {
     const { target, state } = await stack.status(chrome);
     // The extension itself can only say `chrome`; the bridge knows better.
@@ -2754,6 +2762,736 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     } finally {
       await chrome.selectTelemetry("off").catch(() => undefined);
       await auth.stop();
+    }
+  }, 180_000);
+
+  test("executes localized Google-style cross-origin reauth and fails closed on username-less native Views password popups", async () => {
+    const soloPosts: string[] = [];
+    const soloKeys: string[] = [];
+    const multiPosts: string[] = [];
+    const multiKeys: string[] = [];
+    const emptyPosts: string[] = [];
+    const emptyKeys: string[] = [];
+    const stolenFocusKeys: string[] = [];
+    const idpPosts: { identifier: string; password: string }[] = [];
+    const modalKkPosts: string[] = [];
+    const recordedReports: JsonObject[] = [];
+    const reauthLatencies: { scenario: string; ms: number }[] = [];
+    let decoyClicks = 0;
+    let reauthAppOrigin = "";
+    let reauthIdpOrigin = "";
+    let reauthEmptyOrigin = "";
+
+    const recordReauth = (scenario: string, startedMs: number): void => {
+      reauthLatencies.push({
+        scenario,
+        ms: Math.round((performance.now() - startedMs) * 10) / 10,
+      });
+    };
+
+    const reauthSoloServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { pathname, searchParams } = new URL(request.url);
+        if (pathname === "/key-log" && request.method === "POST") {
+          const k = searchParams.get("key") ?? "";
+          if (k.length > 0) {
+            stolenFocusKeys.push(k);
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (pathname === "/solo-key" && request.method === "POST") {
+          const k = searchParams.get("key") ?? "";
+          if (k.length > 0) {
+            soloKeys.push(k);
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (pathname === "/decoy-clicked" && request.method === "POST") {
+          decoyClicks += 1;
+          return new Response("ok");
+        }
+        if (pathname === "/reauth" && request.method === "GET") {
+          return authHtml(
+            "Password-Only Reauth",
+            `<h1>Confirm your password</h1>
+<form method="POST" action="/reauth">
+  <label>Password <input id="password" name="password" type="password" autocomplete="current-password"></label>
+  <button id="continue" type="submit">Continue</button>
+</form>
+<script>
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    fetch("/solo-key?key=Enter", { method: "POST" });
+  }
+});
+</script>`,
+          );
+        }
+        if (pathname === "/reauth" && request.method === "POST") {
+          const form = await request.formData();
+          const password = String(form.get("password") ?? "");
+          soloPosts.push(password);
+          return authHtml("Reauth Failed", '<p role="alert">Incorrect password</p>');
+        }
+        if (pathname === "/reauth-modal-kk" && request.method === "GET") {
+          return authHtml(
+            "Құпия сөзді растау",
+            `<section role="dialog" aria-label="Құпия сөзді растау">
+  <h2>Кіруді растау</h2>
+  <div data-identifier="synth-reauth-solo@corp.example">synth-reauth-solo@corp.example</div>
+  <form id="kk-modal-form" method="POST" action="/reauth-modal-kk">
+    <input type="email" name="identifier" autocomplete="username" value="synth-reauth-solo@corp.example" readonly tabindex="-1" aria-hidden="true" style="position:absolute;left:-10000px;top:0;width:1px;height:1px;overflow:hidden">
+    <label>Құпия сөз <input id="password" name="password" type="password" autocomplete="current-password"></label>
+    <button id="kk-forgot" type="button" onclick="fetch('/decoy-clicked',{method:'POST'})">Құпия сөзді ұмыттыңыз ба?</button>
+    <button id="kk-next" type="button" onclick="document.getElementById('kk-modal-form').submit()">Келесі</button>
+  </form>
+</section>`,
+          );
+        }
+        if (pathname === "/reauth-modal-kk" && request.method === "POST") {
+          const form = await request.formData();
+          const password = String(form.get("password") ?? "");
+          modalKkPosts.push(password);
+          if (password === "SynthReauthSolo!5001") {
+            return new Response(null, {
+              status: 302,
+              headers: { location: "/reauth-ok?token=NeverLeakSoloReauthQuery" },
+            });
+          }
+          return authHtml("Қате", '<p role="alert">Қате құпия сөз</p>');
+        }
+        if (pathname === "/reauth-steal-focus" && request.method === "GET") {
+          return authHtml(
+            "Focus Steal Guard",
+            `<h1>Confirm your password</h1>
+<div><input id="decoy-focus" name="decoy" type="search" autocomplete="off" placeholder="Search"></div>
+<form method="POST" action="/reauth">
+  <label>Password <input id="password" name="password" type="password" autocomplete="current-password"></label>
+  <button id="continue" type="submit">Continue</button>
+</form>
+<script>
+document.getElementById("password").addEventListener("focus", () => {
+  document.getElementById("decoy-focus").focus();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter") {
+    fetch("/key-log?key=" + encodeURIComponent(ev.key), { method: "POST" });
+  }
+});
+</script>`,
+          );
+        }
+        if (pathname === "/reauth-wrong-chip" && request.method === "GET") {
+          return authHtml(
+            "Wrong Account Chip",
+            `<h1>Confirm your password</h1>
+<div data-identifier="synth-other@corp.example">synth-other@corp.example</div>
+<form method="POST" action="/reauth">
+  <label>Password <input id="password" name="password" type="password" autocomplete="current-password"></label>
+  <button id="continue" type="submit">Continue</button>
+</form>`,
+          );
+        }
+        if (pathname === "/reauth-ok") {
+          return authHtml("Reauth Complete", "<h1>Re-authenticated cleanly</h1>");
+        }
+        return authHtml("Not Found", "<p>Unknown route</p>");
+      },
+    });
+
+    const reauthMultiServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { pathname, searchParams } = new URL(request.url);
+        if (pathname === "/multi-key" && request.method === "POST") {
+          const k = searchParams.get("key") ?? "";
+          if (k.length > 0) {
+            multiKeys.push(k);
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (pathname === "/reauth" && request.method === "GET") {
+          return authHtml(
+            "Ambiguous Password-Only Reauth",
+            `<h1>Confirm your password</h1>
+<form method="POST" action="/reauth">
+  <label>Password <input id="password" name="password" type="password" autocomplete="current-password"></label>
+  <button id="continue" type="submit">Continue</button>
+</form>
+<script>
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    fetch("/multi-key?key=Enter", { method: "POST" });
+  }
+});
+</script>`,
+          );
+        }
+        if (pathname === "/reauth" && request.method === "POST") {
+          const form = await request.formData();
+          multiPosts.push(String(form.get("password") ?? ""));
+          return authHtml("Unexpected Submit", "<p>Ambiguous account must not submit</p>");
+        }
+        return authHtml("Not Found", "<p>Unknown route</p>");
+      },
+    });
+
+    const reauthEmptyServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { pathname, searchParams } = new URL(request.url);
+        if (pathname === "/empty-key" && request.method === "POST") {
+          const k = searchParams.get("key") ?? "";
+          if (k.length > 0) {
+            emptyKeys.push(k);
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (pathname === "/reauth" && request.method === "GET") {
+          return authHtml(
+            "Zero Saved Credentials",
+            `<h1>Confirm your password</h1>
+<form method="POST" action="/reauth">
+  <label>Password <input id="password" name="password" type="password" autocomplete="current-password"></label>
+  <button id="continue" type="submit">Continue</button>
+</form>
+<script>
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    fetch("/empty-key?key=Enter", { method: "POST" });
+  }
+});
+</script>`,
+          );
+        }
+        if (pathname === "/reauth" && request.method === "POST") {
+          const form = await request.formData();
+          emptyPosts.push(String(form.get("password") ?? ""));
+          return authHtml("Unexpected Submit", "<p>Empty form must not submit</p>");
+        }
+        return authHtml("Not Found", "<p>Unknown route</p>");
+      },
+    });
+
+    const reauthIdpServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { pathname } = new URL(request.url);
+        if (pathname === "/decoy-clicked" && request.method === "POST") {
+          decoyClicks += 1;
+          return new Response("ok");
+        }
+        if (pathname === "/v3/reauth" && request.method === "GET") {
+          return authHtml(
+            "Подтвердите личность",
+            `<h1>Добро пожаловать</h1>
+<div data-identifier="synth-idp-bob@corp.example">synth-idp-bob@corp.example</div>
+<form id="reauth-form" method="POST" action="/v3/reauth">
+  <input type="email" name="identifier" autocomplete="username" value="synth-idp-bob@corp.example" readonly tabindex="-1" aria-hidden="true" style="position:absolute;left:-10000px;top:0;width:1px;height:1px;overflow:hidden">
+  <label>Введите пароль <input id="password" name="Passwd" type="password" autocomplete="current-password"></label>
+  <button id="forgot" type="button" onclick="fetch('/decoy-clicked',{method:'POST'})">Забыли пароль?</button>
+  <div id="passwordNext">
+    <button id="next-btn" type="button" onclick="document.getElementById('reauth-form').submit()"><span>Далее</span></button>
+  </div>
+</form>`,
+          );
+        }
+        if (pathname === "/v3/reauth" && request.method === "POST") {
+          const form = await request.formData();
+          const identifier = String(form.get("identifier") ?? "");
+          const password = String(form.get("Passwd") ?? "");
+          idpPosts.push({ identifier, password });
+          if (identifier === "synth-idp-bob@corp.example" && password === "SynthIdpBob!5302") {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                location: `${reauthAppOrigin}/reauth-complete?state=NeverLeakReauthQuery`,
+              },
+            });
+          }
+          return authHtml("Ошибка входа", '<p role="alert">Неверный пароль. Повторите попытку</p>');
+        }
+        if (pathname === "/ru-mfa") {
+          return authHtml(
+            "Двухэтапная аутентификация",
+            `<h1>Двухэтапная аутентификация</h1>
+<p>Подтвердите, что вы не робот и введите код подтверждения.</p>
+<form method="POST" action="/ru-mfa">
+  <label>Код подтверждения <input id="code" name="code" type="text"></label>
+  <button type="submit">Далее</button>
+</form>`,
+          );
+        }
+        if (pathname === "/kk-mfa") {
+          return authHtml(
+            "Екі факторлы аутентификация",
+            `<h1>Екі факторлы аутентификация</h1>
+<p>Растау коды қажет.</p>
+<form method="POST" action="/kk-mfa">
+  <label>Растау коды <input id="code" name="code" type="text"></label>
+  <button type="submit">Келесі</button>
+</form>`,
+          );
+        }
+        if (pathname === "/ru-rejected") {
+          return authHtml("Ошибка входа", '<p role="alert">Неверный пароль. Повторите попытку</p>');
+        }
+        return authHtml("Not Found", "<p>Unknown route</p>");
+      },
+    });
+
+    const reauthAppServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        if (pathname === "/start-reauth") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: `${reauthIdpOrigin}/v3/reauth` },
+          });
+        }
+        if (pathname === "/reauth-evil-hop") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: `${reauthEmptyOrigin}/reauth` },
+          });
+        }
+        if (pathname === "/reauth-complete") {
+          return authHtml("App Reauth Done", "<h1>Workspace re-authenticated</h1>");
+        }
+        return authHtml("Not Found", "<p>Unknown route</p>");
+      },
+    });
+
+    const reauthSoloOrigin = `http://127.0.0.1:${reauthSoloServer.port}`;
+    const reauthMultiOrigin = `http://127.0.0.1:${reauthMultiServer.port}`;
+    reauthEmptyOrigin = `http://127.0.0.1:${reauthEmptyServer.port}`;
+    reauthIdpOrigin = `http://127.0.0.1:${reauthIdpServer.port}`;
+    reauthAppOrigin = `http://127.0.0.1:${reauthAppServer.port}`;
+
+    try {
+      await chrome.selectTelemetry("full");
+
+      // Seed disposable synthetic credentials strictly through real chrome://password-manager/passwords UI.
+      await seedChromePassword(
+        chrome,
+        reauthSoloOrigin,
+        "synth-reauth-solo@corp.example",
+        "SynthReauthSolo!5001",
+      );
+      await seedChromePassword(
+        chrome,
+        reauthMultiOrigin,
+        "synth-multi-1@corp.example",
+        "SynthMultiPass!5201",
+      );
+      await seedChromePassword(
+        chrome,
+        reauthMultiOrigin,
+        "synth-multi-2@corp.example",
+        "SynthMultiPass!5202",
+      );
+      await seedChromePassword(
+        chrome,
+        reauthIdpOrigin,
+        "synth-idp-alice@corp.example",
+        "SynthIdpAlice!5301",
+      );
+      await seedChromePassword(
+        chrome,
+        reauthIdpOrigin,
+        "synth-idp-bob@corp.example",
+        "SynthIdpBob!5302",
+      );
+
+      // 1. Legitimate Google-style cross-origin reauth (app -> idp via --allowed-auth-origin -> app):
+      //    locked [data-identifier] + hidden autocomplete="username" matching account_hint,
+      //    2 saved accounts on idp, localized "Далее" #passwordNext <button type="button">
+      //    alongside "Забыли пароль?" decoy button -> exact authorized account selected!
+      {
+        const session = await stack.open(chrome, "reauth-cross-origin");
+        try {
+          const started = performance.now();
+          const reply = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            reauthIdpOrigin,
+            "--login-url",
+            `${reauthAppOrigin}/start-reauth`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--account-hint",
+            "synth-idp-bob@corp.example",
+            "--purpose",
+            "Localized Google-style cross-origin reauth",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("google_style_cross_origin_ru_reauth", started);
+          recordedReports.push(reply);
+          expect(reply).toMatchObject({
+            outcome: "authenticated",
+            handoff_reason: null,
+            final_origin: reauthAppOrigin,
+            final_path: "/reauth-complete",
+            autofill_used: true,
+          });
+          expect(decoyClicks).toBe(0);
+          expect(idpPosts).toEqual([
+            { identifier: "synth-idp-bob@corp.example", password: "SynthIdpBob!5302" },
+          ]);
+        } finally {
+          await closeAndVerify(session);
+        }
+      }
+
+      // 2. Modal [role="dialog"] Kazakh login form with hidden username + "Келесі" submit button
+      //    and "Құпия сөзді ұмыттыңыз ба?" decoy -> NOT misclassified as modalConsent, authenticates!
+      {
+        const session = await stack.open(chrome, "reauth-modal-kk");
+        try {
+          const started = performance.now();
+          const reply = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthSoloOrigin,
+            "--login-url",
+            `${reauthSoloOrigin}/reauth-modal-kk`,
+            "--authenticated-prefix",
+            "/reauth-ok",
+            "--account-hint",
+            "synth-reauth-solo@corp.example",
+            "--purpose",
+            "Kazakh modal login dialog guard",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("kk_modal_login_dialog_reauth", started);
+          recordedReports.push(reply);
+          expect(reply).toMatchObject({
+            outcome: "authenticated",
+            handoff_reason: null,
+            final_origin: reauthSoloOrigin,
+            final_path: "/reauth-ok",
+            autofill_used: true,
+          });
+          expect(decoyClicks).toBe(0);
+          expect(modalKkPosts).toEqual(["SynthReauthSolo!5001"]);
+        } finally {
+          await closeAndVerify(session);
+        }
+      }
+
+      // 3. Username-less password-only forms (1, 2, and 0 saved credentials) under chrome.debugger:
+      //    Chromium intentionally marks extension chrome.debugger key events skip_if_unhandled=true
+      //    before AutofillPopupControllerImpl::HandleKeyPressEvent, so all three fail closed cleanly
+      //    to owner_handoff_required (no_saved_credential) with zero Enter, zero fill, zero submit!
+      for (const [label, origin, keys, posts] of [
+        ["password_only_1cred_fail_closed", reauthSoloOrigin, soloKeys, soloPosts],
+        ["password_only_2cred_fail_closed", reauthMultiOrigin, multiKeys, multiPosts],
+        ["password_only_0cred_fail_closed", reauthEmptyOrigin, emptyKeys, emptyPosts],
+      ] as const) {
+        const session = await stack.open(chrome, label);
+        try {
+          const started = performance.now();
+          const reply = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            origin,
+            "--login-url",
+            `${origin}/reauth`,
+            "--authenticated-prefix",
+            "/reauth-ok",
+            "--purpose",
+            "Username-less password-only fail-closed check",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth(label, started);
+          recordedReports.push(reply);
+          expect(reply).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "no_saved_credential",
+            autofill_used: false,
+          });
+          expect(keys).toEqual([]);
+          expect(posts).toEqual([]);
+        } finally {
+          await closeAndVerify(session);
+        }
+      }
+
+      // 4. Negative focus-loss, wrong locked [data-identifier], unauthorized 3rd-origin hop,
+      //    and invalid/protected --allowed-auth-origin CLI refusal guards.
+      {
+        const session = await stack.open(chrome, "reauth-negative-guards");
+        try {
+          // 4a. Focus stolen on click -> fail closed with ZERO ArrowDown/ArrowUp/Enter keys!
+          const stealStarted = performance.now();
+          const stolen = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthSoloOrigin,
+            "--login-url",
+            `${reauthSoloOrigin}/reauth-steal-focus`,
+            "--authenticated-prefix",
+            "/reauth-ok",
+            "--purpose",
+            "Focus theft negative guard",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("focus_stolen_negative_guard", stealStarted);
+          recordedReports.push(stolen);
+          expect(stolen).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "no_saved_credential",
+            autofill_used: false,
+          });
+          await Bun.sleep(100);
+          expect(stolenFocusKeys).toEqual([]);
+          expect(soloPosts).toEqual([]);
+
+          // 4b. Locked [data-identifier] mismatches account_hint -> account_picker_required, zero fill/submit!
+          const chipStarted = performance.now();
+          const wrongChip = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthSoloOrigin,
+            "--login-url",
+            `${reauthSoloOrigin}/reauth-wrong-chip`,
+            "--authenticated-prefix",
+            "/reauth-ok",
+            "--account-hint",
+            "synth-reauth-solo@corp.example",
+            "--purpose",
+            "Locked identifier mismatch guard",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("locked_identifier_mismatch_guard", chipStarted);
+          recordedReports.push(wrongChip);
+          expect(wrongChip).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "account_picker_required",
+            autofill_used: false,
+          });
+          expect(soloPosts).toEqual([]);
+
+          // 4c. Redirect to unauthorized 3rd origin outside allowed_auth_origins -> wrong_origin!
+          const evilHopStarted = performance.now();
+          const evilHop = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            reauthIdpOrigin,
+            "--login-url",
+            `${reauthAppOrigin}/reauth-evil-hop`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--purpose",
+            "Unauthorized 3rd origin hop guard",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("unauthorized_third_origin_hop", evilHopStarted);
+          recordedReports.push(evilHop);
+          expect(evilHop).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "wrong_origin",
+            autofill_used: false,
+          });
+
+          // 4d. Wildcard and protected domain in --allowed-auth-origin fail closed at contract/daemon!
+          const wildcardRefused = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            "https://*.idp.example",
+            "--login-url",
+            `${reauthAppOrigin}/start-reauth`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--purpose",
+            "Wildcard hop refusal check",
+            ...stack.targetArgs(chrome),
+          );
+          expect(isObject(wildcardRefused.error) && wildcardRefused.error.code).toBe(
+            "invalid_configuration",
+          );
+
+          const protectedHopRefused = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            reauthIdpOrigin.replace("127.0.0.1", "localhost"),
+            "--login-url",
+            `${reauthAppOrigin}/start-reauth`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--purpose",
+            "Protected hop refusal check",
+            ...stack.targetArgs(chrome),
+          );
+          expect(isObject(protectedHopRefused.error) && protectedHopRefused.error.code).toBe(
+            "protected_domain",
+          );
+        } finally {
+          await closeAndVerify(session);
+        }
+      }
+
+      // 5. Localized RU/KK MFA/CAPTCHA & RU rejection gates -> clean handoff without bypass!
+      {
+        const session = await stack.open(chrome, "reauth-ru-kk-gates");
+        try {
+          const ruMfaStarted = performance.now();
+          const ruMfa = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            reauthIdpOrigin,
+            "--login-url",
+            `${reauthIdpOrigin}/ru-mfa`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--purpose",
+            "Localized RU MFA and CAPTCHA gate",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("localized_ru_mfa_captcha_handoff", ruMfaStarted);
+          recordedReports.push(ruMfa);
+          expect(ruMfa).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "user_presence_or_mfa_required",
+            autofill_used: false,
+          });
+
+          const kkMfaStarted = performance.now();
+          const kkMfa = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            reauthIdpOrigin,
+            "--login-url",
+            `${reauthIdpOrigin}/kk-mfa`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--purpose",
+            "Localized KK MFA gate",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("localized_kk_mfa_handoff", kkMfaStarted);
+          recordedReports.push(kkMfa);
+          expect(kkMfa).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "user_presence_or_mfa_required",
+            autofill_used: false,
+          });
+
+          const rejStarted = performance.now();
+          const ruRejected = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthAppOrigin,
+            "--allowed-auth-origin",
+            reauthIdpOrigin,
+            "--login-url",
+            `${reauthIdpOrigin}/ru-rejected`,
+            "--authenticated-prefix",
+            "/reauth-complete",
+            "--purpose",
+            "Localized RU rejection gate",
+            ...stack.targetArgs(chrome),
+          );
+          recordReauth("localized_ru_rejection_handoff", rejStarted);
+          recordedReports.push(ruRejected);
+          expect(ruRejected).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "login_rejected",
+            autofill_used: false,
+          });
+        } finally {
+          await closeAndVerify(session);
+        }
+      }
+
+      // 6. Verify zero plaintext fake passwords or query secrets in any report or local journal.
+      const combinedEvidence = JSON.stringify(recordedReports) + stack.journal();
+      for (const secret of [
+        "SynthReauthSolo!5001",
+        "SynthMultiPass!5201",
+        "SynthMultiPass!5202",
+        "SynthIdpAlice!5301",
+        "SynthIdpBob!5302",
+        "NeverLeakSoloReauthQuery",
+        "NeverLeakReauthQuery",
+      ]) {
+        expect(combinedEvidence).not.toContain(secret);
+      }
+
+      expect((await chrome.tabs()).some((tab) => tab.id === ownerTab)).toBe(true);
+      console.info(`[oxi-e2e-reauth-latency] samples=${JSON.stringify(reauthLatencies)}`);
+    } finally {
+      await chrome.selectTelemetry("off").catch(() => undefined);
+      await Promise.all([
+        reauthSoloServer.stop(true),
+        reauthMultiServer.stop(true),
+        reauthEmptyServer.stop(true),
+        reauthIdpServer.stop(true),
+        reauthAppServer.stop(true),
+      ]);
     }
   }, 180_000);
 

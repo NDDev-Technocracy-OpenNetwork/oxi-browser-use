@@ -73,7 +73,9 @@ pub struct OwnerTabDetachReply {
 pub struct SessionLoginParams {
     /// Canonical allowed web origin (`http://` or `https://`).
     pub allowed_origin: String,
-    /// Login entry URL sharing `allowed_origin`.
+    /// Optional explicit canonical intermediate auth origins (max 4).
+    pub allowed_auth_origins: Vec<String>,
+    /// Login entry URL sharing `allowed_origin` or an explicit `allowed_auth_origins` hop.
     pub login_url: String,
     /// Normalized post-auth destination URL prefix within `allowed_origin`.
     pub authenticated_url_prefix: String,
@@ -424,6 +426,7 @@ impl ProfileLink {
             generation: session.generation.secret().to_owned(),
             reclaim_digest: session.generation.digest().to_owned(),
             allowed_origin: params.allowed_origin,
+            allowed_auth_origins: params.allowed_auth_origins,
             login_url: params.login_url,
             authenticated_url_prefix: params.authenticated_url_prefix,
             tab_id: params.tab_id,

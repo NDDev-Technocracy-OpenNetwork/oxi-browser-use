@@ -11,6 +11,7 @@ import {
   LEAVE_PAGE_METHODS,
   MATERIAL_CONSENT_TERMS,
   MAX_ACCOUNT_HINT_CHARS,
+  MAX_ALLOWED_AUTH_ORIGINS,
   MAX_LOGIN_TIMEOUT_MS,
   MAX_OWNER_TAB_LEASE_TTL_SECS,
   MAX_OWNER_TAB_PURPOSE_CHARS,
@@ -58,7 +59,7 @@ export function containsMaterialConsentTerm(text: string): boolean {
   );
 }
 
-function containsSecretPattern(raw: string): boolean {
+export function containsSecretPattern(raw: string): boolean {
   const lower = raw.trim().toLowerCase();
   if (PURPOSE_SECRET_MARKERS.some((marker) => lower.includes(marker))) {
     return true;
@@ -174,6 +175,9 @@ export function parseAllowedOrigin(rawOrigin: string, protectedDomains: readonly
   if (trimmed.length === 0 || Array.from(rawOrigin).some((ch) => ch < " ")) {
     throw new ExtensionError("invalid_configuration", "allowed_origin must be a valid origin");
   }
+  if (trimmed.includes("*")) {
+    throw new ExtensionError("invalid_configuration", "allowed_origin must not contain wildcards");
+  }
   const compact = compactUrl(trimmed);
   if (OWNER_TAB_RESTRICTED_SCHEMES.some((scheme) => compact.startsWith(scheme))) {
     throw protectedDomainError();
@@ -184,6 +188,9 @@ export function parseAllowedOrigin(rawOrigin: string, protectedDomains: readonly
   const parsed = new URL(trimmed);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw protectedDomainError();
+  }
+  if (parsed.hostname.includes("*")) {
+    throw new ExtensionError("invalid_configuration", "allowed_origin must not contain wildcards");
   }
   if (
     parsed.username !== "" ||
@@ -312,11 +319,64 @@ export function clampLoginTimeoutMs(timeoutMs: number | undefined): number {
   return Math.min(Math.max(value, MIN_LOGIN_TIMEOUT_MS), MAX_LOGIN_TIMEOUT_MS);
 }
 
-/** Validate a login entry URL strictly within `canonicalOrigin` and outside protected domains. */
+/**
+ * Validate and canonicalize bounded explicit intermediate authentication hop origins.
+ * Never allows wildcards, duplicates, `allowed_origin` itself, or protected domains.
+ */
+export function parseAllowedAuthOrigins(
+  rawOrigins: readonly string[],
+  canonicalAllowedOrigin: string,
+  protectedDomains: readonly string[],
+): string[] {
+  if (rawOrigins.length > MAX_ALLOWED_AUTH_ORIGINS) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      `allowed_auth_origins exceeds maximum of ${MAX_ALLOWED_AUTH_ORIGINS}`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawOrigins) {
+    const canonical = parseAllowedOrigin(raw, protectedDomains);
+    if (canonical === canonicalAllowedOrigin) {
+      throw new ExtensionError(
+        "invalid_configuration",
+        "allowed_auth_origins must not duplicate allowed_origin",
+      );
+    }
+    if (seen.has(canonical)) {
+      throw new ExtensionError(
+        "invalid_configuration",
+        "allowed_auth_origins must not contain duplicate origins",
+      );
+    }
+    seen.add(canonical);
+    out.push(canonical);
+  }
+  return out;
+}
+
+/** Whether a live tab URL belongs to `canonicalOrigin` or an explicit bounded auth hop origin. */
+export function matchesAnyAllowedOrigin(
+  tabUrl: string,
+  canonicalOrigin: string,
+  allowedAuthOrigins: readonly string[],
+  protectedDomains: readonly string[],
+): boolean {
+  if (matchesOwnerTabUrl(tabUrl, canonicalOrigin, undefined, protectedDomains)) {
+    return true;
+  }
+  return allowedAuthOrigins.some((hop) =>
+    matchesOwnerTabUrl(tabUrl, hop, undefined, protectedDomains),
+  );
+}
+
+/** Validate a login entry URL strictly within `canonicalOrigin` or explicit `allowedAuthOrigins`. */
 export function validateLoginUrl(
   rawUrl: string,
   canonicalOrigin: string,
   protectedDomains: readonly string[],
+  allowedAuthOrigins: readonly string[] = [],
 ): string {
   const trimmed = rawUrl.trim();
   if (
@@ -343,8 +403,11 @@ export function validateLoginUrl(
   if (isDomainProtected(parsed.hostname, protectedDomains)) {
     throw protectedDomainError();
   }
-  if (parsed.origin !== canonicalOrigin) {
-    throw new ExtensionError("invalid_configuration", "login_url origin must match allowed_origin");
+  if (parsed.origin !== canonicalOrigin && !allowedAuthOrigins.includes(parsed.origin)) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      "login_url origin must match allowed_origin or allowed_auth_origins",
+    );
   }
   return parsed.href;
 }
@@ -409,11 +472,12 @@ function validateRoutineConsentField(raw: string, field: string, maxChars: numbe
   return trimmed;
 }
 
-/** Validate explicit structured routine consent grants against `canonicalOrigin` and policy. */
+/** Validate explicit structured routine consent grants against approved origins and policy. */
 export function validateRoutineConsentGrants(
   grants: readonly RoutineConsentGrant[],
   canonicalOrigin: string,
   protectedDomains: readonly string[],
+  allowedAuthOrigins: readonly string[] = [],
 ): RoutineConsentGrant[] {
   if (grants.length > MAX_ROUTINE_CONSENT_GRANTS) {
     throw new ExtensionError(
@@ -423,10 +487,10 @@ export function validateRoutineConsentGrants(
   }
   return grants.map((grant) => {
     const grantOrigin = parseAllowedOrigin(grant.origin, protectedDomains);
-    if (grantOrigin !== canonicalOrigin) {
+    if (grantOrigin !== canonicalOrigin && !allowedAuthOrigins.includes(grantOrigin)) {
       throw new ExtensionError(
         "invalid_configuration",
-        "routine consent grant origin must match allowed_origin",
+        "routine consent grant origin must match allowed_origin or allowed_auth_origins",
       );
     }
     if (grant.decision !== "allow" && grant.decision !== "dismiss") {
