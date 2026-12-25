@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Locator, Page, Request, Response } from "playwright-core";
+import type { Frame, Locator, Page, Request, Response } from "playwright-core";
 import { scrubSensitiveText } from "./security.ts";
 import { type CapturedPageLog, ExecutorSession, type PageLogCollector } from "./session.ts";
 import { refToLocator, type SnapshotRefMap } from "./snapshot.ts";
@@ -167,6 +167,9 @@ const CHROME_ROLES = new Set<string>([
   "search",
 ]);
 
+const ARIA_TABLE_ROLES = new Set<string>(["grid", "table", "treegrid"]);
+const ARIA_CELL_ROLES = new Set<string>(["columnheader", "rowheader", "gridcell", "cell"]);
+
 const CLEAN_HTML_ALLOWED_ATTRS = new Set<string>([
   "id",
   "role",
@@ -205,6 +208,50 @@ const VOID_HTML_TAGS = new Set<string>([
   "track",
   "wbr",
 ]);
+
+function isHiddenSemanticNode(node: SemanticElementNode): boolean {
+  return node.attrs.hidden !== undefined || node.attrs["aria-hidden"] === "true";
+}
+
+function isOpenDialogPortal(node: SemanticElementNode): boolean {
+  if (isHiddenSemanticNode(node)) {
+    return false;
+  }
+  if (node.tag === "dialog") {
+    return node.attrs.open !== undefined;
+  }
+  const role = node.attrs.role?.toLowerCase();
+  return role === "dialog" || role === "alertdialog";
+}
+
+function collectOpenDialogPortalsOutside(
+  root: SemanticElementNode,
+  targetRoot: SemanticElementNode,
+  includeChrome: boolean,
+): SemanticElementNode[] {
+  const portals: SemanticElementNode[] = [];
+
+  const walk = (node: SemanticElementNode): void => {
+    if (node === targetRoot || SKIP_TAGS.has(node.tag) || isHiddenSemanticNode(node)) {
+      return;
+    }
+    if (!includeChrome && isChromeNode(node)) {
+      return;
+    }
+    if (node !== root && isOpenDialogPortal(node)) {
+      portals.push(node);
+      return;
+    }
+    for (const child of node.children) {
+      if (child.kind === "element") {
+        walk(child);
+      }
+    }
+  };
+
+  walk(root);
+  return portals;
+}
 
 function isChromeNode(node: SemanticElementNode): boolean {
   if (CHROME_TAGS.has(node.tag)) {
@@ -376,7 +423,7 @@ function renderInline(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
       parts.push(normalizeInlineWhitespace(node.text));
       continue;
     }
-    if (SKIP_TAGS.has(node.tag)) {
+    if (SKIP_TAGS.has(node.tag) || isHiddenSemanticNode(node)) {
       continue;
     }
     if (!ctx.includeChrome && isChromeNode(node)) {
@@ -459,26 +506,51 @@ function renderInline(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
   return parts.join("").replace(/ {2,}/g, " ");
 }
 
-function renderTable(tableNode: SemanticElementNode, ctx: RenderContext): string {
-  const rows: { readonly cells: string[]; readonly isHeader: boolean }[] = [];
+function formatGfmTable(rows: readonly (readonly string[])[]): string {
+  const first = rows[0];
+  if (first === undefined) {
+    return "";
+  }
+  const colCount = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  if (colCount === 0) {
+    return "";
+  }
+  const padRow = (cells: readonly string[]): string => {
+    const padded: string[] = [];
+    for (let i = 0; i < colCount; i += 1) {
+      padded.push(cells[i] ?? "");
+    }
+    return `| ${padded.join(" | ")} |`;
+  };
+  const separator = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const lines: string[] = [padRow(first), separator];
+  for (let i = 1; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row !== undefined) {
+      lines.push(padRow(row));
+    }
+  }
+  return lines.join("\n");
+}
 
-  const collectRows = (node: SemanticElementNode, inThead: boolean): void => {
+function renderTable(tableNode: SemanticElementNode, ctx: RenderContext): string {
+  const rows: string[][] = [];
+
+  const collectRows = (node: SemanticElementNode): void => {
     for (const child of node.children) {
-      if (child.kind !== "element") {
+      if (child.kind !== "element" || SKIP_TAGS.has(child.tag) || isHiddenSemanticNode(child)) {
         continue;
       }
-      if (child.tag === "thead") {
-        collectRows(child, true);
-      } else if (child.tag === "tbody" || child.tag === "tfoot") {
-        collectRows(child, false);
+      if (child.tag === "thead" || child.tag === "tbody" || child.tag === "tfoot") {
+        collectRows(child);
       } else if (child.tag === "tr") {
         const cells: string[] = [];
-        let allTh = true;
         for (const cell of child.children) {
-          if (cell.kind === "element" && (cell.tag === "th" || cell.tag === "td")) {
-            if (cell.tag !== "th") {
-              allTh = false;
-            }
+          if (
+            cell.kind === "element" &&
+            !isHiddenSemanticNode(cell) &&
+            (cell.tag === "th" || cell.tag === "td")
+          ) {
             const cellText = renderInline(cell.children, ctx)
               .replace(/\n+/g, " ")
               .replaceAll("|", "\\|")
@@ -487,40 +559,83 @@ function renderTable(tableNode: SemanticElementNode, ctx: RenderContext): string
           }
         }
         if (cells.length > 0) {
-          rows.push({ cells, isHeader: inThead || allTh });
+          rows.push(cells);
         }
       }
     }
   };
 
-  collectRows(tableNode, false);
+  collectRows(tableNode);
   if (rows.length === 0) {
     return "";
   }
 
   ctx.tables += 1;
-  const colCount = rows.reduce((max, r) => Math.max(max, r.cells.length), 0);
-  const padRow = (cells: readonly string[]): string => {
-    const padded: string[] = [];
-    for (let i = 0; i < colCount; i += 1) {
-      padded.push(cells[i] ?? "");
+  return formatGfmTable(rows);
+}
+
+function renderAriaGridTable(gridNode: SemanticElementNode, ctx: RenderContext): string {
+  const rows: string[][] = [];
+
+  const collectCells = (rowNode: SemanticElementNode, out: string[]): void => {
+    for (const child of rowNode.children) {
+      if (child.kind !== "element" || SKIP_TAGS.has(child.tag) || isHiddenSemanticNode(child)) {
+        continue;
+      }
+      if (!ctx.includeChrome && isChromeNode(child)) {
+        continue;
+      }
+      const role = child.attrs.role?.toLowerCase();
+      if (role !== undefined && ARIA_CELL_ROLES.has(role)) {
+        const cellText = renderInline(child.children, ctx)
+          .replace(/\n+/g, " ")
+          .replaceAll("|", "\\|")
+          .trim();
+        out.push(cellText);
+        continue;
+      }
+      if (
+        child.tag === "table" ||
+        role === "row" ||
+        (role !== undefined && ARIA_TABLE_ROLES.has(role))
+      ) {
+        continue;
+      }
+      collectCells(child, out);
     }
-    return `| ${padded.join(" | ")} |`;
   };
 
-  const first = rows[0];
-  if (first === undefined) {
+  const collectRows = (node: SemanticElementNode): void => {
+    for (const child of node.children) {
+      if (child.kind !== "element" || SKIP_TAGS.has(child.tag) || isHiddenSemanticNode(child)) {
+        continue;
+      }
+      if (!ctx.includeChrome && isChromeNode(child)) {
+        continue;
+      }
+      const role = child.attrs.role?.toLowerCase();
+      if (role === "row") {
+        const cells: string[] = [];
+        collectCells(child, cells);
+        if (cells.length > 0) {
+          rows.push(cells);
+        }
+        continue;
+      }
+      if (child.tag === "table" || (role !== undefined && ARIA_TABLE_ROLES.has(role))) {
+        continue;
+      }
+      collectRows(child);
+    }
+  };
+
+  collectRows(gridNode);
+  if (rows.length === 0) {
     return "";
   }
-  const separator = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
-  const lines: string[] = [padRow(first.cells), separator];
-  for (let i = 1; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (row !== undefined) {
-      lines.push(padRow(row.cells));
-    }
-  }
-  return lines.join("\n");
+
+  ctx.tables += 1;
+  return formatGfmTable(rows);
 }
 
 function renderList(listNode: SemanticElementNode, ctx: RenderContext, depth: number): string {
@@ -583,7 +698,10 @@ function renderBlocks(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
       }
       continue;
     }
-    if (SKIP_TAGS.has(node.tag)) {
+    if (SKIP_TAGS.has(node.tag) || isHiddenSemanticNode(node)) {
+      continue;
+    }
+    if (node.tag === "dialog" && node.attrs.open === undefined) {
       continue;
     }
     if (!ctx.includeChrome && isChromeNode(node)) {
@@ -591,6 +709,16 @@ function renderBlocks(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
     }
     if (node.fromShadowRoot === true) {
       ctx.shadowRootsPierced += 1;
+    }
+
+    const ariaRole = node.attrs.role?.toLowerCase();
+    if (node.tag !== "table" && ariaRole !== undefined && ARIA_TABLE_ROLES.has(ariaRole)) {
+      flushInline();
+      const renderedGrid = renderAriaGridTable(node, ctx);
+      if (renderedGrid.length > 0) {
+        blocks.push(renderedGrid);
+        continue;
+      }
     }
 
     const headingMatch = /^h([1-6])$/.exec(node.tag);
@@ -653,7 +781,11 @@ function renderBlocks(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
       }
       case "table": {
         flushInline();
-        const rendered = renderTable(node, ctx);
+        const rendered =
+          renderTable(node, ctx) ||
+          (ariaRole !== undefined && ARIA_TABLE_ROLES.has(ariaRole)
+            ? renderAriaGridTable(node, ctx)
+            : "");
         if (rendered.length > 0) {
           blocks.push(rendered);
         }
@@ -716,6 +848,7 @@ function renderBlocks(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
               c.tag === "pre" ||
               c.tag === "blockquote" ||
               /^h[1-6]$/.test(c.tag) ||
+              (c.attrs.role !== undefined && ARIA_TABLE_ROLES.has(c.attrs.role.toLowerCase())) ||
               c.fromShadowRoot === true),
         );
         if (hasBlockChild || node.fromShadowRoot === true) {
@@ -757,7 +890,22 @@ export function renderSemanticTreeToMarkdown(
   const targetRoot =
     options.mainContentOnly !== false ? (findPrimaryContentNode(root) ?? root) : root;
 
-  let markdown = normalizeMarkdownLines(renderBlocks(targetRoot.children, ctx));
+  const sections: string[] = [];
+  const mainMarkdown = normalizeMarkdownLines(renderBlocks(targetRoot.children, ctx));
+  if (mainMarkdown.length > 0) {
+    sections.push(mainMarkdown);
+  }
+  if (targetRoot !== root) {
+    const portals = collectOpenDialogPortalsOutside(root, targetRoot, ctx.includeChrome);
+    for (const portal of portals) {
+      const portalMarkdown = normalizeMarkdownLines(renderBlocks([portal], ctx));
+      if (portalMarkdown.length > 0) {
+        sections.push(portalMarkdown);
+      }
+    }
+  }
+
+  let markdown = normalizeMarkdownLines(sections.join("\n\n"));
 
   if (options.maxChars !== undefined && markdown.length > options.maxChars) {
     const marker = "\n\n...[truncated]";
@@ -962,149 +1110,269 @@ export function cleanHtmlString(rawHtml: string): string {
   return normalizeMarkdownLines(chunks.join("").replace(/[ \t]{2,}/g, " "));
 }
 
-async function captureSemanticDomTree(
-  page: Page,
-  options: { readonly selector?: string; readonly pierceShadowDom?: boolean } = {},
-): Promise<{ readonly tree: SemanticElementNode; readonly title: string; readonly url: string }> {
-  const pierce = options.pierceShadowDom !== false;
-  return await page.evaluate(
-    ({
-      selector,
-      pierceShadow,
-    }: {
-      readonly selector: string | null;
-      readonly pierceShadow: boolean;
-    }) => {
-      const SKIP = new Set(["script", "style", "noscript", "template", "svg", "canvas", "head"]);
+interface CapturedSemanticDom {
+  readonly tree: SemanticElementNode;
+  readonly title: string;
+  readonly url: string;
+}
 
-      function serializeNode(
-        node: Node,
-        fromShadow: boolean,
-        depth: number,
-      ): SemanticDomNode | null {
-        if (depth > 40) {
-          return null;
-        }
-        if (node.nodeType === Node.TEXT_NODE) {
-          const text = node.textContent ?? "";
-          if (text.length === 0) {
-            return null;
-          }
-          return { kind: "text", text };
-        }
-        if (node.nodeType !== Node.ELEMENT_NODE) {
-          return null;
-        }
-        const el = node as Element;
-        const tag = el.tagName.toLowerCase();
-        if (SKIP.has(tag)) {
-          return null;
-        }
-        if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
-          return null;
-        }
-        const cs = window.getComputedStyle(el);
-        if (cs.display === "none" || cs.visibility === "hidden") {
-          return null;
-        }
+function captureDomInBrowser({
+  selector,
+  pierceShadow,
+}: {
+  readonly selector: string | null;
+  readonly pierceShadow: boolean;
+}): CapturedSemanticDom {
+  const SKIP = new Set(["script", "style", "noscript", "template", "svg", "canvas", "head"]);
 
-        // Resolve <slot> projection inside Shadow DOM cleanly.
-        if (pierceShadow && tag === "slot" && el instanceof HTMLSlotElement) {
-          const assigned = el.assignedNodes({ flatten: true });
-          const projected: SemanticDomNode[] = [];
-          for (const item of assigned) {
-            const converted = serializeNode(item, false, depth + 1);
-            if (converted !== null) {
-              projected.push(converted);
-            }
-          }
-          return {
-            kind: "element",
-            tag: "span",
-            attrs: {},
-            children: projected,
-          };
-        }
-
-        const attrs: Record<string, string> = {};
-        for (const attr of Array.from(el.attributes)) {
-          attrs[attr.name] = attr.value;
-        }
-
-        const children: SemanticDomNode[] = [];
-        if (pierceShadow && el.shadowRoot !== null) {
-          const shadowChildren: SemanticDomNode[] = [];
-          for (const child of Array.from(el.shadowRoot.childNodes)) {
-            const converted = serializeNode(child, true, depth + 1);
-            if (converted !== null) {
-              shadowChildren.push(converted);
-            }
-          }
-          children.push({
-            kind: "element",
-            tag: "div",
-            attrs: {},
-            children: shadowChildren,
-            fromShadowRoot: true,
-          });
-        } else {
-          for (const child of Array.from(el.childNodes)) {
-            const converted = serializeNode(child, false, depth + 1);
-            if (converted !== null) {
-              children.push(converted);
-            }
-          }
-        }
-
-        const extra: { checked?: boolean; value?: string } = {};
-        if (el instanceof HTMLInputElement) {
-          if (el.type === "checkbox" || el.type === "radio") {
-            extra.checked = el.checked;
-          } else if (el.type !== "password") {
-            extra.value = el.value;
-          }
-        }
-
-        return {
-          kind: "element",
-          tag,
-          attrs,
-          children,
-          ...(fromShadow ? { fromShadowRoot: true } : {}),
-          ...extra,
-        };
+  function serializeNode(node: Node, fromShadow: boolean, depth: number): SemanticDomNode | null {
+    if (depth > 40) {
+      return null;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node.textContent ?? "";
+      if (text.length === 0) {
+        return null;
       }
+      return { kind: "text", text };
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return null;
+    }
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (SKIP.has(tag)) {
+      return null;
+    }
+    if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
+      return null;
+    }
+    const cs = window.getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden") {
+      return null;
+    }
 
-      const rootEl =
-        selector !== null
-          ? document.querySelector(selector)
-          : (document.body ?? document.documentElement);
-      const serialized = rootEl !== null ? serializeNode(rootEl, false, 0) : null;
-
-      const tree: SemanticElementNode =
-        serialized !== null && serialized.kind === "element"
-          ? serialized
-          : { kind: "element", tag: "body", attrs: {}, children: [] };
-
+    // Resolve <slot> projection inside Shadow DOM cleanly.
+    if (pierceShadow && tag === "slot" && el instanceof HTMLSlotElement) {
+      const assigned = el.assignedNodes({ flatten: true });
+      const projected: SemanticDomNode[] = [];
+      for (const item of assigned) {
+        const converted = serializeNode(item, false, depth + 1);
+        if (converted !== null) {
+          projected.push(converted);
+        }
+      }
       return {
-        tree,
-        title: document.title,
-        url: window.location.href,
+        kind: "element",
+        tag: "span",
+        attrs: {},
+        children: projected,
       };
-    },
-    { selector: options.selector ?? null, pierceShadow: pierce },
-  );
+    }
+
+    const attrs: Record<string, string> = {};
+    for (const attr of Array.from(el.attributes)) {
+      attrs[attr.name] = attr.value;
+    }
+
+    const children: SemanticDomNode[] = [];
+    if (pierceShadow && el.shadowRoot !== null) {
+      const shadowChildren: SemanticDomNode[] = [];
+      for (const child of Array.from(el.shadowRoot.childNodes)) {
+        const converted = serializeNode(child, true, depth + 1);
+        if (converted !== null) {
+          shadowChildren.push(converted);
+        }
+      }
+      children.push({
+        kind: "element",
+        tag: "div",
+        attrs: {},
+        children: shadowChildren,
+        fromShadowRoot: true,
+      });
+    } else {
+      for (const child of Array.from(el.childNodes)) {
+        const converted = serializeNode(child, false, depth + 1);
+        if (converted !== null) {
+          children.push(converted);
+        }
+      }
+    }
+
+    const extra: { checked?: boolean; value?: string } = {};
+    if (el instanceof HTMLInputElement) {
+      if (el.type === "checkbox" || el.type === "radio") {
+        extra.checked = el.checked;
+      } else if (el.type !== "password") {
+        extra.value = el.value;
+      }
+    }
+
+    return {
+      kind: "element",
+      tag,
+      attrs,
+      children,
+      ...(fromShadow ? { fromShadowRoot: true } : {}),
+      ...extra,
+    };
+  }
+
+  const rootEl =
+    selector !== null
+      ? document.querySelector(selector)
+      : (document.body ?? document.documentElement);
+  const serialized = rootEl !== null ? serializeNode(rootEl, false, 0) : null;
+
+  const tree: SemanticElementNode =
+    serialized !== null && serialized.kind === "element"
+      ? serialized
+      : { kind: "element", tag: "body", attrs: {}, children: [] };
+
+  return {
+    tree,
+    title: document.title,
+    url: window.location.href,
+  };
+}
+
+async function captureSemanticDomTree(
+  target: Page | Frame,
+  options: { readonly selector?: string; readonly pierceShadowDom?: boolean } = {},
+): Promise<CapturedSemanticDom> {
+  const args = {
+    selector: options.selector ?? null,
+    pierceShadow: options.pierceShadowDom !== false,
+  };
+  if ("mainFrame" in target) {
+    return await target.evaluate(captureDomInBrowser, args);
+  }
+  return await target.evaluate(captureDomInBrowser, args);
+}
+
+interface ChildFrameMetadata {
+  readonly visible: boolean;
+  readonly title: string;
+  readonly src: string;
+}
+
+async function inspectChildFrameElement(frame: Frame): Promise<ChildFrameMetadata> {
+  const fallbackName = typeof frame.name === "function" ? frame.name().trim() : "";
+  const fallbackUrl = typeof frame.url === "function" ? frame.url().trim() : "";
+  if (typeof frame.frameElement !== "function") {
+    return { visible: true, title: fallbackName, src: fallbackUrl };
+  }
+  const handle = await frame.frameElement().catch(() => null);
+  if (handle === null) {
+    return { visible: true, title: fallbackName, src: fallbackUrl };
+  }
+  try {
+    return await handle.evaluate((el: Element) => {
+      if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
+        return { visible: false, title: "", src: "" };
+      }
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") {
+        return { visible: false, title: "", src: "" };
+      }
+      const rect = el.getBoundingClientRect();
+      const visible = rect.width > 0 && rect.height > 0;
+      const title = (
+        el.getAttribute("title") ??
+        el.getAttribute("aria-label") ??
+        el.getAttribute("name") ??
+        ""
+      ).trim();
+      const src = (el.getAttribute("src") ?? "").trim();
+      return { visible, title, src };
+    });
+  } catch {
+    return { visible: true, title: fallbackName, src: fallbackUrl };
+  } finally {
+    await handle.dispose().catch(() => {});
+  }
+}
+
+interface CapturedChildFrame {
+  readonly dom: CapturedSemanticDom;
+  readonly title: string;
+  readonly src: string;
+}
+
+async function captureVisibleChildFrames(
+  page: Page,
+  pierceShadowDom: boolean,
+): Promise<readonly CapturedChildFrame[]> {
+  if (typeof page.frames !== "function" || typeof page.mainFrame !== "function") {
+    return [];
+  }
+  const mainFrame = page.mainFrame();
+  const candidates = page.frames().filter((frame) => frame !== mainFrame && !frame.isDetached());
+  const captured: CapturedChildFrame[] = [];
+
+  for (const frame of candidates) {
+    try {
+      const frameMeta = await inspectChildFrameElement(frame);
+      if (!frameMeta.visible || frame.isDetached()) {
+        continue;
+      }
+      const dom = await captureSemanticDomTree(frame, { pierceShadowDom });
+      const rawUrl = (dom.url || frame.url()).trim();
+      const isBlankUrl = rawUrl.length === 0 || rawUrl === "about:blank";
+      const hasVisibleText = normalizeInlineWhitespace(extractRawText(dom.tree)).trim().length > 0;
+      if (isBlankUrl && !hasVisibleText) {
+        continue;
+      }
+      const frameName = typeof frame.name === "function" ? frame.name().trim() : "";
+      const title = dom.title.trim() || frameMeta.title || frameName;
+      const src = rawUrl || frameMeta.src;
+      captured.push({ dom, title, src });
+    } catch {
+      // Ignore detached, cross-origin-restricted, or navigating child frames gracefully.
+    }
+  }
+
+  return captured;
 }
 
 /**
- * Extract clean semantic HTML from the live page (with open Shadow DOM piercing & bloat removal).
+ * Extract clean semantic HTML from the live page (with open Shadow DOM piercing,
+ * visible child iframe inclusion, & bloat removal).
  */
 export async function getCleanHTML(page: Page, options: CleanHtmlOptions = {}): Promise<string> {
+  const pierceShadowDom = options.pierceShadowDom !== false;
   const { tree } = await captureSemanticDomTree(page, {
     ...(options.selector !== undefined ? { selector: options.selector } : {}),
-    ...(options.pierceShadowDom !== undefined ? { pierceShadowDom: options.pierceShadowDom } : {}),
+    pierceShadowDom,
   });
-  let html = renderSemanticTreeToCleanHtml(tree, 0).trim();
+
+  const sections: string[] = [];
+  const mainHtml = renderSemanticTreeToCleanHtml(tree, 0).trim();
+  if (mainHtml.length > 0) {
+    sections.push(mainHtml);
+  }
+
+  if (options.selector === undefined) {
+    const childFrames = await captureVisibleChildFrames(page, pierceShadowDom);
+    for (const child of childFrames) {
+      const childHtml = renderSemanticTreeToCleanHtml(child.dom.tree, 1).trim();
+      if (childHtml.length === 0) {
+        continue;
+      }
+      const attrs: string[] = [];
+      if (child.title.length > 0) {
+        attrs.push(`title="${escapeHtmlAttr(scrubSensitiveText(child.title))}"`);
+      }
+      if (child.src.length > 0) {
+        attrs.push(`src="${escapeHtmlAttr(scrubSensitiveText(child.src))}"`);
+      }
+      const attrSuffix = attrs.length > 0 ? ` ${attrs.join(" ")}` : "";
+      sections.push(`<iframe${attrSuffix}>\n  ${childHtml}\n</iframe>`);
+    }
+  }
+
+  let html = sections.join("\n").trim();
   if (options.maxChars !== undefined && html.length > options.maxChars) {
     const marker = "\n<!-- truncated -->";
     html = `${html.slice(0, Math.max(0, options.maxChars - marker.length))}${marker}`;
@@ -1114,25 +1382,85 @@ export async function getCleanHTML(page: Page, options: CleanHtmlOptions = {}): 
 
 /**
  * Pure-DOM Shadow-piercing Markdown extractor converting live rendered DOM (including open
- * Shadow roots and projected `<slot>`s) into clean GitHub-Flavored Markdown with nav/script/hidden
- * bloat removed.
+ * Shadow roots, projected `<slot>`s, open dialog portals, ARIA grids, and visible child iframes)
+ * into clean GitHub-Flavored Markdown with nav/script/hidden bloat removed.
  */
 export async function getPageMarkdown(
   page: Page,
   options: MarkdownExtractionOptions = {},
 ): Promise<PageMarkdownResult> {
+  const { maxChars, ...renderOptions } = options;
   const { tree, title, url } = await captureSemanticDomTree(page, {
     ...(options.selector !== undefined ? { selector: options.selector } : {}),
     pierceShadowDom: true,
   });
-  const rendered = renderSemanticTreeToMarkdown(tree, {
-    ...options,
+  const mainRendered = renderSemanticTreeToMarkdown(tree, {
+    ...renderOptions,
     baseUrl: options.baseUrl ?? url,
   });
+
+  const sections: string[] = [];
+  if (mainRendered.markdown.length > 0) {
+    sections.push(mainRendered.markdown);
+  }
+
+  let headings = mainRendered.stats.headings;
+  let tables = mainRendered.stats.tables;
+  let codeBlocks = mainRendered.stats.codeBlocks;
+  let links = mainRendered.stats.links;
+  let listItems = mainRendered.stats.listItems;
+  let shadowRootsPierced = mainRendered.stats.shadowRootsPierced;
+
+  if (options.selector === undefined) {
+    const childFrames = await captureVisibleChildFrames(page, true);
+    for (const child of childFrames) {
+      const childBaseUrl =
+        child.src.length > 0 && child.src !== "about:blank" ? child.src : (options.baseUrl ?? url);
+      const childRendered = renderSemanticTreeToMarkdown(child.dom.tree, {
+        ...renderOptions,
+        mainContentOnly: false,
+        baseUrl: childBaseUrl,
+      });
+      if (childRendered.markdown.length === 0) {
+        continue;
+      }
+      headings += childRendered.stats.headings;
+      tables += childRendered.stats.tables;
+      codeBlocks += childRendered.stats.codeBlocks;
+      links += childRendered.stats.links;
+      listItems += childRendered.stats.listItems;
+      shadowRootsPierced += childRendered.stats.shadowRootsPierced;
+      const frameLabel = scrubSensitiveText(child.title || child.src);
+      const header =
+        frameLabel.length > 0 ? `## Embedded Frame: ${frameLabel}` : "## Embedded Frame";
+      sections.push(`${header}\n\n${childRendered.markdown}`);
+    }
+  }
+
+  let markdown = normalizeMarkdownLines(sections.join("\n\n"));
+  if (maxChars !== undefined && markdown.length > maxChars) {
+    const marker = "\n\n...[truncated]";
+    markdown = `${markdown.slice(0, Math.max(0, maxChars - marker.length))}${marker}`;
+  }
+
+  const wordCount =
+    markdown.length === 0 ? 0 : markdown.split(/\s+/).filter((w) => w.length > 0).length;
+
   return {
-    ...rendered,
+    markdown,
     title,
     url,
+    charCount: markdown.length,
+    approxTokens: Math.ceil(markdown.length / 4),
+    wordCount,
+    stats: {
+      headings,
+      tables,
+      codeBlocks,
+      links,
+      listItems,
+      shadowRootsPierced,
+    },
   };
 }
 

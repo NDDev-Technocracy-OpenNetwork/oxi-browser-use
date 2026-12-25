@@ -24,6 +24,7 @@ import {
   probeSandboxedBrowserAvailability,
   refToLocator,
   releasePage,
+  resolveContainedArtifactPath,
   SessionDownloads,
   screenshotWithAccessibilityLabels,
   waitForPageLoad,
@@ -216,6 +217,39 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
       const heartbeat = logs.find((entry) => entry.text === "toast-heartbeat");
       expect(heartbeat).toBeDefined();
       expect(heartbeat?.count).toBe(3);
+
+      // Child iframe extraction on /product-shadow-iframe (Markdown + Clean HTML).
+      await handle.page.goto(`${fixtureServer.url}/product-shadow-iframe`);
+      await waitForPageLoad(handle.page, { networkIdleMs: 100 });
+      const productMd = await getPageMarkdown(handle.page);
+      expect(productMd.markdown).toContain("Embedded Warranty Addendum");
+      expect(productMd.markdown).toContain("99.95% uptime SLA");
+      expect(productMd.markdown).toContain("30-day enterprise refund window");
+      const productHtml = await getCleanHTML(handle.page);
+      expect(productHtml).toContain("<iframe");
+      expect(productHtml).toContain("Embedded Warranty Addendum");
+
+      // Contained absolute artifact path from resolveContainedArtifactPath() succeeds.
+      const absShotPath = resolveContainedArtifactPath(
+        handle.session.artifactsDir,
+        "shots/abs-clean.png",
+      );
+      const absClean = await captureCleanScreenshot(handle.page, {
+        artifactsDir: handle.session.artifactsDir,
+        outputPath: absShotPath,
+        cdpSessions: handle.session.cdpSessions,
+      });
+      expect(absClean.path).toBe(absShotPath);
+      expect(existsSync(absShotPath)).toBe(true);
+
+      // Live role="alert" container preserved in accessibility snapshot.
+      await handle.page.goto(`${fixtureServer.url}/form`);
+      await handle.page.locator("#btn-step1-next").click();
+      const alertSnap = await captureAccessibilitySnapshot(handle.page, {
+        cdpSessions: handle.session.cdpSessions,
+      });
+      expect(alertSnap.fullText).toContain("- alert");
+      expect(alertSnap.fullText).toContain("Full Name is required");
     } finally {
       await handle.close();
     }

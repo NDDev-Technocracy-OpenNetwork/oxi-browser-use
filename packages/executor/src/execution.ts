@@ -375,15 +375,33 @@ export interface ExecutionResponse {
   };
 }
 
-function serializeValueForOutput(value: unknown): string {
+function jsonOutputReplacer(this: Record<string, unknown>, key: string, val: unknown): unknown {
+  const raw = this[key];
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+    return `[Buffer ${raw.byteLength} bytes]`;
+  }
+  if (raw instanceof Map) {
+    return Object.fromEntries(raw.entries());
+  }
+  if (raw instanceof Set) {
+    return Array.from(raw.values());
+  }
+  return val;
+}
+
+export function serializeValueForOutput(value: unknown): string {
   if (value === undefined) {
     return "";
   }
   if (typeof value === "string") {
     return value;
   }
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    return `[Buffer ${value.byteLength} bytes]`;
+  }
   try {
-    return JSON.stringify(value, null, 2);
+    const serialized = JSON.stringify(value, jsonOutputReplacer, 2);
+    return typeof serialized === "string" ? serialized : String(value);
   } catch {
     return utilInspect(value, { depth: 4, maxArrayLength: 100, colors: false });
   }
@@ -728,14 +746,21 @@ export class ExecutorEngine {
           return await inspect(requirePage(), target, refMap ?? this.lastSnapshotRefs);
         }),
       waitForPageLoad: async (opts?: Parameters<typeof waitForPageLoad>[1]) =>
-        ctx.steps.step("waitForPageLoad", async () =>
-          waitForPageLoad(requirePage(), {
+        ctx.steps.step("waitForPageLoad", async () => {
+          const res = await waitForPageLoad(requirePage(), {
             ...opts,
             signal: ctx.abortController.signal,
-          }),
-        ),
-      getLatestLogs: (opts?: Parameters<typeof getLatestLogs>[1]) =>
-        getLatestLogs(requireSession(), opts),
+          });
+          await session?.logs.flushPendingBodies(250);
+          return res;
+        }),
+      getLatestLogs: async (opts?: Parameters<typeof getLatestLogs>[1]) =>
+        ctx.steps.step("getLatestLogs", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          const activeSession = requireSession();
+          await activeSession.logs.flushPendingBodies(250);
+          return getLatestLogs(activeSession.logs, opts);
+        }),
       getCDPSession: async () =>
         raceWithAbort(ctx.abortController.signal, async () =>
           getCDPSession(requirePage(), session?.cdpSessions),

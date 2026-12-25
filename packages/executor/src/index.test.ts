@@ -16,11 +16,13 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import type { Browser, BrowserContext, CDPSession, Page } from "playwright-core";
+import type { Browser, BrowserContext, CDPSession, Frame, Page, Response } from "playwright-core";
+import { serializeValueForOutput } from "./execution.ts";
 import {
   assertSandboxedChromiumLaunch,
   buildBadgeOverlayCss,
   buildMinimalExecutorEnv,
+  captureCleanScreenshot,
   cleanHtmlString,
   computeBadgePlacements,
   connectSessionOverUnixSocket,
@@ -35,7 +37,9 @@ import {
   foldConsecutiveLines,
   formatAccessibilitySnapshot,
   formatBoundedOutput,
+  getCleanHTML,
   getLatestLogs,
+  getPageMarkdown,
   intersectRects,
   normalizeSnapshotRef,
   PageLogCollector,
@@ -1912,6 +1916,22 @@ describe("visual geometry, PNG IHDR parsing & badge clamping", () => {
   });
 });
 
+function makeMockHttpResponse(opts: {
+  readonly status: number;
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly bodyText?: () => Promise<string>;
+}): Response {
+  return {
+    status: () => opts.status,
+    url: () => opts.url,
+    request: () => ({ method: () => opts.method }),
+    headers: () => opts.headers,
+    text: opts.bodyText ?? (async () => ""),
+  } as unknown as Response;
+}
+
 describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
   test("converts semantic DOM tree (including Shadow roots, tables, code, lists) while stripping nav/script bloat", () => {
     const docTree: SemanticElementNode = {
@@ -2067,5 +2087,1040 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
 
     const errorsOnly = getLatestLogs(collector, { level: "error" });
     expect(errorsOnly.every((e) => e.level === "error")).toBe(true);
+  });
+
+  test("preserves open dialog portals outside <main> while stripping closed, hidden, and cookie decoys", () => {
+    const docTree: SemanticElementNode = {
+      kind: "element",
+      tag: "body",
+      attrs: {},
+      children: [
+        {
+          kind: "element",
+          tag: "nav",
+          attrs: {},
+          children: [{ kind: "text", text: "PORTAL_NAV_NOISE" }],
+        },
+        {
+          kind: "element",
+          tag: "main",
+          attrs: {},
+          children: [
+            {
+              kind: "element",
+              tag: "h1",
+              attrs: {},
+              children: [{ kind: "text", text: "Operations Overview" }],
+            },
+            {
+              kind: "element",
+              tag: "p",
+              attrs: {},
+              children: [
+                { kind: "text", text: "Primary dashboard content with enough characters." },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "dialog",
+              attrs: { open: "" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "p",
+                  attrs: {},
+                  children: [{ kind: "text", text: "Inline Main Dialog Once" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "dialog",
+          attrs: { open: "" },
+          children: [
+            {
+              kind: "element",
+              tag: "h2",
+              attrs: {},
+              children: [{ kind: "text", text: "Urgent Maintenance Advisory" }],
+            },
+            {
+              kind: "element",
+              tag: "p",
+              attrs: {},
+              children: [{ kind: "text", text: "Failover window begins at 14:00 UTC." }],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { id: "portal-root" },
+          children: [
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "alertdialog" },
+              children: [{ kind: "text", text: "Session expires in 2 minutes." }],
+            },
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "dialog" },
+              children: [{ kind: "text", text: "Portal Modal Confirmation" }],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "dialog",
+          attrs: {},
+          children: [{ kind: "text", text: "CLOSED_DIALOG_SHOULD_NOT_APPEAR" }],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { hidden: "" },
+          children: [
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "dialog" },
+              children: [{ kind: "text", text: "HIDDEN_PORTAL_DECOY" }],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { role: "dialog", "aria-hidden": "true" },
+          children: [{ kind: "text", text: "ARIA_HIDDEN_PORTAL_DECOY" }],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { role: "dialog", "aria-label": "Cookie consent" },
+          children: [{ kind: "text", text: "COOKIE_PORTAL_DECOY" }],
+        },
+      ],
+    };
+
+    const md = renderSemanticTreeToMarkdown(docTree);
+    expect(md.markdown).toContain("# Operations Overview");
+    expect(md.markdown).toContain("## Urgent Maintenance Advisory");
+    expect(md.markdown).toContain("Failover window begins at 14:00 UTC.");
+    expect(md.markdown).toContain("Session expires in 2 minutes.");
+    expect(md.markdown).toContain("Portal Modal Confirmation");
+    expect(md.markdown.split("Inline Main Dialog Once")).toHaveLength(2);
+    expect(md.markdown).not.toContain("PORTAL_NAV_NOISE");
+    expect(md.markdown).not.toContain("CLOSED_DIALOG_SHOULD_NOT_APPEAR");
+    expect(md.markdown).not.toContain("HIDDEN_PORTAL_DECOY");
+    expect(md.markdown).not.toContain("ARIA_HIDDEN_PORTAL_DECOY");
+    expect(md.markdown).not.toContain("COOKIE_PORTAL_DECOY");
+  });
+
+  test("renders ARIA role=grid, role=table, and role=treegrid as GFM tables and falls back when empty", () => {
+    const gridTree: SemanticElementNode = {
+      kind: "element",
+      tag: "body",
+      attrs: {},
+      children: [
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { role: "grid", "aria-label": "Deployments" },
+          children: [
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "rowgroup" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "row" },
+                  children: [
+                    {
+                      kind: "element",
+                      tag: "div",
+                      attrs: { role: "columnheader" },
+                      children: [{ kind: "text", text: "Service" }],
+                    },
+                    {
+                      kind: "element",
+                      tag: "div",
+                      attrs: { role: "columnheader" },
+                      children: [{ kind: "text", text: "Status" }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { id: "grid-body" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "row" },
+                  children: [
+                    {
+                      kind: "element",
+                      tag: "div",
+                      attrs: { role: "rowheader" },
+                      children: [{ kind: "text", text: "edge-api" }],
+                    },
+                    {
+                      kind: "element",
+                      tag: "div",
+                      attrs: { role: "gridcell" },
+                      children: [{ kind: "text", text: "Healthy | Primary" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { role: "table" },
+          children: [
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "row" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "columnheader" },
+                  children: [{ kind: "text", text: "Key" }],
+                },
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "columnheader" },
+                  children: [{ kind: "text", text: "Value" }],
+                },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "row" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "cell" },
+                  children: [{ kind: "text", text: "region" }],
+                },
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "cell" },
+                  children: [{ kind: "text", text: "eu-central-1" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { role: "treegrid" },
+          children: [
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "row" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "columnheader" },
+                  children: [{ kind: "text", text: "Node" }],
+                },
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "columnheader" },
+                  children: [{ kind: "text", text: "State" }],
+                },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "div",
+              attrs: { role: "row" },
+              children: [
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "gridcell" },
+                  children: [{ kind: "text", text: "worker-1" }],
+                },
+                {
+                  kind: "element",
+                  tag: "div",
+                  attrs: { role: "gridcell" },
+                  children: [{ kind: "text", text: "ready" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "element",
+          tag: "div",
+          attrs: { role: "grid" },
+          children: [
+            {
+              kind: "element",
+              tag: "p",
+              attrs: {},
+              children: [{ kind: "text", text: "Fallback empty grid notice" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const md = renderSemanticTreeToMarkdown(gridTree);
+    expect(md.stats.tables).toBe(3);
+    expect(md.markdown).toContain("| Service | Status |");
+    expect(md.markdown).toContain("| edge-api | Healthy \\| Primary |");
+    expect(md.markdown).toContain("| Key | Value |");
+    expect(md.markdown).toContain("| region | eu-central-1 |");
+    expect(md.markdown).toContain("| Node | State |");
+    expect(md.markdown).toContain("| worker-1 | ready |");
+    expect(md.markdown).toContain("Fallback empty grid notice");
+  });
+
+  test("extracts visible child iframes in getPageMarkdown and getCleanHTML while ignoring hidden, detached, and inaccessible frames", async () => {
+    const mainTree: SemanticElementNode = {
+      kind: "element",
+      tag: "body",
+      attrs: {},
+      children: [
+        {
+          kind: "element",
+          tag: "main",
+          attrs: {},
+          children: [
+            {
+              kind: "element",
+              tag: "h1",
+              attrs: {},
+              children: [{ kind: "text", text: "Host Page Title" }],
+            },
+            {
+              kind: "element",
+              tag: "p",
+              attrs: {},
+              children: [{ kind: "text", text: "Main frame body content for extraction." }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const childTree: SemanticElementNode = {
+      kind: "element",
+      tag: "body",
+      attrs: {},
+      children: [
+        {
+          kind: "element",
+          tag: "h2",
+          attrs: {},
+          children: [{ kind: "text", text: "Cross-Origin Billing Widget" }],
+        },
+        {
+          kind: "element",
+          tag: "table",
+          attrs: {},
+          children: [
+            {
+              kind: "element",
+              tag: "tr",
+              attrs: {},
+              children: [
+                {
+                  kind: "element",
+                  tag: "th",
+                  attrs: {},
+                  children: [{ kind: "text", text: "Plan" }],
+                },
+                {
+                  kind: "element",
+                  tag: "th",
+                  attrs: {},
+                  children: [{ kind: "text", text: "Price" }],
+                },
+              ],
+            },
+            {
+              kind: "element",
+              tag: "tr",
+              attrs: {},
+              children: [
+                {
+                  kind: "element",
+                  tag: "td",
+                  attrs: {},
+                  children: [{ kind: "text", text: "Pro" }],
+                },
+                {
+                  kind: "element",
+                  tag: "td",
+                  attrs: {},
+                  children: [{ kind: "text", text: "$49" }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const mainFrame = {
+      isDetached: () => false,
+      url: () => "http://127.0.0.1:4100/host",
+      name: () => "",
+    } as unknown as Frame;
+
+    const visibleChildFrame = {
+      isDetached: () => false,
+      url: () => "http://127.0.0.1:4200/widget?token=secret99",
+      name: () => "billing-frame",
+      frameElement: async () => ({
+        evaluate: async () => ({
+          visible: true,
+          title: "Billing Frame",
+          src: "http://127.0.0.1:4200/widget?token=secret99",
+        }),
+        dispose: async () => {},
+      }),
+      evaluate: async () => ({
+        tree: childTree,
+        title: "Cross-Origin Billing",
+        url: "http://127.0.0.1:4200/widget?token=secret99",
+      }),
+    } as unknown as Frame;
+
+    const hiddenChildFrame = {
+      isDetached: () => false,
+      url: () => "http://127.0.0.1:4200/hidden-tracker",
+      name: () => "tracker",
+      frameElement: async () => ({
+        evaluate: async () => ({ visible: false, title: "", src: "" }),
+        dispose: async () => {},
+      }),
+      evaluate: async () => ({
+        tree: {
+          kind: "element",
+          tag: "body",
+          attrs: {},
+          children: [{ kind: "text", text: "HIDDEN_IFRAME_DECOY" }],
+        } satisfies SemanticElementNode,
+        title: "Tracker",
+        url: "http://127.0.0.1:4200/hidden-tracker",
+      }),
+    } as unknown as Frame;
+
+    const detachedChildFrame = {
+      isDetached: () => true,
+      url: () => "http://127.0.0.1:4200/detached",
+      name: () => "detached",
+      evaluate: async () => {
+        throw new Error("should not evaluate detached frame");
+      },
+    } as unknown as Frame;
+
+    const throwingChildFrame = {
+      isDetached: () => false,
+      url: () => "http://127.0.0.1:4200/blocked",
+      name: () => "blocked",
+      frameElement: async () => null,
+      evaluate: async () => {
+        throw new Error("Execution context was destroyed");
+      },
+    } as unknown as Frame;
+
+    const blankEmptyFrame = {
+      isDetached: () => false,
+      url: () => "about:blank",
+      name: () => "",
+      frameElement: async () => null,
+      evaluate: async () => ({
+        tree: {
+          kind: "element",
+          tag: "body",
+          attrs: {},
+          children: [],
+        } satisfies SemanticElementNode,
+        title: "",
+        url: "about:blank",
+      }),
+    } as unknown as Frame;
+
+    const mockPage = {
+      mainFrame: () => mainFrame,
+      frames: () => [
+        mainFrame,
+        visibleChildFrame,
+        hiddenChildFrame,
+        detachedChildFrame,
+        throwingChildFrame,
+        blankEmptyFrame,
+      ],
+      evaluate: async () => ({
+        tree: mainTree,
+        title: "Host Page",
+        url: "http://127.0.0.1:4100/host",
+      }),
+    } as unknown as Page;
+
+    const md = await getPageMarkdown(mockPage);
+    expect(md.markdown).toContain("# Host Page Title");
+    expect(md.markdown).toContain("## Embedded Frame: Cross-Origin Billing");
+    expect(md.markdown).toContain("## Cross-Origin Billing Widget");
+    expect(md.markdown).toContain("| Pro | $49 |");
+    expect(md.markdown).not.toContain("HIDDEN_IFRAME_DECOY");
+    expect(md.stats.headings).toBe(2);
+    expect(md.stats.tables).toBe(1);
+
+    const truncatedMd = await getPageMarkdown(mockPage, { maxChars: 90 });
+    expect(truncatedMd.markdown.length).toBeLessThanOrEqual(90);
+    expect(truncatedMd.markdown).toContain("...[truncated]");
+
+    const cleanHtml = await getCleanHTML(mockPage);
+    expect(cleanHtml).toContain("<h1>Host Page Title</h1>");
+    expect(cleanHtml).toContain(
+      '<iframe title="Cross-Origin Billing" src="http://127.0.0.1:4200/widget?token=[REDACTED]">',
+    );
+    expect(cleanHtml).toContain("<h2>Cross-Origin Billing Widget</h2>");
+    expect(cleanHtml).not.toContain("secret99");
+    expect(cleanHtml).not.toContain("HIDDEN_IFRAME_DECOY");
+
+    // Selector-scoped calls stay scoped strictly to the main frame selector.
+    const scopedMd = await getPageMarkdown(mockPage, { selector: "main" });
+    expect(scopedMd.markdown).not.toContain("Cross-Origin Billing Widget");
+    const scopedHtml = await getCleanHTML(mockPage, { selector: "main" });
+    expect(scopedHtml).not.toContain("<iframe");
+  });
+
+  test("PageLogCollector captures bounded scrubbed HTTP >= 400 response bodies and flushes cleanly in ExecutorEngine", async () => {
+    const collector = new PageLogCollector(20);
+    const pageEmitter = new EventEmitter();
+    const mockPage = Object.assign(pageEmitter, {
+      url: () => "http://127.0.0.1/checkout",
+      isClosed: () => false,
+    }) as unknown as Page;
+
+    collector.attachPage(mockPage);
+
+    const syntheticPat = ["ghp", "_", "1234567890abcdef1234567890"].join("");
+
+    // 1. 503 JSON error with embedded secrets
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 503,
+        method: "POST",
+        url: "http://127.0.0.1/api/checkout?api_key=leak-me",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        bodyText: async () => {
+          await Bun.sleep(10);
+          return JSON.stringify({
+            error: "upstream_unavailable",
+            retryAfterMs: 500,
+            debugAuth: `Bearer topsecret-abc123 ${syntheticPat}`,
+          });
+        },
+      }),
+    );
+
+    // 2. 422 problem+json error
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 422,
+        method: "PUT",
+        url: "http://127.0.0.1/api/order",
+        headers: { "Content-Type": "application/problem+json" },
+        bodyText: async () => '{"title":"Invalid quantity","detail":"must be >= 1"}',
+      }),
+    );
+
+    // 3. Oversized 500 plain-text body (> 2048 chars)
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 500,
+        method: "GET",
+        url: "http://127.0.0.1/api/huge-error",
+        headers: { "content-type": "text/plain" },
+        bodyText: async () => `ERR:${"A".repeat(4_000)}`,
+      }),
+    );
+
+    // 4. Binary 500 response should NOT read body
+    let binaryReadAttempted = false;
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 500,
+        method: "GET",
+        url: "http://127.0.0.1/assets/broken.png",
+        headers: { "content-type": "image/png" },
+        bodyText: async () => {
+          binaryReadAttempted = true;
+          return "binary-png";
+        },
+      }),
+    );
+
+    // 5. Throwing res.text() is ignored gracefully while preserving status log
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 502,
+        method: "GET",
+        url: "http://127.0.0.1/api/closed",
+        headers: { "content-type": "application/json" },
+        bodyText: async () => {
+          throw new Error("Protocol error: No resource with given identifier found");
+        },
+      }),
+    );
+
+    // 6. 200 OK is ignored
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 200,
+        method: "GET",
+        url: "http://127.0.0.1/api/ok",
+        headers: { "content-type": "application/json" },
+        bodyText: async () => '{"ok":true}',
+      }),
+    );
+
+    await collector.flushPendingBodies(250);
+    const logs = getLatestLogs(collector);
+    expect(logs).toHaveLength(5);
+
+    const err503 = logs[0];
+    expect(err503?.status).toBe(503);
+    expect(err503?.method).toBe("POST");
+    expect(err503?.level).toBe("error");
+    expect(err503?.requestUrl).toContain("api_key=[REDACTED]");
+    expect(err503?.requestUrl).not.toContain("leak-me");
+    expect(err503?.responseBody).toContain('"error":"upstream_unavailable"');
+    expect(err503?.responseBody).toContain("Bearer [REDACTED]");
+    expect(err503?.responseBody).toContain("[REDACTED_TOKEN]");
+    expect(err503?.responseBody).not.toContain("topsecret-abc123");
+    expect(err503?.responseBody).not.toContain(syntheticPat);
+    expect(err503?.text).toContain("HTTP 503 | body:");
+
+    const err422 = logs[1];
+    expect(err422?.status).toBe(422);
+    expect(err422?.level).toBe("warn");
+    expect(err422?.responseBody).toContain("Invalid quantity");
+
+    const errHuge = logs[2];
+    expect(errHuge?.responseBody).toBeDefined();
+    expect(errHuge?.responseBody?.length ?? 0).toBeLessThanOrEqual(2_048);
+    expect(errHuge?.responseBody?.endsWith("...[truncated]")).toBe(true);
+
+    const errBinary = logs[3];
+    expect(binaryReadAttempted).toBe(false);
+    expect(errBinary?.responseBody).toBeUndefined();
+
+    const errClosed = logs[4];
+    expect(errClosed?.status).toBe(502);
+    expect(errClosed?.responseBody).toBeUndefined();
+
+    // Verify bounded flush does not hang on a stuck body read.
+    pageEmitter.emit(
+      "response",
+      makeMockHttpResponse({
+        status: 504,
+        method: "GET",
+        url: "http://127.0.0.1/api/stuck",
+        headers: { "content-type": "application/json" },
+        bodyText: () => new Promise<string>(() => {}),
+      }),
+    );
+    const t0 = performance.now();
+    await collector.flushPendingBodies(35);
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    // Verify ExecutorEngine getLatestLogs() automatically flushes pending 503 JSON bodies.
+    const artifactsDir = mkdtempSync(join(tmpdir(), "oxi-bu-logs-exec-"));
+    try {
+      const execPageEmitter = new EventEmitter();
+      const execMockCdp = {
+        send: async () => ({}),
+        on: () => {},
+        off: () => {},
+      } as unknown as CDPSession;
+      const execMockPage = Object.assign(execPageEmitter, {
+        url: () => "http://127.0.0.1/app",
+        isClosed: () => false,
+        context: () => ({ newCDPSession: async () => execMockCdp }),
+      }) as unknown as Page;
+      const execMockContext = {
+        pages: () => [execMockPage],
+        newPage: async () => execMockPage,
+        on: () => {},
+      } as unknown as BrowserContext;
+      const execMockBrowser = {
+        close: async () => {},
+      } as unknown as Browser;
+      const execSession = new ExecutorSession({
+        browser: execMockBrowser,
+        context: execMockContext,
+        page: execMockPage,
+        artifactsDir,
+      });
+      execSession.cdpSessions.set(execMockPage, execMockCdp);
+
+      const engine = new ExecutorEngine({ session: execSession, artifactsDir });
+      execPageEmitter.emit(
+        "response",
+        makeMockHttpResponse({
+          status: 503,
+          method: "POST",
+          url: "http://127.0.0.1/api/submit",
+          headers: { "content-type": "application/json" },
+          bodyText: async () => {
+            await Bun.sleep(25);
+            return '{"code":"RETRY_LATER","detail":"maintenance"}';
+          },
+        }),
+      );
+      const res = await engine.execute({
+        id: "logs-flush",
+        code: "return await getLatestLogs();",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain("RETRY_LATER");
+      expect(res.output).toContain("HTTP 503 | body:");
+    } finally {
+      rmSync(artifactsDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Round 1 executor quality regressions (issue #67)", () => {
+  test("screenshot helpers accept contained absolute paths while blocking external absolute paths and symlink escapes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "oxi-bu-abs-shot-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "oxi-bu-abs-shot-out-"));
+    try {
+      const mockCdp = {
+        async send(method: string): Promise<unknown> {
+          if (method === "Page.getFrameTree") {
+            return { frameTree: { frame: { id: "main-frame" } } };
+          }
+          if (method === "CSS.createStyleSheet") {
+            return { styleSheetId: "ss-abs" };
+          }
+          return {};
+        },
+      } as unknown as CDPSession;
+      const mockPage = {
+        url: () => "http://127.0.0.1/app",
+        evaluate: async () => ({
+          width: 800,
+          height: 600,
+          devicePixelRatio: 1,
+          scrollX: 0,
+          scrollY: 0,
+        }),
+        screenshot: async () => makeSyntheticPng(800, 600),
+      } as unknown as Page;
+      const cdpSessions = new WeakMap<Page, CDPSession>([[mockPage, mockCdp]]);
+
+      const containedAbs = resolveContainedArtifactPath(root, "shots/t6_clean.png");
+      // Direct security.ts contract remains strictly relative-only.
+      expect(() => resolveContainedArtifactPath(root, containedAbs)).toThrow(
+        /escapes session boundary/,
+      );
+
+      // Screenshot helper accepts the contained absolute path returned by resolveArtifactPath().
+      const saved = await captureCleanScreenshot(mockPage, {
+        artifactsDir: root,
+        outputPath: containedAbs,
+        cdpSessions,
+      });
+      expect(saved.path).toBe(containedAbs);
+      expect(readFileSync(containedAbs).byteLength).toBe(24);
+      if (process.platform !== "win32") {
+        expect(lstatSync(containedAbs).mode & 0o777).toBe(0o600);
+      }
+
+      // External absolute paths, traversal, root itself, and symlink escapes stay strictly blocked.
+      symlinkSync(outside, join(root, "escape-dir"));
+      symlinkSync(join(outside, "dangling.png"), join(root, "dangling.png"));
+      const rejectedPaths = [
+        "/etc/passwd",
+        join(outside, "escape.png"),
+        join(root, "..", "escape.png"),
+        root,
+        join(root, "escape-dir", "victim.png"),
+        join(root, "dangling.png"),
+      ];
+      for (const badPath of rejectedPaths) {
+        await expect(
+          captureCleanScreenshot(mockPage, {
+            artifactsDir: root,
+            outputPath: badPath,
+            cdpSessions,
+          }),
+        ).rejects.toThrow(/escapes session boundary/);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("serializeValueForOutput and ExecutorEngine compact Buffers/Uint8Arrays and serialize Maps/Sets without mutating live JS objects", async () => {
+    expect(serializeValueForOutput(Buffer.alloc(51_200))).toBe("[Buffer 51200 bytes]");
+    expect(serializeValueForOutput(new Uint8Array(12))).toBe("[Buffer 12 bytes]");
+
+    const complex = {
+      path: "/tmp/shot.png",
+      buffer: Buffer.alloc(65_536),
+      bytes: new Uint8Array([1, 2, 3]),
+      refs: new Map<string, unknown>([["e1", { role: "button", raw: Buffer.from("abc") }]]),
+      tags: new Set<unknown>(["clean", Buffer.from("xy")]),
+      when: new Date("2026-12-25T00:00:00.000Z"),
+    };
+    const serialized = serializeValueForOutput(complex);
+    expect(serialized).toContain('"[Buffer 65536 bytes]"');
+    expect(serialized).toContain('"[Buffer 3 bytes]"');
+    expect(serialized).toContain('"[Buffer 2 bytes]"');
+    expect(serialized).toContain('"role": "button"');
+    expect(serialized).toContain('"clean"');
+    expect(serialized).toContain("2026-12-25T00:00:00.000Z");
+    expect(serialized).not.toContain('"type": "Buffer"');
+    expect(serialized.length).toBeLessThan(500);
+
+    const engine = new ExecutorEngine({ maxOutputChars: 10_000 });
+    const execRes = await engine.execute({
+      id: "serialize-buffer-map-set",
+      code: `
+        const buf = Buffer.alloc(60_000, 0x41);
+        state.liveIsBuffer = Buffer.isBuffer(buf) && buf.byteLength === 60_000;
+        const refs = new Map([["e1", { ref: "e1", role: "button", name: "Submit" }]]);
+        const tags = new Set(["a11y", "clean"]);
+        return { buffer: buf, refs, tags };
+      `,
+    });
+    expect(execRes.ok).toBe(true);
+    expect(execRes.truncated).toBe(false);
+    expect(execRes.output).toContain('"[Buffer 60000 bytes]"');
+    expect(execRes.output).toContain('"Submit"');
+    expect(execRes.output).toContain('"a11y"');
+    expect(execRes.output).not.toContain('"type": "Buffer"');
+    expect(engine.state.liveIsBuffer).toBe(true);
+  });
+
+  test("screenshotWithAccessibilityLabels hides scrollbars via CDP CSS before measuring viewport and element boxes", async () => {
+    const timeline: string[] = [];
+    let createCount = 0;
+    let scrollbarsHidden = false;
+
+    const mockCdp = {
+      async send(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        switch (method) {
+          case "DOM.enable":
+          case "CSS.enable":
+          case "Runtime.releaseObject":
+            return {};
+          case "Page.getFrameTree":
+            return { frameTree: { frame: { id: "main-frame" } } };
+          case "CSS.createStyleSheet":
+            createCount += 1;
+            timeline.push("createStyleSheet");
+            return { styleSheetId: "ss-single" };
+          case "CSS.setStyleSheetText": {
+            const text = typeof params?.text === "string" ? params.text : "";
+            expect(params?.styleSheetId).toBe("ss-single");
+            if (text.length === 0) {
+              scrollbarsHidden = false;
+              timeline.push("clearStyleSheet");
+            } else if (text.includes("[data-oxi-a11y-badge=")) {
+              scrollbarsHidden = true;
+              timeline.push("setOverlayCss");
+            } else if (text.includes("scrollbar-width: none")) {
+              scrollbarsHidden = true;
+              timeline.push("setCleanCss");
+            }
+            return {};
+          }
+          case "DOM.resolveNode":
+            timeline.push(`resolveNode:hidden=${String(scrollbarsHidden)}`);
+            return { object: { objectId: "obj-edge-tr" } };
+          case "Runtime.callFunctionOn": {
+            timeline.push(`measureBox:hidden=${String(scrollbarsHidden)}`);
+            // Simulate a position:fixed; right:0 button shifting 15px right when scrollbars hide.
+            const x = scrollbarsHidden ? 740 : 725;
+            return {
+              result: {
+                value: {
+                  elementBox: { x, y: 0, width: 60, height: 28 },
+                  clippedBox: { x, y: 0, width: 60, height: 28 },
+                  clippedByAncestor: false,
+                },
+              },
+            };
+          }
+          default:
+            return {};
+        }
+      },
+    } as unknown as CDPSession;
+
+    const mockPage = {
+      url: () => "http://127.0.0.1/dashboard",
+      async evaluate(fn: (...args: unknown[]) => unknown): Promise<unknown> {
+        const src = fn.toString();
+        if (src.includes("devicePixelRatio")) {
+          timeline.push(`readViewportMetrics:hidden=${String(scrollbarsHidden)}`);
+          return { width: 800, height: 600, devicePixelRatio: 1, scrollX: 0, scrollY: 0 };
+        }
+        if (src.includes("data-oxi-a11y-overlay")) {
+          timeline.push(src.includes("appendChild") ? "injectOverlay" : "removeOverlay");
+        }
+        return undefined;
+      },
+      async screenshot(): Promise<Buffer> {
+        timeline.push("screenshot");
+        return makeSyntheticPng(800, 600);
+      },
+    } as unknown as Page;
+
+    const snapshot: SnapshotResult = {
+      text: '- button "Edge TR" [ref=e1]',
+      fullText: '- button "Edge TR" [ref=e1]',
+      refs: new Map([
+        [
+          "e1",
+          {
+            ref: "e1",
+            role: "button",
+            name: "Edge TR",
+            backendDOMNodeId: 201,
+            frameUrl: "http://127.0.0.1/dashboard",
+            inShadowDom: false,
+            isUniqueId: false,
+            isUniqueTestId: false,
+            nthIndex: 0,
+          },
+        ],
+      ]),
+      refCount: 1,
+      approxTokens: 8,
+      frameCount: 1,
+      shadowElementCount: 0,
+    };
+
+    const res = await screenshotWithAccessibilityLabels(mockPage, {
+      snapshot,
+      cdpSessions: new WeakMap<Page, CDPSession>([[mockPage, mockCdp]]),
+    });
+
+    expect(createCount).toBe(1);
+    expect(res.badges).toHaveLength(1);
+    expect(res.badges[0]?.visibleBox.x).toBe(740);
+    expect(timeline.indexOf("setCleanCss")).toBeGreaterThan(-1);
+    expect(timeline.indexOf("setCleanCss")).toBeLessThan(
+      timeline.indexOf("readViewportMetrics:hidden=true"),
+    );
+    expect(timeline.indexOf("setCleanCss")).toBeLessThan(
+      timeline.indexOf("measureBox:hidden=true"),
+    );
+    expect(timeline.indexOf("measureBox:hidden=true")).toBeLessThan(
+      timeline.indexOf("setOverlayCss"),
+    );
+    expect(timeline.indexOf("setOverlayCss")).toBeLessThan(timeline.indexOf("screenshot"));
+    expect(timeline.indexOf("screenshot")).toBeLessThan(timeline.indexOf("clearStyleSheet"));
+  });
+
+  test("formatAccessibilitySnapshot preserves role=alert, role=status, and role=log containers with visible children", () => {
+    const axNodes: readonly RawAxNode[] = [
+      {
+        nodeId: "root",
+        role: { value: "RootWebArea" },
+        name: { value: "Checkout" },
+        childIds: ["a1", "s1", "l1", "s-empty"],
+      },
+      {
+        nodeId: "a1",
+        role: { value: "alert" },
+        name: { value: "" },
+        childIds: ["a1-t"],
+      },
+      {
+        nodeId: "a1-t",
+        role: { value: "StaticText" },
+        name: { value: "Service temporarily unavailable" },
+      },
+      {
+        nodeId: "s1",
+        role: { value: "status" },
+        name: { value: "" },
+        childIds: ["s1-wrap"],
+      },
+      {
+        nodeId: "s1-wrap",
+        role: { value: "generic" },
+        childIds: ["s1-t"],
+      },
+      {
+        nodeId: "s1-t",
+        role: { value: "StaticText" },
+        name: { value: "Draft saved" },
+      },
+      {
+        nodeId: "l1",
+        role: { value: "log" },
+        name: { value: "" },
+        childIds: ["l1-t"],
+      },
+      {
+        nodeId: "l1-t",
+        role: { value: "StaticText" },
+        name: { value: "Connected to stream" },
+      },
+      {
+        nodeId: "s-empty",
+        role: { value: "status" },
+        name: { value: "" },
+        childIds: [],
+      },
+    ];
+
+    const snap = formatAccessibilitySnapshot(axNodes);
+    expect(snap.text).toContain('  - alert\n    - text: "Service temporarily unavailable"');
+    expect(snap.text).toContain('  - status\n    - text: "Draft saved"');
+    expect(snap.text).toContain('  - log\n    - text: "Connected to stream"');
+    // Empty unnamed status shell with zero visible children is omitted.
+    expect(snap.text.split("- status")).toHaveLength(2);
+
+    const interactiveOnly = formatAccessibilitySnapshot(axNodes, [], { interactiveOnly: true });
+    expect(interactiveOnly.text).not.toContain("- alert");
+    expect(interactiveOnly.text).not.toContain("- status");
   });
 });
