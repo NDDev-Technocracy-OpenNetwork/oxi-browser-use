@@ -50,16 +50,14 @@ Template: [deploy/policies/linux/oxi-browser-use.json.example](../deploy/policie
   "3rdparty": {
     "extensions": {
       "ncglmljpkcjkpdcbhnhdajcbagigoble": {
-        "policy": {
-          "enabled": true,
-          "telemetryMode": "standard",
-          "enterpriseConsent": true,
-          "consentRevision": 1,
-          "protectedDomains": [
-            "bank.example",
-            "idp.example"
-          ]
-        }
+        "enabled": true,
+        "telemetryMode": "standard",
+        "enterpriseConsent": true,
+        "consentRevision": 1,
+        "protectedDomains": [
+          "bank.example",
+          "idp.example"
+        ]
       }
     }
   }
@@ -87,8 +85,16 @@ Template: [deploy/policies/linux/oxi-browser-use.json.example](../deploy/policie
 
 ## Managed Extension Schema
 
-Every managed policy payload under `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble.policy`
-must strictly conform to [packages/extension/managed_schema.json](../packages/extension/managed_schema.json):
+On Linux (`/etc/opt/chrome/policies/managed/*.json`), Chromium reads extension policy keys directly
+under `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble` (do **not** wrap them inside an extra
+`"policy"` object, or Chrome rejects the unknown `"policy"` key and leaves `chrome.storage.managed`
+empty). On macOS via Google Admin Console / Chrome Enterprise Core, the cloud editor wraps each
+setting in `{ "Value": ... }` (see
+[deploy/policies/macos/chrome-enterprise-core.md](../deploy/policies/macos/chrome-enterprise-core.md)),
+which Chrome delivers to `chrome.storage.managed` as the same flat keys.
+
+Every managed policy payload delivered to `chrome.storage.managed` must strictly conform to
+[packages/extension/managed_schema.json](../packages/extension/managed_schema.json):
 
 | Key | Type | Constraints | Purpose |
 |---|---|---|---|

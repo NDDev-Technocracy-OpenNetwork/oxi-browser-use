@@ -8,16 +8,14 @@
   "3rdparty": {
     "extensions": {
       "ncglmljpkcjkpdcbhnhdajcbagigoble": {
-        "policy": {
-          "enabled": true,
-          "telemetryMode": "standard",
-          "enterpriseConsent": true,
-          "consentRevision": 1,
-          "protectedDomains": [
-            "bank.example",
-            "idp.example"
-          ]
-        }
+        "enabled": true,
+        "telemetryMode": "standard",
+        "enterpriseConsent": true,
+        "consentRevision": 1,
+        "protectedDomains": [
+          "bank.example",
+          "idp.example"
+        ]
       }
     }
   }
