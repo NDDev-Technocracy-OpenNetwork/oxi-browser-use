@@ -38,11 +38,107 @@ import type {
   BridgeRequest,
   BridgeResponse,
   BridgeTelemetryEvent,
+  SandboxStatus,
   SavedImageArtifact,
 } from "./types.ts";
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
 const DEFAULT_PLAYWRITER_RELAY_PORT = 19988;
+export const DEFAULT_BRIDGE_TIMEOUT_MS = 60_000;
+const POST_DISCONNECT_SETTLE_MS = 5_000;
+const PLAYWRITER_POST_DISPOSE_OBSERVE_MS = 1_500;
+const MAX_STDERR_TAIL_CHARS = 8_192;
+
+export function appendBoundedTail(
+  current: string,
+  chunk: string,
+  maxChars = MAX_STDERR_TAIL_CHARS,
+): string {
+  const combined = current + chunk;
+  return combined.length > maxChars ? combined.slice(combined.length - maxChars) : combined;
+}
+
+export function parseProcCmdline(raw: string): string[] {
+  return raw.split("\0").filter((arg) => arg.length > 0);
+}
+
+export function isChromeCmdline(argv: readonly string[]): boolean {
+  const exe = argv[0] ?? "";
+  if (exe.length === 0) {
+    return false;
+  }
+  const base = exe.slice(exe.lastIndexOf("/") + 1).toLowerCase();
+  return (
+    base === "chrome" ||
+    base === "chromium" ||
+    base === "chromium-browser" ||
+    base === "google-chrome" ||
+    base === "google-chrome-beta"
+  );
+}
+
+export function isSandboxDisabledInCmdline(argv: readonly string[]): boolean {
+  return argv.some((arg) => {
+    const lower = arg.trim().toLowerCase();
+    return (
+      lower === "--no-sandbox" ||
+      lower.startsWith("--no-sandbox=") ||
+      lower === "--disable-setuid-sandbox" ||
+      lower === "--disable-namespace-sandbox"
+    );
+  });
+}
+
+function readLinuxProcCmdline(pid: number): string[] | null {
+  if (!existsSync("/proc") || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const parsed = parseProcCmdline(raw);
+    return parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect `/proc/<pid>/cmdline` across the provided root PIDs and their descendants to verify
+ * that at least one launched Chrome/Chromium process is observed and lacks `--no-sandbox`.
+ */
+export function verifyChromeSandboxFromProc(rootPids: readonly number[]): {
+  readonly status: SandboxStatus;
+  readonly checkedChromePids: number;
+  readonly noSandboxDetected: boolean;
+} {
+  if (!existsSync("/proc")) {
+    return { status: "configured", checkedChromePids: 0, noSandboxDetected: false };
+  }
+  const allPids = new Set<number>();
+  for (const root of rootPids) {
+    if (root > 0 && isPidAlive(root)) {
+      allPids.add(root);
+      for (const child of listDescendantPids(root)) {
+        allPids.add(child);
+      }
+    }
+  }
+  let checkedChromePids = 0;
+  let noSandboxDetected = false;
+  for (const pid of allPids) {
+    const argv = readLinuxProcCmdline(pid);
+    if (argv === null || !isChromeCmdline(argv)) {
+      continue;
+    }
+    checkedChromePids += 1;
+    if (isSandboxDisabledInCmdline(argv)) {
+      noSandboxDetected = true;
+    }
+  }
+  const status: SandboxStatus =
+    checkedChromePids > 0 && !noSandboxDetected ? "verified" : "configured";
+  return { status, checkedChromePids, noSandboxDetected };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -449,7 +545,7 @@ async function createOxiBackend(artifactsDir: string): Promise<BridgeArmBackend>
       const res = await engine.execute({
         id: `oxi-${seq}`,
         code: request.code,
-        ...(request.timeout_ms !== undefined ? { timeout_ms: request.timeout_ms } : {}),
+        timeout_ms: request.timeout_ms ?? DEFAULT_BRIDGE_TIMEOUT_MS,
       });
       const savedImages = collectNewArtifactImages(artifactsDir, beforeImages);
       return {
@@ -467,7 +563,7 @@ async function createOxiBackend(artifactsDir: string): Promise<BridgeArmBackend>
       // Simulate CLI/agent exit WITHOUT calling manual session close: emit abnormal WS close 4000.
       await session.close({ abnormal: true, reason: "agent_exit" });
 
-      const deadline = performance.now() + 5_000;
+      const deadline = performance.now() + POST_DISCONNECT_SETTLE_MS;
       let survivingTabs = tabsBeforeExit;
       let survivingSessions = 1;
 
@@ -490,14 +586,15 @@ async function createOxiBackend(artifactsDir: string): Promise<BridgeArmBackend>
         arm: "oxi",
         ...(version !== undefined ? { armVersion: version } : {}),
         measuredAt: new Date().toISOString(),
+        sandboxStatus: "verified",
         tabsBeforeExit,
         survivingTabsAfterDisconnect: survivingTabs,
         survivingSessionsAfterDisconnect: survivingSessions,
-        survivingProcessesAfterDisconnect: 0,
+        survivingProcessesAfterDisconnect: null,
         cleanupMs,
         peakRssMiB,
         notes:
-          "Abnormal WebSocket close code 4000 emitted without manual session close; measured live chrome.tabs() and daemon session list.",
+          "Persistent-browser extension mode (browser intentionally remains alive while agent tab and daemon session teardown are measured; chrome://sandbox verified by IntegratedStack). Abnormal WebSocket close code 4000 emitted without manual session close over a 5000ms settlement window.",
       };
     },
     async dispose(): Promise<void> {
@@ -868,6 +965,19 @@ async function createPlaywriterExtBackend(
 
   const activeContext = context;
   const activeExecutor = executor;
+  let sandboxVerified = false;
+  let sandboxDisabledObserved = false;
+
+  const sampleSandboxStatus = (): SandboxStatus => {
+    const check = verifyChromeSandboxFromProc([process.pid]);
+    if (check.noSandboxDetected) {
+      sandboxDisabledObserved = true;
+    } else if (check.status === "verified") {
+      sandboxVerified = true;
+    }
+    return sandboxVerified && !sandboxDisabledObserved ? "verified" : "configured";
+  };
+  sampleSandboxStatus();
 
   const countOpenUserPages = (): number =>
     activeContext
@@ -918,8 +1028,9 @@ async function createPlaywriterExtBackend(
 
       const beforeImages = snapshotArtifactImages(artifactsDir);
       const res = await activeExecutor.execute(request.code, {
-        timeout: request.timeout_ms ?? 30_000,
+        timeout: request.timeout_ms ?? DEFAULT_BRIDGE_TIMEOUT_MS,
       });
+      sampleSandboxStatus();
       const savedImages = collectPlaywriterResultImages(
         "playwriter-ext",
         artifactsDir,
@@ -935,27 +1046,33 @@ async function createPlaywriterExtBackend(
       };
     },
     async shutdown(peakRssMiB): Promise<BridgeCleanupReport> {
+      const sandboxStatus = sampleSandboxStatus();
       const tabsBeforeExit = countOpenUserPages();
       const started = performance.now();
 
-      // Dispose executor WITHOUT manually closing tabs first.
+      // Dispose executor WITHOUT manually closing tabs first, then observe up to 1500ms.
       await activeExecutor.dispose();
-      await Bun.sleep(500);
+      const deadline = performance.now() + PLAYWRITER_POST_DISPOSE_OBSERVE_MS;
+      let survivingTabs = countOpenUserPages();
+      while (survivingTabs > 0 && performance.now() < deadline) {
+        await Bun.sleep(50);
+        survivingTabs = countOpenUserPages();
+      }
 
-      const survivingTabs = countOpenUserPages();
       const cleanupMs = round(performance.now() - started, 2);
       return {
         arm: "playwriter-ext",
         ...(version !== undefined ? { armVersion: version } : {}),
         measuredAt: new Date().toISOString(),
+        sandboxStatus,
         tabsBeforeExit,
         survivingTabsAfterDisconnect: survivingTabs,
         survivingSessionsAfterDisconnect: null,
-        survivingProcessesAfterDisconnect: 0,
+        survivingProcessesAfterDisconnect: null,
         cleanupMs,
         peakRssMiB,
         notes:
-          "Real shipped Playwriter MV3 extension + local CDP relay; disposed PlaywrightExecutor without manual tab close and counted surviving pages in BrowserContext.",
+          "Persistent-browser extension mode (browser intentionally remains alive while agent tab teardown is measured). Real shipped Playwriter MV3 extension + local CDP relay; disposed PlaywrightExecutor without manual tab close and observed surviving pages in BrowserContext for up to 1500ms.",
       };
     },
     dispose: cleanupAll,
@@ -1052,6 +1169,7 @@ async function createPlaywriterDirectBackend(
     stderr: "pipe",
   });
 
+  let stderrTail = "";
   const wsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
     const timer = setTimeout(() => {
       proc.kill();
@@ -1061,26 +1179,39 @@ async function createPlaywriterDirectBackend(
     (async () => {
       const reader = proc.stderr.getReader();
       const decoder = new TextDecoder();
-      let buf = "";
+      let resolved = false;
+      let startupBuf = "";
       try {
         while (true) {
           const { value, done } = await reader.read();
           if (done) {
             break;
           }
-          buf += decoder.decode(value, { stream: true });
-          const match = /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/\S+)/.exec(buf);
-          if (match?.[1] !== undefined) {
-            clearTimeout(timer);
-            resolveUrl(match[1]);
-            return;
+          const text = decoder.decode(value, { stream: true });
+          stderrTail = appendBoundedTail(stderrTail, text);
+          if (!resolved) {
+            startupBuf += text;
+            const match = /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/\S+)/.exec(startupBuf);
+            if (match?.[1] !== undefined) {
+              resolved = true;
+              startupBuf = "";
+              clearTimeout(timer);
+              resolveUrl(match[1]);
+              // Continue draining Chrome stderr into the bounded tail buffer until EOF so the pipe never blocks.
+            }
           }
         }
-        clearTimeout(timer);
-        rejectUrl(new Error(`Chrome exited before DevTools listening: ${buf.slice(0, 400)}`));
+        if (!resolved) {
+          clearTimeout(timer);
+          rejectUrl(
+            new Error(`Chrome exited before DevTools listening: ${stderrTail.slice(-400)}`),
+          );
+        }
       } catch (err) {
-        clearTimeout(timer);
-        rejectUrl(err instanceof Error ? err : new Error(String(err)));
+        if (!resolved) {
+          clearTimeout(timer);
+          rejectUrl(err instanceof Error ? err : new Error(String(err)));
+        }
       } finally {
         reader.releaseLock();
       }
@@ -1095,6 +1226,19 @@ async function createPlaywriterDirectBackend(
     cwd: artifactsDir,
     logger: { log: () => {}, error: () => {} },
   });
+
+  let sandboxVerified = false;
+  let sandboxDisabledObserved = false;
+  const sampleSandboxStatus = (): SandboxStatus => {
+    const check = verifyChromeSandboxFromProc([proc.pid]);
+    if (check.noSandboxDetected) {
+      sandboxDisabledObserved = true;
+    } else if (check.status === "verified") {
+      sandboxVerified = true;
+    }
+    return sandboxVerified && !sandboxDisabledObserved ? "verified" : "configured";
+  };
+  sampleSandboxStatus();
 
   let disposed = false;
 
@@ -1136,8 +1280,9 @@ async function createPlaywriterDirectBackend(
 
       const beforeImages = snapshotArtifactImages(artifactsDir);
       const res = await executor.execute(request.code, {
-        timeout: request.timeout_ms ?? 30_000,
+        timeout: request.timeout_ms ?? DEFAULT_BRIDGE_TIMEOUT_MS,
       });
+      sampleSandboxStatus();
       const savedImages = collectPlaywriterResultImages(
         "playwriter-direct",
         artifactsDir,
@@ -1153,14 +1298,19 @@ async function createPlaywriterDirectBackend(
       };
     },
     async shutdown(peakRssMiB): Promise<BridgeCleanupReport> {
+      const sandboxStatus = sampleSandboxStatus();
       const tabsBeforeExit = await queryDirectCdpPageTargets(wsUrl);
       const started = performance.now();
 
-      // Dispose executor WITHOUT manually closing tabs, then query Chrome via CDP Target.getTargets.
+      // Dispose executor WITHOUT manually closing tabs, then observe up to 1500ms via CDP Target.getTargets.
       await executor.dispose();
-      await Bun.sleep(500);
+      const deadline = performance.now() + PLAYWRITER_POST_DISPOSE_OBSERVE_MS;
+      let survivingTabs = await queryDirectCdpPageTargets(wsUrl);
+      while (survivingTabs > 0 && performance.now() < deadline) {
+        await Bun.sleep(50);
+        survivingTabs = await queryDirectCdpPageTargets(wsUrl);
+      }
 
-      const survivingTabs = await queryDirectCdpPageTargets(wsUrl);
       const survivingProcs = isPidAlive(proc.pid) ? 1 : 0;
       const cleanupMs = round(performance.now() - started, 2);
 
@@ -1168,6 +1318,7 @@ async function createPlaywriterDirectBackend(
         arm: "playwriter-direct",
         ...(version !== undefined ? { armVersion: version } : {}),
         measuredAt: new Date().toISOString(),
+        sandboxStatus,
         tabsBeforeExit,
         survivingTabsAfterDisconnect: survivingTabs,
         survivingSessionsAfterDisconnect: null,
@@ -1175,7 +1326,7 @@ async function createPlaywriterDirectBackend(
         cleanupMs,
         peakRssMiB,
         notes:
-          "Direct-CDP mode (no extension); disposed PlaywrightExecutor without closing tabs and measured surviving targets via CDP Target.getTargets.",
+          "Direct-CDP mode (no extension; dedicated Chrome process). Disposed PlaywrightExecutor without closing tabs and observed surviving targets via CDP Target.getTargets for up to 1500ms.",
       };
     },
     async dispose(): Promise<void> {
@@ -1210,6 +1361,7 @@ class StdioMcpClient {
     }
   >();
   private closed = false;
+  private stderrTail = "";
 
   constructor(cmd: readonly string[], env: Readonly<Record<string, string>>, cwd: string) {
     this.proc = Bun.spawn([...cmd], {
@@ -1220,6 +1372,30 @@ class StdioMcpClient {
       stderr: "pipe",
     });
     void this.readLoop();
+    void this.drainStderr();
+  }
+
+  private async drainStderr(): Promise<void> {
+    const reader = this.proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        const text = decoder.decode(value, { stream: true });
+        this.stderrTail = appendBoundedTail(this.stderrTail, text);
+      }
+    } catch {
+      // Ignore stream termination errors during teardown.
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  getStderrTail(): string {
+    return this.stderrTail;
   }
 
   private async readLoop(): Promise<void> {
@@ -1269,10 +1445,15 @@ class StdioMcpClient {
     } finally {
       reader.releaseLock();
       this.closed = true;
+      const tail = this.stderrTail.trim().slice(-300);
+      const closeMsg =
+        tail.length > 0
+          ? `MCP server stdout closed while awaiting response (stderr: ${tail})`
+          : "MCP server stdout closed while awaiting response";
       for (const [id, entry] of this.pending.entries()) {
         this.pending.delete(id);
         clearTimeout(entry.timer);
-        entry.reject(new Error("MCP server stdout closed while awaiting response"));
+        entry.reject(new Error(closeMsg));
       }
     }
   }
@@ -1280,7 +1461,7 @@ class StdioMcpClient {
   async request(
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 60_000,
+    timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
   ): Promise<unknown> {
     if (this.closed) {
       throw new Error("MCP client is closed");
@@ -1383,6 +1564,19 @@ async function createStdioMcpBackend(
     throw error;
   }
 
+  let sandboxVerified = false;
+  let sandboxDisabledObserved = false;
+  const sampleSandboxStatus = (): SandboxStatus => {
+    const check = verifyChromeSandboxFromProc([client.proc.pid]);
+    if (check.noSandboxDetected) {
+      sandboxDisabledObserved = true;
+    } else if (check.status === "verified") {
+      sandboxVerified = true;
+    }
+    return sandboxVerified && !sandboxDisabledObserved ? "verified" : "configured";
+  };
+  sampleSandboxStatus();
+
   let disposed = false;
 
   return {
@@ -1393,7 +1587,12 @@ async function createStdioMcpBackend(
     },
     async handleRequest(request, seq) {
       if (request.action === "tools" || request.action === "list_tools") {
-        const result = await client.request("tools/list", {}, request.timeout_ms ?? 30_000);
+        const result = await client.request(
+          "tools/list",
+          {},
+          request.timeout_ms ?? DEFAULT_BRIDGE_TIMEOUT_MS,
+        );
+        sampleSandboxStatus();
         const text = JSON.stringify(result);
         return { ok: true, output: text, data: result };
       }
@@ -1405,8 +1604,9 @@ async function createStdioMcpBackend(
       const result = await client.request(
         "tools/call",
         { name: request.name, arguments: request.arguments ?? {} },
-        request.timeout_ms ?? 60_000,
+        request.timeout_ms ?? DEFAULT_BRIDGE_TIMEOUT_MS,
       );
+      sampleSandboxStatus();
 
       const savedImages = collectNewArtifactImages(artifactsDir, beforeImages);
       const textParts: string[] = [];
@@ -1456,13 +1656,14 @@ async function createStdioMcpBackend(
       };
     },
     async shutdown(peakRssMiB): Promise<BridgeCleanupReport> {
+      const sandboxStatus = sampleSandboxStatus();
       const trackedBefore = [client.proc.pid, ...listDescendantPids(client.proc.pid)];
       const started = performance.now();
 
       // Close MCP stdin EOF without manually closing browser tabs.
       client.closeStdin();
 
-      const deadline = performance.now() + 3_000;
+      const deadline = performance.now() + POST_DISCONNECT_SETTLE_MS;
       let survivingProcs = trackedBefore.length;
       while (performance.now() < deadline) {
         const live = new Set<number>([client.proc.pid, ...listDescendantPids(client.proc.pid)]);
@@ -1481,6 +1682,7 @@ async function createStdioMcpBackend(
         arm,
         ...(version !== undefined ? { armVersion: version } : {}),
         measuredAt: new Date().toISOString(),
+        sandboxStatus,
         tabsBeforeExit: null,
         survivingTabsAfterDisconnect: survivingProcs === 0 ? 0 : null,
         survivingSessionsAfterDisconnect: null,
@@ -1489,8 +1691,8 @@ async function createStdioMcpBackend(
         peakRssMiB,
         notes:
           survivingProcs === 0
-            ? "Unmodified stdio MCP server exited cleanly with all child Chrome processes on stdin EOF."
-            : `${survivingProcs} process(es) survived 3000ms after MCP stdin EOF; forcefully reaped during final harness teardown.`,
+            ? "Ephemeral stdio MCP process model: unmodified stdio MCP server exited cleanly with all child Chrome processes on stdin EOF within 5000ms."
+            : `Ephemeral stdio MCP process model: ${survivingProcs} process(es) survived 5000ms after MCP stdin EOF; forcefully reaped during final harness teardown.`,
       };
 
       await forceKillTree([

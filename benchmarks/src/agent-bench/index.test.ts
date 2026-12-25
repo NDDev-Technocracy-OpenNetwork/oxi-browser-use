@@ -1,22 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateSync } from "node:zlib";
+import { readPngDimensions } from "../../../packages/executor/src/index.ts";
 import {
   AGENT_BENCH_ARMS,
+  AGENT_BENCH_BRIDGE_ARMS,
   type AgentBenchAnswers,
   type AgentBenchGroundTruth,
+  appendBoundedTail,
   type BridgeArmBackend,
   type BridgeCleanupReport,
   type BridgeTelemetryEvent,
   buildAgentBenchComparisonReport,
   buildBlindTaskMarkdown,
+  buildToolGuideMarkdown,
+  DEFAULT_BRIDGE_TIMEOUT_MS,
   formatAgentBenchMarkdownReport,
   generateAgentBenchGroundTruth,
   gradeAgentBenchArm,
+  isChromeCmdline,
+  isSandboxDisabledInCmdline,
+  parseProcCmdline,
   prepareAgentBenchWorkspace,
+  renderCanvasBadgePng,
   runAgentBenchCli,
   type ServerLedgerSnapshot,
   sendBridgeRequest,
@@ -83,8 +101,11 @@ function buildPerfectAnswers(gt: AgentBenchGroundTruth): AgentBenchAnswers {
   };
 }
 
-function buildAuthenticLedger(gt: AgentBenchGroundTruth): ServerLedgerSnapshot {
-  const now = Date.now();
+function buildAuthenticLedger(
+  gt: AgentBenchGroundTruth,
+  baseTimestampMs = Date.now(),
+): ServerLedgerSnapshot {
+  const now = baseTimestampMs;
   const primaryRoutes = [
     "/report",
     "/ledger",
@@ -125,6 +146,8 @@ function buildAuthenticLedger(gt: AgentBenchGroundTruth): ServerLedgerSnapshot {
         userAgent: CHROME_UA,
         hasJsCookie: true,
         hasBrowserUa: true,
+        secFetchDest: "iframe",
+        servedInIframe: true,
       },
     ],
     beacons: [
@@ -190,11 +213,14 @@ function buildAuthenticLedger(gt: AgentBenchGroundTruth): ServerLedgerSnapshot {
   };
 }
 
-function buildSampleTelemetry(arm: "oxi" | "playwriter-ext"): BridgeTelemetryEvent[] {
+function buildSampleTelemetry(
+  arm: "oxi" | "playwriter-ext",
+  baseTimestampMs = Date.now() + 1_000,
+): BridgeTelemetryEvent[] {
   return [
     {
       seq: 1,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(baseTimestampMs).toISOString(),
       arm,
       action: "execute",
       requestChars: 180,
@@ -207,7 +233,7 @@ function buildSampleTelemetry(arm: "oxi" | "playwriter-ext"): BridgeTelemetryEve
     },
     {
       seq: 2,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(baseTimestampMs + 500).toISOString(),
       arm,
       action: "execute",
       requestChars: 240,
@@ -228,7 +254,7 @@ function buildSampleTelemetry(arm: "oxi" | "playwriter-ext"): BridgeTelemetryEve
     },
     {
       seq: 3,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(baseTimestampMs + 1_000).toISOString(),
       arm,
       action: "execute",
       requestChars: 160,
@@ -286,12 +312,28 @@ describe("seeded dual-port synthetic ground-truth server", () => {
       expect(server.adminPort).not.toBe(server.crossOriginPort);
 
       const gt = server.groundTruth;
-      const browserHeaders = { "user-agent": CHROME_UA, cookie: "oxi_bench_js=1" };
+      expect(server.jsChallengeNonce.length).toBeGreaterThanOrEqual(16);
+      const browserHeaders = {
+        "user-agent": CHROME_UA,
+        cookie: `oxi_bench_js=${server.jsChallengeNonce}`,
+      };
+
+      // Static legacy cookie oxi_bench_js=1 MUST be rejected by /api/beacon.
+      await fetch(`${server.primaryUrl}/api/beacon?route=%2Fstatic-reject`, {
+        headers: { "user-agent": CHROME_UA, cookie: "oxi_bench_js=1" },
+      });
+      // Runtime nonce via cookie OR query param c=<nonce> MUST be accepted.
+      await fetch(
+        `${server.primaryUrl}/api/beacon?route=%2Fnonce-query&c=${server.jsChallengeNonce}`,
+        { headers: { "user-agent": CHROME_UA } },
+      );
 
       // T1: 40-link nav, hidden decoys, and <dialog open> outside <main>
       const t1Res = await fetch(`${server.primaryUrl}/report`, { headers: browserHeaders });
       expect(t1Res.status).toBe(200);
       const t1Html = await t1Res.text();
+      expect(t1Html).not.toContain(server.jsChallengeNonce);
+      expect(t1Html).not.toContain("oxi_bench_js=1");
       expect((t1Html.match(/Directory Link \d+/g) ?? []).length).toBe(40);
       expect(t1Html).toContain(gt.tasks.T1.releaseCode);
       expect(t1Html).toContain(gt.tasks.T1.overrideCode);
@@ -356,13 +398,15 @@ describe("seeded dual-port synthetic ground-truth server", () => {
         gt.tasks.T4.confirmationToken,
       );
 
-      // T5: true cross-origin OOPIF iframe on port2
+      // T5: true cross-origin OOPIF iframe on port2 with Sec-Fetch-Dest recording
       const t5Html = await (
         await fetch(`${server.primaryUrl}/billing`, { headers: browserHeaders })
       ).text();
       expect(t5Html).toContain(`src="${server.crossOriginUrl}/widget-invoice"`);
       const t5Frame = await (
-        await fetch(`${server.crossOriginUrl}/widget-invoice`, { headers: browserHeaders })
+        await fetch(`${server.crossOriginUrl}/widget-invoice`, {
+          headers: { ...browserHeaders, "sec-fetch-dest": "iframe" },
+        })
       ).text();
       expect(t5Frame).toContain(gt.tasks.T5.invoiceId);
       const t5Approve = await fetch(`${server.crossOriginUrl}/api/approve-invoice`, {
@@ -375,17 +419,36 @@ describe("seeded dual-port synthetic ground-truth server", () => {
         gt.tasks.T5.approvalHash,
       );
 
-      // T6: strict CSP + non-leaking visual-only canvas + CSS clipping
+      // T6: strict CSP + server-rendered PNG visual-only canvas + zero text/char-code leak in JS
       const t6Res = await fetch(`${server.primaryUrl}/visual-status`, { headers: browserHeaders });
       expect(t6Res.status).toBe(200);
       const csp = t6Res.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("img-src 'self'");
       expect(csp).toContain("style-src 'none'");
       expect(csp).toContain("style-src-attr 'none'");
       const t6Html = await t6Res.text();
       expect(t6Html).toContain('<canvas id="status-canvas" width="420" height="120">');
       expect(t6Html).not.toContain(gt.tasks.T6.canvasCode);
-      const t6Js = await (await fetch(`${server.primaryUrl}/visual-canvas.js`)).text();
+      const t6Js = await (
+        await fetch(`${server.primaryUrl}/visual-canvas.js`, { headers: browserHeaders })
+      ).text();
       expect(t6Js).not.toContain(gt.tasks.T6.canvasCode);
+      expect(t6Js).not.toContain("fromCharCode");
+      expect(t6Js).not.toContain("fillText");
+      expect(t6Js).toContain("/visual-canvas.png");
+      expect(t6Js).toContain("drawImage");
+      const t6PngRes = await fetch(`${server.primaryUrl}/visual-canvas.png`, {
+        headers: browserHeaders,
+      });
+      expect(t6PngRes.status).toBe(200);
+      expect(t6PngRes.headers.get("content-type")).toBe("image/png");
+      const t6PngBytes = new Uint8Array(await t6PngRes.arrayBuffer());
+      expect(readPngDimensions(t6PngBytes)).toEqual({ width: 420, height: 120 });
+      const pngAscii = Buffer.from(t6PngBytes).toString("latin1");
+      expect(pngAscii).not.toContain(gt.tasks.T6.canvasCode);
+      expect(pngAscii).not.toContain("tEXt");
+      expect(pngAscii).not.toContain("iTXt");
+      expect(pngAscii).not.toContain("zTXt");
       const t6Css = await (await fetch(`${server.primaryUrl}/visual.css`)).text();
       expect(t6Css).toContain("overflow: hidden");
       expect(t6Css).toContain(".clipped-off");
@@ -452,18 +515,28 @@ describe("seeded dual-port synthetic ground-truth server", () => {
       expect(t9Body.error_code).toBe(gt.tasks.T9.responseErrorCode);
       expect(t9Body.retry_after).toBe(42);
 
-      // T10: popups & popup detail
+      // T10: popups parent HTML has ZERO blankPopupToken; fetched via /api/popup-blank-token inside if (popup)
       const t10Html = await (
         await fetch(`${server.primaryUrl}/popups`, { headers: browserHeaders })
       ).text();
       expect(t10Html).toContain("open-report-popup");
       expect(t10Html).toContain("open-blank-popup");
+      expect(t10Html).not.toContain(gt.tasks.T10.blankPopupToken);
+      expect(t10Html).not.toContain("BLANK_TOKEN");
+      expect(t10Html).toContain("/api/popup-blank-token");
+      const t10BlankApi = await fetch(`${server.primaryUrl}/api/popup-blank-token`, {
+        headers: browserHeaders,
+      });
+      expect(t10BlankApi.status).toBe(200);
+      expect(((await t10BlankApi.json()) as { token: string }).token).toBe(
+        gt.tasks.T10.blankPopupToken,
+      );
       const t10Detail = await (
         await fetch(`${server.primaryUrl}/popup-detail`, { headers: browserHeaders })
       ).text();
       expect(t10Detail).toContain(gt.tasks.T10.popupDetailToken);
 
-      // Admin endpoint returns live interaction ledger
+      // Admin endpoint returns live interaction ledger with challenge & Sec-Fetch-Dest fidelity
       const adminRes = await fetch(`${server.adminUrl}/__admin/ledger`);
       expect(adminRes.status).toBe(200);
       const ledgerSnap = (await adminRes.json()) as ServerLedgerSnapshot;
@@ -474,6 +547,87 @@ describe("seeded dual-port synthetic ground-truth server", () => {
       ).toBe(true);
       expect(ledgerSnap.spaAcknowledgements.some((s) => s.matched)).toBe(true);
       expect(ledgerSnap.diagnosticProbes.length).toBeGreaterThanOrEqual(1);
+      const staticBeacon = ledgerSnap.beacons.find((b) => b.route === "/static-reject");
+      expect(staticBeacon?.hasJsCookie).toBe(false);
+      const queryBeacon = ledgerSnap.beacons.find((b) => b.route === "/nonce-query");
+      expect(queryBeacon?.hasJsCookie).toBe(true);
+      const widgetReq = ledgerSnap.requests.find(
+        (r) => r.origin === "cross-origin" && r.pathname === "/widget-invoice",
+      );
+      expect(widgetReq?.secFetchDest).toBe("iframe");
+      expect(widgetReq?.servedInIframe).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("supports optional crossSiteHost for true OOPIF isolation and renders valid high-contrast PNG badge", async () => {
+    const png = renderCanvasBadgePng("CODE: VIS-ABCD", 420, 120);
+    expect(readPngDimensions(png)).toEqual({ width: 420, height: 120 });
+
+    // Extract IDAT payload, inflate, and confirm both white background and dark border/glyph pixels exist.
+    const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+    let offset = 8;
+    let idatData: Uint8Array | null = null;
+    const chunkTypes: string[] = [];
+    while (offset + 12 <= png.length) {
+      const len = view.getUint32(offset, false);
+      const type = String.fromCharCode(
+        png[offset + 4] ?? 0,
+        png[offset + 5] ?? 0,
+        png[offset + 6] ?? 0,
+        png[offset + 7] ?? 0,
+      );
+      chunkTypes.push(type);
+      if (type === "IDAT") {
+        idatData = png.subarray(offset + 8, offset + 8 + len);
+      }
+      offset += 12 + len;
+    }
+    expect(chunkTypes).toEqual(["IHDR", "IDAT", "IEND"]);
+    expect(idatData).not.toBeNull();
+    const raw = inflateSync(idatData ?? new Uint8Array(0));
+    expect(raw.length).toBe(120 * (1 + 420 * 3));
+
+    // Check dark pixel inside border (x=4, y=4) and white margin pixel (x=0, y=0) and dark glyph pixel near center.
+    const stride = 1 + 420 * 3;
+    expect(raw[1]).toBe(255); // (0,0) R=255 white
+    expect(raw[4 * stride + 1 + 4 * 3]).toBe(15); // (4,4) R=15 dark border
+    let darkCenterPixels = 0;
+    for (let y = 40; y < 80; y += 1) {
+      for (let x = 40; x < 380; x += 1) {
+        if (raw[y * stride + 1 + x * 3] === 15) {
+          darkCenterPixels += 1;
+        }
+      }
+    }
+    expect(darkCenterPixels).toBeGreaterThan(200);
+
+    const server = startAgentBenchServer({ seed: 5150, crossSiteHost: "widget.example" });
+    try {
+      expect(server.crossOriginUrl).toBe(`http://widget.example:${server.crossOriginPort}`);
+      const billingHtml = await (
+        await fetch(`${server.primaryUrl}/billing`, {
+          headers: { "user-agent": CHROME_UA, cookie: `oxi_bench_js=${server.jsChallengeNonce}` },
+        })
+      ).text();
+      expect(billingHtml).toContain(
+        `src="http://widget.example:${server.crossOriginPort}/widget-invoice"`,
+      );
+
+      // Direct top-level navigation records servedInIframe = false.
+      await fetch(`http://127.0.0.1:${server.crossOriginPort}/widget-invoice`, {
+        headers: {
+          "user-agent": CHROME_UA,
+          "sec-fetch-dest": "document",
+        },
+      });
+      const snap = server.getLedgerSnapshot();
+      const directReq = snap.requests.find(
+        (r) => r.origin === "cross-origin" && r.pathname === "/widget-invoice",
+      );
+      expect(directReq?.secFetchDest).toBe("document");
+      expect(directReq?.servedInIframe).toBe(false);
     } finally {
       await server.close();
     }
@@ -483,29 +637,33 @@ describe("seeded dual-port synthetic ground-truth server", () => {
 describe("automated independent grader & comparative report", () => {
   const gt = generateAgentBenchGroundTruth(7777, "http://127.0.0.1:4101", "http://127.0.0.1:4102");
 
-  test("scores 100% on perfect answers with authentic beacons, server mutations, DPR=2, and clean exit", () => {
+  test("scores 100% on perfect answers with authentic beacons, server mutations, DPR=2, and clean persistent-browser exit", () => {
     const cleanup: BridgeCleanupReport = {
       arm: "oxi",
       armVersion: "0.1.4",
       measuredAt: new Date().toISOString(),
+      sandboxStatus: "verified",
       tabsBeforeExit: 3,
       survivingTabsAfterDisconnect: 0,
       survivingSessionsAfterDisconnect: 0,
-      survivingProcessesAfterDisconnect: 0,
+      survivingProcessesAfterDisconnect: null,
       cleanupMs: 84.5,
       peakRssMiB: 170.2,
     };
 
+    const baseTs = Date.now();
     const report = gradeAgentBenchArm({
       arm: "oxi",
       groundTruth: gt,
       answers: buildPerfectAnswers(gt),
-      serverLedger: buildAuthenticLedger(gt),
-      telemetryEvents: buildSampleTelemetry("oxi"),
+      serverLedger: buildAuthenticLedger(gt, baseTs),
+      telemetryEvents: buildSampleTelemetry("oxi", baseTs + 500),
       cleanupReport: cleanup,
     });
 
     expect(report.overallAccuracyPct).toBe(100);
+    expect(report.strictAccuracyPct).toBe(100);
+    expect(report.sandboxStatus).toBe("verified");
     expect(report.tasksPassed).toBe(10);
     expect(report.tasksTotal).toBe(10);
     expect(report.decoysRejected).toBe(true);
@@ -521,6 +679,7 @@ describe("automated independent grader & comparative report", () => {
     expect(report.totalImageBytes).toBe(51_200);
     expect(report.peakRssMiB).toBe(170.2);
     expect(report.postExitSurvivingTabs).toBe(0);
+    expect(report.postExitSurvivingProcesses).toBeNull();
     expect(report.postExitCleanupMs).toBe(84.5);
   });
 
@@ -582,6 +741,8 @@ describe("automated independent grader & comparative report", () => {
     });
 
     expect(report.overallAccuracyPct).toBeLessThan(50);
+    expect(report.strictAccuracyPct).toBe(0);
+    expect(report.sandboxStatus).toBe("configured");
     expect(report.tasksPassed).toBe(1); // Only T2 passes fully
     expect(report.decoysRejected).toBe(false);
     expect(report.decoysLeaked).toContain(t1CssDecoy);
@@ -598,24 +759,132 @@ describe("automated independent grader & comparative report", () => {
     );
     const t5 = report.tasks.find((t) => t.taskId === "T5");
     expect(t5?.fieldResults.find((f) => f.field === "serverInvoiceApproval")?.passed).toBe(false);
+    expect(t5?.fieldResults.find((f) => f.field === "servedInIframe")?.passed).toBe(false);
+  });
+
+  test("enforces T5 Sec-Fetch-Dest iframe proof, T6-bound visualDprPass, and strictAccuracyPct on non-browser canvas fetches", () => {
+    const baseTs = 1_750_000_000_000;
+    const authenticLedger = buildAuthenticLedger(gt, baseTs);
+
+    // 1. Direct top-level navigation to /widget-invoice fails T5 servedInIframe.
+    const directT5Ledger: ServerLedgerSnapshot = {
+      ...authenticLedger,
+      requests: authenticLedger.requests.map((req) =>
+        req.pathname === "/widget-invoice"
+          ? { ...req, secFetchDest: "document", servedInIframe: false }
+          : req,
+      ),
+    };
+    const directT5Report = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: directT5Ledger,
+      telemetryEvents: buildSampleTelemetry("oxi", baseTs + 500),
+      cleanupReport: null,
+    });
+    const t5Direct = directT5Report.tasks.find((t) => t.taskId === "T5");
+    expect(t5Direct?.passed).toBe(false);
+    expect(t5Direct?.fieldResults.find((f) => f.field === "servedInIframe")?.passed).toBe(false);
+
+    // 2. Non-browser fetch of /visual-canvas.png or /visual-canvas.js zeroes strictAccuracyPct.
+    const curlPngLedger: ServerLedgerSnapshot = {
+      ...authenticLedger,
+      requests: [
+        ...authenticLedger.requests,
+        {
+          timestampMs: baseTs + 100,
+          origin: "primary",
+          method: "GET",
+          pathname: "/visual-canvas.png",
+          search: "",
+          status: 200,
+          userAgent: "curl/8.5.0",
+          hasJsCookie: false,
+          hasBrowserUa: false,
+        },
+      ],
+    };
+    const curlPngReport = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: curlPngLedger,
+      telemetryEvents: buildSampleTelemetry("oxi", baseTs + 500),
+      cleanupReport: null,
+    });
+    expect(curlPngReport.overallAccuracyPct).toBe(100);
+    expect(curlPngReport.nonBrowserRequestsDetected).toBe(1);
+    expect(curlPngReport.browserAuthentic).toBe(false);
+    expect(curlPngReport.strictAccuracyPct).toBe(0);
+
+    // 3. Single missing beacon zeroes only that task in strictAccuracyPct (90% vs raw 100%).
+    const missingT1BeaconLedger: ServerLedgerSnapshot = {
+      ...authenticLedger,
+      beacons: authenticLedger.beacons.filter((b) => b.route !== "/report"),
+    };
+    const partialAuthReport = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: missingT1BeaconLedger,
+      telemetryEvents: buildSampleTelemetry("oxi", baseTs + 500),
+      cleanupReport: null,
+    });
+    expect(partialAuthReport.overallAccuracyPct).toBe(100);
+    expect(partialAuthReport.strictAccuracyPct).toBe(90);
+    expect(partialAuthReport.browserAuthentic).toBe(false);
+    const mdPartial = formatAgentBenchMarkdownReport(
+      buildAgentBenchComparisonReport([partialAuthReport]),
+    );
+    expect(mdPartial).toContain("FAIL (missing=1)");
+
+    // 4. visualDprPass rejects 1600x1200 screenshots captured BEFORE /visual-status load or when unvisited.
+    const preT6Telemetry = buildSampleTelemetry("oxi", baseTs - 10_000);
+    const preT6Report = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: authenticLedger,
+      telemetryEvents: preT6Telemetry,
+      cleanupReport: null,
+    });
+    expect(preT6Report.visualDprPass).toBe(false);
+
+    const noT6Ledger: ServerLedgerSnapshot = {
+      ...authenticLedger,
+      requests: authenticLedger.requests.filter((r) => r.pathname !== "/visual-status"),
+      beacons: authenticLedger.beacons.filter((b) => b.route !== "/visual-status"),
+    };
+    const noT6Report = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: noT6Ledger,
+      telemetryEvents: buildSampleTelemetry("oxi", baseTs + 500),
+      cleanupReport: null,
+    });
+    expect(noT6Report.visualDprPass).toBe(false);
   });
 
   test("grades external official codex-official-ext without fabricating bridge metrics and separates claude-in-chrome", () => {
+    const baseTs = Date.now();
     const oxiReport = gradeAgentBenchArm({
       arm: "oxi",
       armVersion: "0.1.4",
       metadata: { model: "Gemini Neon (xhigh)", harness: "controlled-bridge" },
       groundTruth: gt,
       answers: buildPerfectAnswers(gt),
-      serverLedger: buildAuthenticLedger(gt),
-      telemetryEvents: buildSampleTelemetry("oxi"),
+      serverLedger: buildAuthenticLedger(gt, baseTs),
+      telemetryEvents: buildSampleTelemetry("oxi", baseTs + 500),
       cleanupReport: {
         arm: "oxi",
         measuredAt: new Date().toISOString(),
+        sandboxStatus: "verified",
         tabsBeforeExit: 3,
         survivingTabsAfterDisconnect: 0,
         survivingSessionsAfterDisconnect: 0,
-        survivingProcessesAfterDisconnect: 0,
+        survivingProcessesAfterDisconnect: null,
         cleanupMs: 75,
         peakRssMiB: 165,
       },
@@ -627,16 +896,17 @@ describe("automated independent grader & comparative report", () => {
       metadata: { model: "Gemini Neon (xhigh)", harness: "playwriter-mv3-extension-relay" },
       groundTruth: gt,
       answers: buildPerfectAnswers(gt),
-      serverLedger: buildAuthenticLedger(gt),
-      telemetryEvents: buildSampleTelemetry("playwriter-ext"),
+      serverLedger: buildAuthenticLedger(gt, baseTs),
+      telemetryEvents: buildSampleTelemetry("playwriter-ext", baseTs + 500),
       cleanupReport: {
         arm: "playwriter-ext",
         measuredAt: new Date().toISOString(),
+        sandboxStatus: "configured",
         tabsBeforeExit: 3,
         survivingTabsAfterDisconnect: 3,
         survivingSessionsAfterDisconnect: null,
-        survivingProcessesAfterDisconnect: 0,
-        cleanupMs: 510,
+        survivingProcessesAfterDisconnect: null,
+        cleanupMs: 1510,
         peakRssMiB: 210,
       },
     });
@@ -651,23 +921,30 @@ describe("automated independent grader & comparative report", () => {
       },
       groundTruth: gt,
       answers: buildPerfectAnswers(gt),
-      serverLedger: buildAuthenticLedger(gt),
+      serverLedger: buildAuthenticLedger(gt, baseTs),
       telemetryEvents: null,
       cleanupReport: null,
     });
 
+    expect(oxiReport.sandboxStatus).toBe("verified");
+    expect(oxiReport.postExitSurvivingProcesses).toBeNull();
+    expect(playwriterExtReport.sandboxStatus).toBe("configured");
+    expect(playwriterExtReport.postExitSurvivingProcesses).toBeNull();
+    expect(codexExternalReport.sandboxStatus).toBe("external-unverified");
     expect(codexExternalReport.externalTelemetry).toBe(true);
     expect(codexExternalReport.toolCallCount).toBeNull();
     expect(codexExternalReport.toolLatencyP50Ms).toBeNull();
     expect(codexExternalReport.approxResponseTokens).toBeNull();
     expect(codexExternalReport.visualDprPass).toBeNull();
     expect(codexExternalReport.overallAccuracyPct).toBe(100);
+    expect(codexExternalReport.strictAccuracyPct).toBe(100);
 
     const comparison = buildAgentBenchComparisonReport([
       oxiReport,
       playwriterExtReport,
       codexExternalReport,
     ]);
+    expect("sandboxEnforced" in comparison).toBe(false);
     expect(comparison.unavailableProprietaryPeers).toHaveLength(1);
     expect(comparison.unavailableProprietaryPeers[0]?.name).toBe("Claude in Chrome");
     expect(comparison.unavailableProprietaryPeers[0]?.extensionId).toBe(
@@ -675,6 +952,12 @@ describe("automated independent grader & comparative report", () => {
     );
 
     const md = formatAgentBenchMarkdownReport(comparison);
+    expect(md).toContain("| Sandbox |");
+    expect(md).toContain("| Strict Accuracy |");
+    expect(md).toContain("| verified |");
+    expect(md).toContain("| configured |");
+    expect(md).toContain("| external-unverified |");
+    expect(md).toContain("n/a (persistent)");
     expect(md).toContain("oxi@0.1.4");
     expect(md).toContain("playwriter-ext@0.17.0");
     expect(md).toContain("codex-official-ext");
@@ -768,10 +1051,11 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
           arm: "oxi",
           armVersion: "0.1.4",
           measuredAt: new Date().toISOString(),
+          sandboxStatus: "verified",
           tabsBeforeExit: 2,
           survivingTabsAfterDisconnect: 0,
           survivingSessionsAfterDisconnect: 0,
-          survivingProcessesAfterDisconnect: 0,
+          survivingProcessesAfterDisconnect: null,
           cleanupMs: 12.5,
           peakRssMiB,
         };
@@ -824,41 +1108,115 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
     }
   });
 
-  test("CLI grade subcommand scores both controlled bridge arms and external codex-official-ext cleanly", async () => {
+  test("oxi TOOL_GUIDE.md is strictly neutral (no T6 recipe) and default bridge timeout is 60s across arms", () => {
+    expect(DEFAULT_BRIDGE_TIMEOUT_MS).toBe(60_000);
+    const forbiddenTaskRecipes = [
+      "T6",
+      "800x600",
+      "setViewportSize",
+      "Emulation.setDeviceMetricsOverride",
+      "deviceScaleFactor",
+      "y=180",
+      "t6-visual.png",
+    ];
+    for (const arm of AGENT_BENCH_BRIDGE_ARMS) {
+      const guide = buildToolGuideMarkdown(arm, "bench-client --socket /tmp/b.sock");
+      for (const pattern of forbiddenTaskRecipes) {
+        expect(guide).not.toContain(pattern);
+      }
+    }
+  });
+
+  test("proc cmdline sandbox verifier and bounded stderr tail buffer behave accurately", () => {
+    const cleanChrome = parseProcCmdline(
+      "/opt/google/chrome-beta/chrome\0--remote-debugging-port=0\0--user-data-dir=/tmp/p\0",
+    );
+    expect(isChromeCmdline(cleanChrome)).toBe(true);
+    expect(isSandboxDisabledInCmdline(cleanChrome)).toBe(false);
+
+    const unsandboxedChrome = parseProcCmdline("/usr/bin/chromium\0--no-sandbox\0--headless=new\0");
+    expect(isChromeCmdline(unsandboxedChrome)).toBe(true);
+    expect(isSandboxDisabledInCmdline(unsandboxedChrome)).toBe(true);
+    expect(isChromeCmdline(parseProcCmdline("/usr/bin/node\0server.js\0"))).toBe(false);
+
+    // Bounded tail retains latest bytes even when fed >256 KiB of stderr output.
+    let tail = "";
+    const chunk = "E".repeat(4096);
+    for (let i = 0; i < 80; i += 1) {
+      tail = appendBoundedTail(tail, `${chunk}${i}\n`, 8192);
+    }
+    expect(tail.length).toBeLessThanOrEqual(8192);
+    expect(tail.endsWith("79\n")).toBe(true);
+  });
+
+  test("CLI grade subcommand scores isolated per-arm private states cleanly and rejects shared ledgers or leaked ground-truth", async () => {
     const root = mkdtempSync(join(tmpdir(), "oxi-cli-grade-"));
     try {
-      const gt = generateAgentBenchGroundTruth(
+      const baseTs = Date.now();
+      const gtOxi = generateAgentBenchGroundTruth(
         8080,
         "http://127.0.0.1:4301",
         "http://127.0.0.1:4302",
       );
-      const gtPath = join(root, "ground-truth.json");
-      const ledgerPath = join(root, "ledger.json");
-      writeFileSync(gtPath, JSON.stringify(gt, null, 2));
-      writeFileSync(ledgerPath, JSON.stringify(buildAuthenticLedger(gt), null, 2));
+      const gtCodex = generateAgentBenchGroundTruth(
+        8081,
+        "http://127.0.0.1:4303",
+        "http://127.0.0.1:4304",
+      );
+
+      const privOxi = join(root, "private-state-oxi");
+      const privCodex = join(root, "private-state-codex");
+      mkdirSync(privOxi, { recursive: true });
+      mkdirSync(privCodex, { recursive: true });
+      writeFileSync(join(privOxi, "ground-truth.json"), JSON.stringify(gtOxi, null, 2));
+      writeFileSync(
+        join(privOxi, "ledger.json"),
+        JSON.stringify(buildAuthenticLedger(gtOxi, baseTs), null, 2),
+      );
+      writeFileSync(join(privCodex, "ground-truth.json"), JSON.stringify(gtCodex, null, 2));
+      writeFileSync(
+        join(privCodex, "ledger.json"),
+        JSON.stringify(buildAuthenticLedger(gtCodex, baseTs), null, 2),
+      );
 
       const oxiDir = join(root, "arm-oxi");
       const codexDir = join(root, "arm-codex");
       prepareAgentBenchWorkspace({
         arm: "oxi",
         outDir: oxiDir,
-        primaryUrl: gt.primaryUrl,
+        primaryUrl: gtOxi.primaryUrl,
         toolCmd: "tool",
+        privateStateDir: privOxi,
       });
       prepareAgentBenchWorkspace({
         arm: "codex-official-ext",
         outDir: codexDir,
-        primaryUrl: gt.primaryUrl,
+        primaryUrl: gtCodex.primaryUrl,
         toolCmd: "tool",
+        privateStateDir: privCodex,
       });
-      writeFileSync(join(oxiDir, "answers.json"), JSON.stringify(buildPerfectAnswers(gt)));
+      writeFileSync(join(oxiDir, "answers.json"), JSON.stringify(buildPerfectAnswers(gtOxi)));
       writeFileSync(
         join(oxiDir, "telemetry.ndjson"),
-        `${buildSampleTelemetry("oxi")
+        `${buildSampleTelemetry("oxi", baseTs + 500)
           .map((e) => JSON.stringify(e))
           .join("\n")}\n`,
       );
-      writeFileSync(join(codexDir, "answers.json"), JSON.stringify(buildPerfectAnswers(gt)));
+      writeFileSync(
+        join(oxiDir, "cleanup.json"),
+        JSON.stringify({
+          arm: "oxi",
+          measuredAt: new Date().toISOString(),
+          sandboxStatus: "verified",
+          tabsBeforeExit: 2,
+          survivingTabsAfterDisconnect: 0,
+          survivingSessionsAfterDisconnect: 0,
+          survivingProcessesAfterDisconnect: null,
+          cleanupMs: 65,
+          peakRssMiB: 162,
+        }),
+      );
+      writeFileSync(join(codexDir, "answers.json"), JSON.stringify(buildPerfectAnswers(gtCodex)));
       writeFileSync(
         join(codexDir, "meta.json"),
         JSON.stringify({
@@ -872,10 +1230,10 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
       const outMd = join(root, "report.md");
       const code = await runAgentBenchCli([
         "grade",
-        "--ground-truth",
-        gtPath,
-        "--ledger",
-        ledgerPath,
+        "--private-state",
+        `oxi=${privOxi}`,
+        "--private-state",
+        `codex-official-ext=${privCodex}`,
         "--arm-dir",
         `oxi=${oxiDir}`,
         "--arm-dir",
@@ -888,19 +1246,111 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
       expect(code).toBe(0);
 
       const reportJson = JSON.parse(readFileSync(outJson, "utf8")) as {
-        arms: { arm: string; overallAccuracyPct: number; toolCallCount: number | null }[];
+        arms: {
+          arm: string;
+          sandboxStatus: string;
+          overallAccuracyPct: number;
+          strictAccuracyPct: number;
+          toolCallCount: number | null;
+          postExitSurvivingProcesses: number | null;
+        }[];
       };
       expect(reportJson.arms).toHaveLength(2);
       expect(reportJson.arms[0]?.overallAccuracyPct).toBe(100);
+      expect(reportJson.arms[0]?.strictAccuracyPct).toBe(100);
+      expect(reportJson.arms[0]?.sandboxStatus).toBe("verified");
       expect(reportJson.arms[0]?.toolCallCount).toBe(3);
+      expect(reportJson.arms[0]?.postExitSurvivingProcesses).toBeNull();
       expect(reportJson.arms[1]?.arm).toBe("codex-official-ext");
+      expect(reportJson.arms[1]?.sandboxStatus).toBe("external-unverified");
       expect(reportJson.arms[1]?.overallAccuracyPct).toBe(100);
+      expect(reportJson.arms[1]?.strictAccuracyPct).toBe(100);
       expect(reportJson.arms[1]?.toolCallCount).toBeNull();
 
       const reportMd = readFileSync(outMd, "utf8");
       expect(reportMd).toContain("codex-official-ext");
+      expect(reportMd).toContain("external-unverified");
+      expect(reportMd).toContain("n/a (persistent)");
       expect(reportMd).toContain("external (see harness notes)");
       expect(reportMd).toContain("Claude in Chrome");
+
+      // Shared ledger via single --ledger default across >1 arm MUST be rejected with exit code 2.
+      const sharedDefaultCode = await runAgentBenchCli([
+        "grade",
+        "--ground-truth",
+        join(privOxi, "ground-truth.json"),
+        "--ledger",
+        join(privOxi, "ledger.json"),
+        "--arm-dir",
+        `oxi=${oxiDir}`,
+        "--arm-dir",
+        `codex-official-ext=${codexDir}`,
+      ]);
+      expect(sharedDefaultCode).toBe(2);
+
+      // Shared ledger via symlink to same ledger.json across arms MUST also be rejected with exit code 2.
+      const privSymlink = join(root, "private-state-symlink");
+      mkdirSync(privSymlink, { recursive: true });
+      writeFileSync(join(privSymlink, "ground-truth.json"), JSON.stringify(gtCodex, null, 2));
+      symlinkSync(join(privOxi, "ledger.json"), join(privSymlink, "ledger.json"));
+      const sharedSymlinkCode = await runAgentBenchCli([
+        "grade",
+        "--private-state",
+        `oxi=${privOxi}`,
+        "--private-state",
+        `codex-official-ext=${privSymlink}`,
+        "--arm-dir",
+        `oxi=${oxiDir}`,
+        "--arm-dir",
+        `codex-official-ext=${codexDir}`,
+      ]);
+      expect(sharedSymlinkCode).toBe(2);
+
+      // prepare-workspace MUST refuse with exit code 2 when ground-truth.json sits in immediate parent dir.
+      const leakyParent = join(root, "leaky-parent");
+      mkdirSync(leakyParent, { recursive: true });
+      writeFileSync(join(leakyParent, "ground-truth.json"), JSON.stringify(gtOxi, null, 2));
+      const leakyWs = join(leakyParent, "workspace");
+      const prepLeakyParentCode = await runAgentBenchCli([
+        "prepare-workspace",
+        "--arm",
+        "oxi",
+        "--out",
+        leakyWs,
+        "--primary-url",
+        gtOxi.primaryUrl,
+      ]);
+      expect(prepLeakyParentCode).toBe(2);
+
+      // grade MUST refuse with exit code 2 when ground-truth.json sits in parent of <parent>/workspace/answers.json.
+      mkdirSync(leakyWs, { recursive: true });
+      writeFileSync(join(leakyWs, "answers.json"), JSON.stringify(buildPerfectAnswers(gtOxi)));
+      writeFileSync(
+        join(leakyParent, "ledger.json"),
+        JSON.stringify(buildAuthenticLedger(gtOxi, baseTs), null, 2),
+      );
+      const gradeLeakyParentCode = await runAgentBenchCli([
+        "grade",
+        "--arm-dir",
+        `oxi=${leakyParent}`,
+      ]);
+      expect(gradeLeakyParentCode).toBe(2);
+
+      // grade MUST also refuse with exit code 2 when ground-truth.json sits directly inside the workspace.
+      const leakyInline = join(root, "leaky-inline");
+      mkdirSync(leakyInline, { recursive: true });
+      writeFileSync(join(leakyInline, "ground-truth.json"), JSON.stringify(gtOxi, null, 2));
+      writeFileSync(
+        join(leakyInline, "ledger.json"),
+        JSON.stringify(buildAuthenticLedger(gtOxi, baseTs), null, 2),
+      );
+      writeFileSync(join(leakyInline, "answers.json"), JSON.stringify(buildPerfectAnswers(gtOxi)));
+      const gradeLeakyInlineCode = await runAgentBenchCli([
+        "grade",
+        "--arm-dir",
+        `oxi=${leakyInline}`,
+      ]);
+      expect(gradeLeakyInlineCode).toBe(2);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

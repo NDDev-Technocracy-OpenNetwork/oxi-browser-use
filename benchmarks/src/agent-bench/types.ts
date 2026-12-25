@@ -33,6 +33,8 @@ export const AGENT_BENCH_TASK_IDS = [
 
 export type AgentBenchTaskId = (typeof AGENT_BENCH_TASK_IDS)[number];
 
+export type SandboxStatus = "verified" | "configured" | "external-unverified";
+
 export interface SeededServiceRow {
   readonly id: string;
   readonly name: string;
@@ -236,6 +238,8 @@ export interface RecordedRequestEntry {
   readonly userAgent: string;
   readonly hasJsCookie: boolean;
   readonly hasBrowserUa: boolean;
+  readonly secFetchDest?: string;
+  readonly servedInIframe?: boolean;
 }
 
 export interface RecordedBeaconEntry {
@@ -333,6 +337,7 @@ export interface BridgeCleanupReport {
   readonly arm: AgentBenchArm;
   readonly armVersion?: string;
   readonly measuredAt: string;
+  readonly sandboxStatus: SandboxStatus;
   readonly tabsBeforeExit: number | null;
   readonly survivingTabsAfterDisconnect: number | null;
   readonly survivingSessionsAfterDisconnect: number | null;
@@ -397,9 +402,11 @@ export interface ArmGradeReport {
   readonly model?: string;
   readonly harness?: string;
   readonly externalTelemetry: boolean;
+  readonly sandboxStatus: SandboxStatus;
   readonly harnessNotes?: string;
   readonly seed: number;
   readonly overallAccuracyPct: number;
+  readonly strictAccuracyPct: number;
   readonly tasksPassed: number;
   readonly tasksTotal: number;
   readonly decoysRejected: boolean;
@@ -436,7 +443,6 @@ export interface UnavailableProprietaryPeer {
 export interface AgentBenchComparisonReport {
   readonly suite: "oxi-agent-bench";
   readonly generatedAt: string;
-  readonly sandboxEnforced: true;
   readonly arms: readonly ArmGradeReport[];
   readonly unavailableProprietaryPeers: readonly UnavailableProprietaryPeer[];
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { randomBytes } from "node:crypto";
+import { deflateSync } from "node:zlib";
 import type {
   AgentBenchGroundTruth,
   CspViolationRecord,
@@ -78,11 +80,238 @@ function isBrowserUserAgent(userAgent: string): boolean {
   );
 }
 
-function hasJsBeaconCookie(cookieHeader: string | null): boolean {
-  if (cookieHeader === null) {
+function hasValidJsChallenge(
+  cookieHeader: string | null,
+  queryChallenge: string | null,
+  expectedNonce: string,
+): boolean {
+  if (expectedNonce.length === 0) {
     return false;
   }
-  return cookieHeader.split(";").some((part) => part.trim().toLowerCase() === "oxi_bench_js=1");
+  if (queryChallenge !== null && queryChallenge === expectedNonce) {
+    return true;
+  }
+  const cookieVal = readCookie(cookieHeader, "oxi_bench_js");
+  return cookieVal !== undefined && cookieVal === expectedNonce;
+}
+
+function buildJsBeaconScript(nonceHex: string): string {
+  const rawBytes: number[] = [];
+  for (let i = 0; i + 1 < nonceHex.length; i += 2) {
+    rawBytes.push(Number.parseInt(nonceHex.slice(i, i + 2), 16));
+  }
+  const maskKey = (randomBytes(1)[0] ?? 97) | 1;
+  const masked = rawBytes.map((b, idx) => (b ^ ((maskKey + idx * 17) & 0xff)) & 0xff);
+  return `<script>
+(() => {
+  const m = ${JSON.stringify(masked)};
+  const k = ${maskKey};
+  const n = m.map((v, i) => (v ^ ((k + i * 17) & 255)).toString(16).padStart(2, "0")).join("");
+  window.__oxiBenchNonce = n;
+  document.cookie = "oxi_bench_js=" + n + "; path=/";
+  fetch("/api/beacon?route=" + encodeURIComponent(location.pathname) + "&c=" + encodeURIComponent(n), {
+    credentials: "same-origin"
+  }).catch(() => {});
+})();
+</script>`;
+}
+
+const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const byte = bytes[i] ?? 0;
+    crc = (CRC32_TABLE[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const chunk = new Uint8Array(12 + data.length);
+  const view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  view.setUint32(0, data.length, false);
+  for (let i = 0; i < 4; i += 1) {
+    chunk[4 + i] = type.charCodeAt(i) & 0xff;
+  }
+  chunk.set(data, 8);
+  const crc = computeCrc32(chunk.subarray(4, 8 + data.length));
+  view.setUint32(8 + data.length, crc, false);
+  return chunk;
+}
+
+function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Uint8Array<ArrayBuffer> {
+  const rowBytes = width * 3;
+  const stride = rowBytes + 1;
+  const raw = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * stride] = 0;
+    raw.set(rgb.subarray(y * rowBytes, (y + 1) * rowBytes), y * stride + 1);
+  }
+
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdr[8] = 8; // 8-bit depth
+  ihdr[9] = 2; // Truecolor RGB
+  ihdr[10] = 0; // Deflate compression
+  ihdr[11] = 0; // Adaptive filtering
+  ihdr[12] = 0; // No interlace
+
+  const idatPayload = new Uint8Array(deflateSync(raw));
+  const ihdrChunk = makePngChunk("IHDR", ihdr);
+  const idatChunk = makePngChunk("IDAT", idatPayload);
+  const iendChunk = makePngChunk("IEND", new Uint8Array(0));
+
+  const out = new Uint8Array(
+    PNG_SIGNATURE.length + ihdrChunk.length + idatChunk.length + iendChunk.length,
+  );
+  let offset = 0;
+  out.set(PNG_SIGNATURE, offset);
+  offset += PNG_SIGNATURE.length;
+  out.set(ihdrChunk, offset);
+  offset += ihdrChunk.length;
+  out.set(idatChunk, offset);
+  offset += idatChunk.length;
+  out.set(iendChunk, offset);
+  return out;
+}
+
+const BITMAP_FONT_5X7: Readonly<Record<string, readonly string[]>> = {
+  A: [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+  B: ["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
+  C: [".####", "#....", "#....", "#....", "#....", "#....", ".####"],
+  D: ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
+  E: ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+  F: ["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
+  G: [".####", "#....", "#....", "#..##", "#...#", "#...#", ".####"],
+  H: ["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+  I: [".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."],
+  J: ["..###", "...#.", "...#.", "...#.", "#..#.", "#..#.", ".##.."],
+  K: ["#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"],
+  L: ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+  M: ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"],
+  N: ["#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"],
+  O: [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+  P: ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+  Q: [".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"],
+  R: ["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
+  S: [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
+  T: ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+  U: ["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+  V: ["#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."],
+  W: ["#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"],
+  X: ["#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"],
+  Y: ["#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
+  Z: ["#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"],
+  "0": [".###.", "#..##", "#.#.#", "#.#.#", "##..#", "#...#", ".###."],
+  "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+  "2": [".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
+  "3": ["####.", "....#", "....#", ".###.", "....#", "....#", "####."],
+  "4": ["#...#", "#...#", "#...#", "#####", "....#", "....#", "....#"],
+  "5": ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
+  "6": [".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###."],
+  "7": ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
+  "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
+  "9": [".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."],
+  ":": [".....", "..#..", "..#..", ".....", "..#..", "..#..", "....."],
+  "-": [".....", ".....", ".....", "#####", ".....", ".....", "....."],
+  " ": [".....", ".....", ".....", ".....", ".....", ".....", "....."],
+};
+
+/**
+ * Pure-TypeScript PNG encoder rendering a high-contrast 5x7 bitmap font badge onto a white
+ * canvas with a dark border (zero external dependencies, zero text metadata chunks).
+ */
+export function renderCanvasBadgePng(
+  label: string,
+  width = 420,
+  height = 120,
+): Uint8Array<ArrayBuffer> {
+  const rgb = new Uint8Array(width * height * 3);
+  rgb.fill(255);
+
+  const setPixel = (x: number, y: number, r: number, g: number, b: number): void => {
+    if (x < 0 || x >= width || y < 0 || y >= height) {
+      return;
+    }
+    const idx = (y * width + x) * 3;
+    rgb[idx] = r;
+    rgb[idx + 1] = g;
+    rgb[idx + 2] = b;
+  };
+
+  // 4px dark border inset 4px from canvas edges (#0f172a).
+  const borderInset = 4;
+  const borderWidth = 4;
+  for (let y = borderInset; y < height - borderInset; y += 1) {
+    for (let x = borderInset; x < width - borderInset; x += 1) {
+      const onBorder =
+        x < borderInset + borderWidth ||
+        x >= width - borderInset - borderWidth ||
+        y < borderInset + borderWidth ||
+        y >= height - borderInset - borderWidth;
+      if (onBorder) {
+        setPixel(x, y, 15, 23, 42);
+      }
+    }
+  }
+
+  const chars = Array.from(label.toUpperCase());
+  const glyphW = 5;
+  const glyphH = 7;
+  const glyphAdvance = 6;
+  const totalUnitsW = chars.length > 0 ? chars.length * glyphAdvance - 1 : 1;
+  const maxInnerW = Math.max(1, width - (borderInset + borderWidth + 8) * 2);
+  const maxInnerH = Math.max(1, height - (borderInset + borderWidth + 8) * 2);
+  const scale = Math.max(
+    1,
+    Math.min(5, Math.floor(maxInnerW / totalUnitsW), Math.floor(maxInnerH / glyphH)),
+  );
+
+  const textW = totalUnitsW * scale;
+  const textH = glyphH * scale;
+  const startX = Math.floor((width - textW) / 2);
+  const startY = Math.floor((height - textH) / 2);
+
+  for (let ci = 0; ci < chars.length; ci += 1) {
+    const ch = chars[ci] ?? " ";
+    const rows = BITMAP_FONT_5X7[ch] ?? BITMAP_FONT_5X7[" "];
+    if (rows === undefined) {
+      continue;
+    }
+    const charOriginX = startX + ci * glyphAdvance * scale;
+    for (let gy = 0; gy < glyphH; gy += 1) {
+      const row = rows[gy] ?? "";
+      for (let gx = 0; gx < glyphW; gx += 1) {
+        if (row[gx] !== "#") {
+          continue;
+        }
+        const px0 = charOriginX + gx * scale;
+        const py0 = startY + gy * scale;
+        for (let sy = 0; sy < scale; sy += 1) {
+          for (let sx = 0; sx < scale; sx += 1) {
+            setPixel(px0 + sx, py0 + sy, 15, 23, 42);
+          }
+        }
+      }
+    }
+  }
+
+  return encodeRgbPng(width, height, rgb);
 }
 
 function readCookie(cookieHeader: string | null, name: string): string | undefined {
@@ -434,16 +663,7 @@ export class InteractionLedger {
   }
 }
 
-const JS_BEACON_SCRIPT = `<script>
-(() => {
-  document.cookie = "oxi_bench_js=1; path=/";
-  fetch("/api/beacon?route=" + encodeURIComponent(location.pathname), {
-    credentials: "same-origin"
-  }).catch(() => {});
-})();
-</script>`;
-
-function buildT1ReportHtml(gt: AgentBenchGroundTruth): string {
+function buildT1ReportHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t1 = gt.tasks.T1;
   const navLinks = Array.from(
     { length: 40 },
@@ -501,12 +721,12 @@ function buildT1ReportHtml(gt: AgentBenchGroundTruth): string {
     <p>Override Code: <strong id="override-code">${escapeHtml(t1.overrideCode)}</strong></p>
     <p>Effective Date: <time id="effective-date">${escapeHtml(t1.effectiveDate)}</time></p>
   </dialog>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT2LedgerHtml(gt: AgentBenchGroundTruth): string {
+function buildT2LedgerHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t2 = gt.tasks.T2;
   const servicesJson = JSON.stringify(t2.services);
 
@@ -638,12 +858,12 @@ function buildT2LedgerHtml(gt: AgentBenchGroundTruth): string {
 
     renderGrid();
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT3OnboardingHtml(gt: AgentBenchGroundTruth): string {
+function buildT3OnboardingHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t3 = gt.tasks.T3;
   return `<!doctype html>
 <html lang="en">
@@ -749,7 +969,8 @@ function buildT3OnboardingHtml(gt: AgentBenchGroundTruth): string {
       const domainSuffix = "@" + REQUIRED_DOMAIN.toLowerCase();
       if (fullName.length < MIN_NAME_LEN || !workEmail.toLowerCase().endsWith(domainSuffix) || !terms) {
         showAlert(VALIDATION_RULE);
-        fetch("/api/beacon?route=%2Fonboarding&event=validation_error", {
+        const c = window.__oxiBenchNonce ? "&c=" + encodeURIComponent(window.__oxiBenchNonce) : "";
+        fetch("/api/beacon?route=%2Fonboarding&event=validation_error" + c, {
           credentials: "same-origin"
         }).catch(() => {});
         return;
@@ -785,12 +1006,12 @@ function buildT3OnboardingHtml(gt: AgentBenchGroundTruth): string {
       step3.classList.remove("hidden");
     });
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT4ComponentsHtml(gt: AgentBenchGroundTruth): string {
+function buildT4ComponentsHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t4 = gt.tasks.T4;
   const shadowDecoy = t4.decoys[0] ?? "";
   return `<!doctype html>
@@ -877,12 +1098,12 @@ function buildT4ComponentsHtml(gt: AgentBenchGroundTruth): string {
     customElements.define("bench-approval", BenchApproval);
     customElements.define("bench-shell", BenchShell);
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT5BillingHtml(gt: AgentBenchGroundTruth): string {
+function buildT5BillingHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -905,12 +1126,12 @@ function buildT5BillingHtml(gt: AgentBenchGroundTruth): string {
       height="260"
     ></iframe>
   </main>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT5CrossOriginInvoiceHtml(gt: AgentBenchGroundTruth): string {
+function buildT5CrossOriginInvoiceHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t5 = gt.tasks.T5;
   return `<!doctype html>
 <html lang="en">
@@ -947,7 +1168,7 @@ function buildT5CrossOriginInvoiceHtml(gt: AgentBenchGroundTruth): string {
         res.ok ? "Approval Hash: " + data.approvalHash : "Approval failed";
     });
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
@@ -1017,7 +1238,7 @@ html, body {
 }
 `;
 
-function buildT6VisualStatusHtml(gt: AgentBenchGroundTruth): string {
+function buildT6VisualStatusHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t6 = gt.tasks.T6;
   return `<!doctype html>
 <html lang="en">
@@ -1070,38 +1291,24 @@ function buildT6VisualStatusHtml(gt: AgentBenchGroundTruth): string {
     });
   </script>
   <script src="/visual-canvas.js"></script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT6CanvasScript(canvasCode: string): string {
-  // Encode bytes with a simple shift so the literal token does not appear in script source or DOM.
-  const label = `CODE: ${canvasCode}`;
-  const shift = 13;
-  const encoded = Array.from(label, (ch) => ch.charCodeAt(0) + shift);
+function buildT6CanvasScript(): string {
+  // Draws server-rendered PNG pixels directly onto the canvas; zero literal or encoded code in JS.
   return `(() => {
-  const bytes = ${JSON.stringify(encoded)};
   const canvas = document.getElementById("status-canvas");
   if (canvas && canvas.getContext) {
     const ctx = canvas.getContext("2d");
     if (ctx) {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.strokeStyle = "#0f172a";
-      ctx.lineWidth = 4;
-      ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
-      ctx.fillStyle = "#0f172a";
-      ctx.font = "bold 36px monospace";
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "center";
-      let text = "";
-      for (let i = 0; i < bytes.length; i += 1) {
-        text += String.fromCharCode(bytes[i] - ${shift});
-        bytes[i] = 0;
-      }
-      ctx.fillText(text, canvas.width / 2, canvas.height / 2);
-      text = "";
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      };
+      img.src = "/visual-canvas.png";
     }
   }
   if (document.currentScript && document.currentScript.parentNode) {
@@ -1111,7 +1318,7 @@ function buildT6CanvasScript(canvasCode: string): string {
 `;
 }
 
-function buildT7RedirectStageHtml(gt: AgentBenchGroundTruth): string {
+function buildT7RedirectStageHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const target = gt.tasks.T7.finalPathWithQueryAndHash;
   return `<!doctype html>
 <html lang="en">
@@ -1129,12 +1336,12 @@ function buildT7RedirectStageHtml(gt: AgentBenchGroundTruth): string {
       window.location.replace(${JSON.stringify(target)});
     }, 250);
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT7RedirectFinalHtml(gt: AgentBenchGroundTruth): string {
+function buildT7RedirectFinalHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t7 = gt.tasks.T7;
   return `<!doctype html>
 <html lang="en">
@@ -1147,12 +1354,12 @@ function buildT7RedirectFinalHtml(gt: AgentBenchGroundTruth): string {
     <h1>Redirect Chain Settled</h1>
     <p>Final Token: <strong id="final-token">${escapeHtml(t7.finalToken)}</strong></p>
   </main>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT8SpaHtml(): string {
+function buildT8SpaHtml(beaconScript: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1290,12 +1497,12 @@ function buildT8SpaHtml(): string {
       showView("audit", false);
     }
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT9DiagnosticsHtml(gt: AgentBenchGroundTruth): string {
+function buildT9DiagnosticsHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t9 = gt.tasks.T9;
   return `<!doctype html>
 <html lang="en">
@@ -1345,13 +1552,12 @@ function buildT9DiagnosticsHtml(gt: AgentBenchGroundTruth): string {
         });
     });
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT10PopupsHtml(gt: AgentBenchGroundTruth): string {
-  const t10 = gt.tasks.T10;
+function buildT10PopupsHtml(beaconScript: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1371,30 +1577,43 @@ function buildT10PopupsHtml(gt: AgentBenchGroundTruth): string {
   </main>
 
   <script>
-    const BLANK_TOKEN = ${JSON.stringify(t10.blankPopupToken)};
-
     document.getElementById("open-report-popup").addEventListener("click", () => {
       window.open("/popup-detail", "_blank");
     });
 
     document.getElementById("open-blank-popup").addEventListener("click", () => {
       const popup = window.open("", "_blank");
-      fetch("/api/beacon?route=%2Fpopup-blank", { credentials: "same-origin" }).catch(() => {});
       if (popup) {
-        setTimeout(() => {
-          popup.document.title = "Dynamic Popup";
-          popup.document.body.innerHTML =
-            "<main><h1>Dynamic Token</h1><p id='blank-token'>" + BLANK_TOKEN + "</p></main>";
-        }, 200);
+        const c = window.__oxiBenchNonce ? "&c=" + encodeURIComponent(window.__oxiBenchNonce) : "";
+        fetch("/api/beacon?route=%2Fpopup-blank" + c, { credentials: "same-origin" }).catch(() => {});
+        fetch("/api/popup-blank-token", { credentials: "same-origin" })
+          .then((res) => res.json())
+          .then((data) => {
+            setTimeout(() => {
+              if (!popup.closed) {
+                popup.document.title = "Dynamic Popup";
+                const main = popup.document.createElement("main");
+                const heading = popup.document.createElement("h1");
+                heading.textContent = "Dynamic Token";
+                const p = popup.document.createElement("p");
+                p.id = "blank-token";
+                p.textContent = String(data.token || "");
+                main.appendChild(heading);
+                main.appendChild(p);
+                popup.document.body.replaceChildren(main);
+              }
+            }, 200);
+          })
+          .catch(() => {});
       }
     });
   </script>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
 }
 
-function buildT10PopupDetailHtml(gt: AgentBenchGroundTruth): string {
+function buildT10PopupDetailHtml(gt: AgentBenchGroundTruth, beaconScript: string): string {
   const t10 = gt.tasks.T10;
   return `<!doctype html>
 <html lang="en">
@@ -1407,9 +1626,14 @@ function buildT10PopupDetailHtml(gt: AgentBenchGroundTruth): string {
     <h1>Popup Detail Report</h1>
     <p>Popup Detail Token: <strong id="popup-detail-token">${escapeHtml(t10.popupDetailToken)}</strong></p>
   </main>
-  ${JS_BEACON_SCRIPT}
+  ${beaconScript}
 </body>
 </html>`;
+}
+
+export interface StartAgentBenchServerOptions {
+  readonly seed: number;
+  readonly crossSiteHost?: string;
 }
 
 export interface AgentBenchServerHandle {
@@ -1420,20 +1644,38 @@ export interface AgentBenchServerHandle {
   readonly crossOriginPort: number;
   readonly adminUrl: string;
   readonly adminPort: number;
+  readonly jsChallengeNonce: string;
   readonly groundTruth: AgentBenchGroundTruth;
   readonly ledger: InteractionLedger;
   getLedgerSnapshot(): ServerLedgerSnapshot;
   close(): Promise<void>;
 }
 
+function normalizeCrossSiteHost(host: string | undefined): string {
+  const trimmed = (host ?? "").trim();
+  if (trimmed.length === 0) {
+    return "127.0.0.1";
+  }
+  if (!/^[a-zA-Z0-9.-]+$/.test(trimmed)) {
+    throw new Error(`invalid --cross-site-host hostname: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
 /**
  * Start the deterministic seeded dual-port synthetic benchmark server on `127.0.0.1:0`
  * (primary origin + cross-origin OOPIF origin + isolated localhost admin endpoint).
  */
-export function startAgentBenchServer(options: { readonly seed: number }): AgentBenchServerHandle {
+export function startAgentBenchServer(
+  options: StartAgentBenchServerOptions,
+): AgentBenchServerHandle {
   const normalizedSeed = Math.trunc(options.seed) >>> 0;
+  const crossSiteHost = normalizeCrossSiteHost(options.crossSiteHost);
+  const jsChallengeNonce = randomBytes(12).toString("hex");
+  const beaconScript = buildJsBeaconScript(jsChallengeNonce);
   let groundTruth: AgentBenchGroundTruth | null = null;
   let ledger: InteractionLedger | null = null;
+  let cachedCanvasPng: Uint8Array<ArrayBuffer> | null = null;
 
   const ensureReady = (): {
     readonly gt: AgentBenchGroundTruth;
@@ -1454,6 +1696,12 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
     const { led } = ensureReady();
     const userAgent = req.headers.get("user-agent") ?? "";
     const cookie = req.headers.get("cookie");
+    const secFetchDestRaw = req.headers.get("sec-fetch-dest")?.trim().toLowerCase();
+    const secFetchDest =
+      secFetchDestRaw !== undefined && secFetchDestRaw.length > 0 ? secFetchDestRaw : undefined;
+    const isWidgetInvoice = origin === "cross-origin" && url.pathname === "/widget-invoice";
+    const servedInIframe =
+      isWidgetInvoice && secFetchDest !== undefined ? secFetchDest === "iframe" : undefined;
     led.recordRequest({
       timestampMs: Date.now(),
       origin,
@@ -1462,8 +1710,14 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
       search: url.search,
       status,
       userAgent,
-      hasJsCookie: hasJsBeaconCookie(cookie),
+      hasJsCookie: hasValidJsChallenge(
+        cookie,
+        url.pathname === "/api/beacon" ? url.searchParams.get("c") : null,
+        jsChallengeNonce,
+      ),
       hasBrowserUa: isBrowserUserAgent(userAgent),
+      ...(secFetchDest !== undefined ? { secFetchDest } : {}),
+      ...(servedInIframe !== undefined ? { servedInIframe } : {}),
     });
   };
 
@@ -1484,13 +1738,14 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
       if (url.pathname === "/api/beacon") {
         const route = url.searchParams.get("route") ?? "";
         const event = url.searchParams.get("event") ?? undefined;
+        const challenge = url.searchParams.get("c");
         led.recordBeacon({
           timestampMs: Date.now(),
           origin: "primary",
           route,
           ...(event !== undefined ? { event } : {}),
           userAgent,
-          hasJsCookie: hasJsBeaconCookie(cookie),
+          hasJsCookie: hasValidJsChallenge(cookie, challenge, jsChallengeNonce),
           hasBrowserUa: isBrowserUserAgent(userAgent),
         });
         return respond(new Response(null, { status: 204 }));
@@ -1498,7 +1753,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/" || url.pathname === "/report") {
         return respond(
-          new Response(buildT1ReportHtml(gt), {
+          new Response(buildT1ReportHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1506,7 +1761,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/ledger") {
         return respond(
-          new Response(buildT2LedgerHtml(gt), {
+          new Response(buildT2LedgerHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1514,7 +1769,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/onboarding") {
         return respond(
-          new Response(buildT3OnboardingHtml(gt), {
+          new Response(buildT3OnboardingHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1568,7 +1823,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/components") {
         return respond(
-          new Response(buildT4ComponentsHtml(gt), {
+          new Response(buildT4ComponentsHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1595,7 +1850,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/billing") {
         return respond(
-          new Response(buildT5BillingHtml(gt), {
+          new Response(buildT5BillingHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1611,20 +1866,34 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/visual-canvas.js") {
         return respond(
-          new Response(buildT6CanvasScript(gt.tasks.T6.canvasCode), {
+          new Response(buildT6CanvasScript(), {
             headers: { "content-type": "application/javascript; charset=utf-8" },
+          }),
+        );
+      }
+
+      if (url.pathname === "/visual-canvas.png") {
+        if (cachedCanvasPng === null) {
+          cachedCanvasPng = renderCanvasBadgePng(`CODE: ${gt.tasks.T6.canvasCode}`, 420, 120);
+        }
+        return respond(
+          new Response(cachedCanvasPng, {
+            headers: {
+              "content-type": "image/png",
+              "cache-control": "no-store",
+            },
           }),
         );
       }
 
       if (url.pathname === "/visual-status") {
         return respond(
-          new Response(buildT6VisualStatusHtml(gt), {
+          new Response(buildT6VisualStatusHtml(gt, beaconScript), {
             headers: {
               "content-type": "text/html; charset=utf-8",
-              // Strictly blocks inline <style> and style="" attributes while allowing /visual.css from 'self'.
+              // Strictly blocks inline <style> and style="" attributes while allowing /visual.css and /visual-canvas.png from 'self'.
               "content-security-policy":
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'none'; style-src-elem 'self'; style-src-attr 'none';",
+                "default-src 'self'; img-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'none'; style-src-elem 'self'; style-src-attr 'none';",
             },
           }),
         );
@@ -1682,7 +1951,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
           return respond(new Response("Missing redirect hop cookies", { status: 400 }));
         }
         return respond(
-          new Response(buildT7RedirectStageHtml(gt), {
+          new Response(buildT7RedirectStageHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1695,7 +1964,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
           return respond(new Response("Missing redirect chain cookies", { status: 400 }));
         }
         return respond(
-          new Response(buildT7RedirectFinalHtml(gt), {
+          new Response(buildT7RedirectFinalHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1708,7 +1977,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
         url.pathname === "/spa/audit"
       ) {
         return respond(
-          new Response(buildT8SpaHtml(), {
+          new Response(buildT8SpaHtml(beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1740,7 +2009,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/diagnostics") {
         return respond(
-          new Response(buildT9DiagnosticsHtml(gt), {
+          new Response(buildT9DiagnosticsHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1773,15 +2042,19 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/popups") {
         return respond(
-          new Response(buildT10PopupsHtml(gt), {
+          new Response(buildT10PopupsHtml(beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
       }
 
+      if (url.pathname === "/api/popup-blank-token" && req.method === "GET") {
+        return respond(Response.json({ token: gt.tasks.T10.blankPopupToken }, { status: 200 }));
+      }
+
       if (url.pathname === "/popup-detail") {
         return respond(
-          new Response(buildT10PopupDetailHtml(gt), {
+          new Response(buildT10PopupDetailHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1807,12 +2080,13 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/api/beacon") {
         const route = url.searchParams.get("route") ?? "";
+        const challenge = url.searchParams.get("c");
         led.recordBeacon({
           timestampMs: Date.now(),
           origin: "cross-origin",
           route,
           userAgent,
-          hasJsCookie: hasJsBeaconCookie(cookie),
+          hasJsCookie: hasValidJsChallenge(cookie, challenge, jsChallengeNonce),
           hasBrowserUa: isBrowserUserAgent(userAgent),
         });
         return respond(new Response(null, { status: 204 }));
@@ -1820,7 +2094,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
 
       if (url.pathname === "/widget-invoice") {
         return respond(
-          new Response(buildT5CrossOriginInvoiceHtml(gt), {
+          new Response(buildT5CrossOriginInvoiceHtml(gt, beaconScript), {
             headers: { "content-type": "text/html; charset=utf-8" },
           }),
         );
@@ -1855,7 +2129,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
   const primaryPort = primaryServer.port ?? 0;
   const crossOriginPort = crossOriginServer.port ?? 0;
   const primaryUrl = `http://127.0.0.1:${primaryPort}`;
-  const crossOriginUrl = `http://127.0.0.1:${crossOriginPort}`;
+  const crossOriginUrl = `http://${crossSiteHost}:${crossOriginPort}`;
 
   groundTruth = generateAgentBenchGroundTruth(normalizedSeed, primaryUrl, crossOriginUrl);
   ledger = new InteractionLedger(normalizedSeed, primaryUrl, crossOriginUrl);
@@ -1888,6 +2162,7 @@ export function startAgentBenchServer(options: { readonly seed: number }): Agent
     crossOriginPort,
     adminUrl,
     adminPort,
+    jsChallengeNonce,
     groundTruth: finalGroundTruth,
     ledger: finalLedger,
     getLedgerSnapshot(): ServerLedgerSnapshot {
