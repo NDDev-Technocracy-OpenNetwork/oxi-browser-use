@@ -11,8 +11,10 @@ description = "Pure async Rust client SDK for oxi-browser-use (zero global telem
 workspace = true
 
 [dependencies]
+opentelemetry-proto = { workspace = true }
 oxi-browser-use-contract = { workspace = true }
 oxi-browser-use-transport = { workspace = true }
+prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

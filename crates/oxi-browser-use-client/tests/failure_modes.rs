@@ -1019,8 +1019,16 @@ async fn every_mode_exports_metadata_only() {
     let bytes = OtlpMetadataRecord::encode_batch(&OtlpResourceMetadata::default(), &records)
         .expect("encode batch");
     let text = String::from_utf8(bytes).expect("UTF-8 batch");
+    let proto_bytes =
+        OtlpMetadataRecord::encode_otlp_protobuf(&OtlpResourceMetadata::default(), &records);
+    assert!(!proto_bytes.is_empty());
     for private in ["private", "https", "Default", "sess-", "operator", "task-1"] {
         assert!(!text.contains(private));
+        assert!(
+            !proto_bytes
+                .windows(private.len())
+                .any(|window| window == private.as_bytes())
+        );
     }
 }
 
@@ -1099,6 +1107,10 @@ fn sink_drops_oldest_records_and_off_discards_the_buffer() {
         .drain_otlp_json(&OtlpResourceMetadata::default())
         .expect("encode batch");
     assert!(batch.is_none());
+    assert!(
+        sink.drain_otlp_protobuf(&OtlpResourceMetadata::default())
+            .is_none()
+    );
 }
 
 #[test]
