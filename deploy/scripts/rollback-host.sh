@@ -13,6 +13,7 @@
 set -euo pipefail
 
 NATIVE_HOST_NAME="ai.nddev.oxi.browser_use"
+OFFICIAL_EXTENSION_ID="ncglmljpkcjkpdcbhnhdajcbagigoble"
 
 DRY_RUN="false"
 ROOT_DIR=""
@@ -30,7 +31,8 @@ usage() {
     "Usage: $0 [OPTIONS]" \
     "" \
     "One-command non-disruptive rollback for oxi-browser-use host binary, Native Messaging" \
-    "manifests, and Linux managed policy JSON." \
+    "manifests (${NATIVE_HOST_NAME}, official extension ID ${OFFICIAL_EXTENSION_ID})," \
+    "per-user admission.json, and Linux managed policy JSON." \
     "" \
     "Options:" \
     "  --dry-run                 Print planned rollback actions without writing files" \

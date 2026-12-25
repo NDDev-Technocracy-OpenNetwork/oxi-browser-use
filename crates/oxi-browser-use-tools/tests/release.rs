@@ -327,6 +327,27 @@ fn cli_signs_verifies_and_writes_update_xml() {
 }
 
 #[test]
+fn deterministic_zip_blocks_traversal_and_non_portable_entry_paths() {
+    for bad in [
+        "",
+        "/etc/passwd",
+        "../escape.js",
+        "dir/../escape.js",
+        "./manifest.json",
+        "C:manifest.json",
+        "c:/manifest.json",
+        "dir\\manifest.json",
+        "manifest.json\0.txt",
+    ] {
+        let files = BTreeMap::from([(bad.to_owned(), b"{}".to_vec())]);
+        assert!(
+            deterministic_zip(&files).is_err(),
+            "expected deterministic_zip to reject {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn ts_bindings_check_detects_drift() {
     let dir = TempDir::new();
     let path = dir.path("contract.ts");

@@ -1,7 +1,7 @@
 //! Optional opt-in JSON-RPC 2.0 stdio MCP server exposing compact browser-control
 //! tools over any [`OxiBrowserUse`] client or router with zero open TCP ports.
 
-use oxi_browser_use_contract::{TargetRef, TaskIdentity};
+use oxi_browser_use_contract::{Refusal, TargetRef, TaskIdentity};
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, write_json_line,
 };
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, BufReader};
 
-use crate::{ClientError, OxiBrowserUse, refusal_code};
+use crate::{ClientError, OpenedSession, OxiBrowserUse, RevokeReport, refusal_code};
 
 /// Default MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -46,6 +46,8 @@ const ERR_INTERNAL: i64 = -32603;
 pub struct McpServer<C> {
     client: C,
     default_caller: Option<TaskIdentity>,
+    enforce_default_caller: bool,
+    allow_revoke: bool,
     server_name: String,
     server_version: String,
 }
@@ -130,6 +132,8 @@ where
         Self {
             client,
             default_caller: None,
+            enforce_default_caller: false,
+            allow_revoke: true,
             server_name: "oxi-browser-use".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -139,6 +143,25 @@ where
     #[must_use]
     pub fn with_default_caller(mut self, caller: TaskIdentity) -> Self {
         self.default_caller = Some(caller);
+        self
+    }
+
+    /// Enforce a fixed [`TaskIdentity`] for `session_new`, rejecting any attempt by an MCP
+    /// client to spoof a different caller identity.
+    #[must_use]
+    pub fn with_enforced_caller(mut self, caller: TaskIdentity) -> Self {
+        self.default_caller = Some(caller);
+        self.enforce_default_caller = true;
+        self
+    }
+
+    /// Enable or disable the `revoke` MCP tool (defaults to `true`).
+    ///
+    /// When set to `false`, `revoke` is omitted from `tools/list` and direct calls are refused
+    /// fail-closed with [`Refusal::UnauthorizedCaller`].
+    #[must_use]
+    pub const fn with_allow_revoke(mut self, allow_revoke: bool) -> Self {
+        self.allow_revoke = allow_revoke;
         self
     }
 
@@ -339,12 +362,34 @@ where
                         "session_label must not be empty",
                     );
                 }
-                let Some(caller) = parsed.caller.or_else(|| self.default_caller.clone()) else {
-                    return jsonrpc_error(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "session_new requires caller TaskIdentity",
-                    );
+                let caller = if self.enforce_default_caller {
+                    let Some(enforced) = self.default_caller.clone() else {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "session_new requires caller TaskIdentity",
+                        );
+                    };
+                    if let Some(requested) = parsed.caller
+                        && requested != enforced
+                    {
+                        return tool_outcome_response::<OpenedSession>(
+                            id,
+                            Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                                reason: "mcp_caller_mismatch".to_owned(),
+                            })),
+                        );
+                    }
+                    enforced
+                } else {
+                    let Some(caller) = parsed.caller.or_else(|| self.default_caller.clone()) else {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "session_new requires caller TaskIdentity",
+                        );
+                    };
+                    caller
                 };
                 tool_outcome_response(
                     id,
@@ -401,6 +446,14 @@ where
                         "revoke requires non-empty reason",
                     );
                 }
+                if !self.allow_revoke {
+                    return tool_outcome_response::<RevokeReport>(
+                        id,
+                        Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                            reason: "mcp_revoke_disabled".to_owned(),
+                        })),
+                    );
+                }
                 tool_outcome_response(id, self.client.revoke(parsed.target, parsed.reason).await)
             }
             unknown => jsonrpc_error(
@@ -420,7 +473,7 @@ where
             json!(["target", "caller", "session_label"])
         };
 
-        vec![
+        let mut tools = vec![
             json!({
                 "name": TOOL_TARGETS_LIST,
                 "description": "List known local and fleet browser profile targets with live or offline diagnostics.",
@@ -470,7 +523,9 @@ where
                     "additionalProperties": false
                 }
             }),
-            json!({
+        ];
+        if self.allow_revoke {
+            tools.push(json!({
                 "name": TOOL_REVOKE,
                 "description": "Immediately revoke active agent sessions on a target device or profile.",
                 "inputSchema": {
@@ -482,8 +537,9 @@ where
                     "required": ["target", "reason"],
                     "additionalProperties": false
                 }
-            }),
-        ]
+            }));
+        }
+        tools
     }
 }
 
@@ -780,5 +836,62 @@ mod tests {
                 "revoke"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_restricts_revoke_and_enforces_bound_caller_when_configured() {
+        let enforced = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "bound-agent".to_owned(),
+            task_id: "bound-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(MockClient)
+            .with_enforced_caller(enforced)
+            .with_allow_revoke(false);
+
+        let tools = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .expect("tools list");
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"revoke"));
+
+        let revoke_call = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"revoke","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"reason":"attempt"}}}"#,
+            )
+            .await
+            .expect("revoke response");
+        assert_eq!(revoke_call["result"]["isError"], true);
+        assert_eq!(
+            revoke_call["result"]["structuredContent"]["refusal_code"],
+            "unauthorized_caller"
+        );
+
+        let spoof_call = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"caller":{"caller_device":"other-host","agent_id":"spoof","task_id":"t-1","scoped_ci_task":false},"session_label":"spoof"}}}"#,
+            )
+            .await
+            .expect("spoof response");
+        assert_eq!(spoof_call["result"]["isError"], true);
+        assert_eq!(
+            spoof_call["result"]["structuredContent"]["refusal_code"],
+            "unauthorized_caller"
+        );
+
+        let valid_call = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"ok"}}}"#,
+            )
+            .await
+            .expect("valid response");
+        assert_eq!(valid_call["result"]["isError"], false);
     }
 }

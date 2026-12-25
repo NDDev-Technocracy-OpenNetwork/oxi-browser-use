@@ -109,7 +109,55 @@ pub fn manifest_str<'a>(
         .ok_or_else(|| ToolError::InvalidInput(format!("manifest has no string `{field}`")))
 }
 
+/// Validate that a ZIP archive entry key is a safe relative POSIX path with no traversal,
+/// absolute root, Windows drive prefix, backslash, or NUL/control bytes.
+fn validate_zip_entry_name(name: &str) -> Result<(), ToolError> {
+    if name.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "refusing empty ZIP entry name".to_owned(),
+        ));
+    }
+    if name.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return Err(ToolError::InvalidInput(
+            "refusing ZIP entry name containing NUL or control bytes".to_owned(),
+        ));
+    }
+    if name.contains('\\') {
+        return Err(ToolError::InvalidInput(format!(
+            "refusing ZIP entry with backslash `{name}`"
+        )));
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err(ToolError::InvalidInput(format!(
+            "refusing absolute or directory-trailing ZIP entry `{name}`"
+        )));
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ToolError::InvalidInput(format!(
+            "refusing ZIP entry with drive prefix `{name}`"
+        )));
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ToolError::InvalidInput(format!(
+                "refusing ZIP entry with invalid path component `{name}`"
+            )));
+        }
+        let seg_bytes = segment.as_bytes();
+        if seg_bytes.len() >= 2 && seg_bytes[0].is_ascii_alphabetic() && seg_bytes[1] == b':' {
+            return Err(ToolError::InvalidInput(format!(
+                "refusing ZIP entry with drive prefix component `{name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build a byte-for-byte reproducible ZIP: sorted entries, 1980-01-01 timestamps, mode `0644`.
+///
+/// Rejects empty entry names, absolute paths, Windows drive prefixes, backslashes, NUL or
+/// control bytes, and `.` / `..` traversal components.
 pub fn deterministic_zip(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ToolError> {
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -118,6 +166,7 @@ pub fn deterministic_zip(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, T
         .unix_permissions(0o644);
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in files {
+        validate_zip_entry_name(name)?;
         writer.start_file(name.as_str(), options)?;
         writer.write_all(bytes)?;
     }
@@ -149,3 +198,66 @@ pub fn read_zip_manifest(archive: &[u8]) -> Result<Map<String, Value>, ToolError
 }
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_zip_rejects_traversal_and_malformed_entry_names() {
+        let forbidden = [
+            "",
+            "/",
+            "/etc/passwd",
+            "sub/",
+            "sub//file.js",
+            ".",
+            "..",
+            "./manifest.json",
+            "../manifest.json",
+            "sub/../manifest.json",
+            "sub/./manifest.json",
+            "sub/..",
+            "C:manifest.json",
+            "c:/manifest.json",
+            "D:\\manifest.json",
+            "sub/C:/manifest.json",
+            "dir\\file.js",
+            "..\\evil.js",
+            "manifest.json\0.txt",
+            "line\nbreak.js",
+        ];
+        for bad in forbidden {
+            let files = BTreeMap::from([(bad.to_owned(), b"data".to_vec())]);
+            let result = deterministic_zip(&files);
+            assert!(
+                matches!(result, Err(ToolError::InvalidInput(_))),
+                "expected InvalidInput for entry name {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_zip_accepts_safe_relative_posix_entries() {
+        let files = BTreeMap::from([
+            ("_locales/en/messages.json".to_owned(), b"{}".to_vec()),
+            ("assets/icon..v1.png".to_owned(), b"png".to_vec()),
+            ("manifest.json".to_owned(), b"{}".to_vec()),
+        ]);
+        let archive = deterministic_zip(&files).expect("valid entries archive");
+        let mut zip = ZipArchive::new(Cursor::new(archive)).expect("open archive");
+        assert_eq!(zip.len(), 3);
+        assert_eq!(
+            zip.by_index(0).expect("entry 0").name().expect("name"),
+            "_locales/en/messages.json"
+        );
+        assert_eq!(
+            zip.by_index(1).expect("entry 1").name().expect("name"),
+            "assets/icon..v1.png"
+        );
+        assert_eq!(
+            zip.by_index(2).expect("entry 2").name().expect("name"),
+            "manifest.json"
+        );
+    }
+}
