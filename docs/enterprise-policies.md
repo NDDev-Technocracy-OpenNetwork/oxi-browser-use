@@ -75,7 +75,7 @@ Template: [deploy/policies/linux/oxi-browser-use.json.example](../deploy/policie
    - Works across **Google Chrome Beta** and **Google Chrome Stable** without requiring Apple MDM.
    - Delivers both `ExtensionSettings` (`force_installed` + HTTPS GitHub Releases `update.xml`) and
      extension policy JSON (`enabled`, `telemetryMode`, `enterpriseConsent`, `consentRevision`,
-     `protectedDomains`) from Google Admin Console.
+     `protectedDomains`, and optional `allowTaskScopedOwnerTabs`) from Google Admin Console.
 3. **Do not deploy conflicting local `ExtensionSettings` plists:** On macOS, platform-level managed
    preferences (`com.google.Chrome.plist` / `com.google.Chrome.beta.plist`) take precedence over
    cloud-delivered policies by default. Writing local `ExtensionSettings` alongside Chrome
@@ -97,6 +97,7 @@ must strictly conform to [packages/extension/managed_schema.json](../packages/ex
 | `enterpriseConsent` | `boolean` | `true` or `false` | Grants organization-managed consent for isolated tab-group activation when paired with a current `consentRevision`. |
 | `consentRevision` | `integer` | `>= 1` | Accepted consent text revision (must be `>= CONSENT_REVISION`, currently `1`). |
 | `protectedDomains` | `string[]` | Hostnames or `*.domain` | Domains blocked fail-closed from agent navigation, observation, capture, and cookie access. |
+| `allowTaskScopedOwnerTabs` | `boolean` | `true` or `false` (default `false`) | Optional explicit gate for task-scoped borrowing of existing owner tabs (`owner_borrowed`, detach-only). Omitting or setting `false` keeps existing owner tabs unreachable via task-scoped requests; setting `true` or `false` locks the popup toggle (`ownerTabsLocked = true`), while owner pause (`enabled = false`) still disables borrowing immediately. |
 
 ### Managed Default Isolated Tab-Group Activation
 
@@ -123,19 +124,27 @@ explicit task-scoped access guardrails:
 1. **Explicit authorization & policy gating (default off):**
    - Existing user tabs are never attached implicitly or silently.
    - Outside explicit manual owner tab sharing from the extension popup, task-scoped existing
-     owner-tab access requires both an explicit policy opt-in
-     (`allow_task_scoped_owner_tabs = true` in managed/owner policy) and an authorized
-     `TaskIdentity` / `OwnerTabAccessGrant` in the router's `CallerPolicy`.
-   - Unlisted callers, ungranted tasks, or profiles where the policy flag is absent or `false`
-     fail closed immediately.
+     owner-tab access requires both:
+     - an explicit extension policy opt-in (`allowTaskScopedOwnerTabs: true` in managed or owner
+       extension policy; defaults to `false`), and
+     - an authorized `TaskIdentity` with an explicit owner-tab grant in `fleet.toml`'s
+       `[caller_policy]`: for non-CI owned hosts (`scoped_ci_task = false`), either
+       `CallerPolicy::allow_task_scoped_owner_tabs = true` or membership in
+       `CallerPolicy::owner_tab_allowed_hosts`; for scoped CI/burst tasks (`scoped_ci_task = true`),
+       a matching non-expired `ScopedCiGrant` with
+       `ScopedCiGrant::allow_task_scoped_owner_tabs = true`.
+   - Unlisted callers, ungranted tasks, or profiles where `allowTaskScopedOwnerTabs` is absent or
+     `false` fail closed immediately.
 2. **Least-data matching (zero broad tab enumeration):**
    - Agents **never** receive a full list of open user tabs, window titles, or browsing history.
-   - A task submits a narrow scoped request specifying `allowed_origin`, an optional `url_prefix`
-     or `tab_id`, a bounded non-secret `purpose`, and a bounded `lease_ttl_secs` (capped, e.g.,
-     `<= 900` seconds).
-   - Matching runs strictly locally inside the extension. Requests targeting restricted browser
-     schemes (`chrome://`, `chrome-extension://`, `devtools://`, `edge://`, `brave://`,
-     `view-source:`, `javascript:`) or any domain in `protectedDomains` fail closed with
+   - A task submits a narrow scoped `OwnerTabRequest` specifying an exact `http://` or `https://`
+     `allowed_origin`, an optional `url_prefix` or `tab_id`, a bounded non-secret `purpose`
+     (`<= 120` characters), and a bounded `lease_ttl_secs` (default `300`, capped at `900`
+     seconds).
+   - Matching runs strictly locally inside the extension. Requests targeting restricted schemes
+     (`chrome://`, `chrome-extension://`, `chrome-search://`, `chrome-untrusted://`, `devtools://`,
+     `edge://`, `brave://`, `view-source:`, `javascript:`, `file:`, `data:`, `about:`, `blob:`,
+     `filesystem:`) or any domain in `protectedDomains` fail closed with
      `Refusal::ProtectedDomain`.
    - If no existing tab matches the narrow criteria, the extension returns
      `Refusal::TargetNotFound` without revealing any information about unrelated open tabs.
@@ -154,9 +163,9 @@ explicit task-scoped access guardrails:
    - Zero credentials or cookies are exported externally, and zero website, browser, OS, or MDM
      access controls or anti-bot checks are ever bypassed.
 5. **Visible audit trail & one-click kill switch:**
-   - Every owner-tab lease records a bounded, metadata-only local audit entry (`task_id`,
-     `agent_id`, `origin`, `purpose`, `granted_at`, `detached_at`, `reason` — never page content,
-     DOM, cookies, or secrets).
+   - Every owner-tab lease records a bounded, metadata-only local audit entry (`lease_id`,
+     `task_id`, `agent_id`, `origin`, `purpose`, `granted_at`, `detached_at`, `reason` — never page
+     content, DOM, cookies, or secrets), readable via `oxi-browser-use session audit`.
    - Active `owner_borrowed` or shared tabs are surfaced visibly in the extension popup and badge
      with one-click per-tab **Detach / Revoke** and the global **Allow agent sessions** kill
      switch, which immediately disconnects the native host, revokes every owner-tab lease, and
@@ -170,10 +179,11 @@ strict safety-preserving rules:
 
 | Setting | Effective Resolution | Owner Override Rule |
 |---|---|---|
-| **`enabled` (Kill-Switch)** | `consented && owner.enabled && (managed.enabled !== false)` | **Owner can always pause.** Setting `managed.enabled = false` locks agent sessions off (`enabledLocked = true`), but `managed.enabled = true` **cannot** force-enable sessions while the owner has paused the extension. |
+| **`enabled` (Kill-Switch)** | `allowed = consented && owner.enabled && (managed.enabled !== false)` | **Owner can always pause.** Setting `managed.enabled = false` locks agent sessions off (`enabledLocked = true`), but `managed.enabled = true` **cannot** force-enable sessions while the owner has paused the extension. |
 | **`consent`** | `(managed.enterpriseConsent === true && managed.consentRevision >= 1) \|\| (owner.acceptedConsent >= 1)` | Enterprise consent avoids per-profile click-through in managed fleets; standalone users must explicitly consent in the extension popup. |
 | **`telemetryMode`** | `managed.telemetryMode ?? owner.telemetryMode ?? host.telemetryMode ?? "standard"` | Managed policy wins and locks the popup selector (`telemetryLocked = true`). Otherwise owner preference wins over host config and the `"standard"` default. |
 | **`protectedDomains`** | `normalize(managed ∪ owner ∪ host)` | **Strictly additive union.** No layer can remove a domain protected by another layer. Domains are normalized to lowercase punycode, deduplicated, and sorted. |
+| **`allowTaskScopedOwnerTabs`** | `allowed && (managed.allowTaskScopedOwnerTabs ?? owner.allowTaskScopedOwnerTabs)` (default `false`) | Managed policy wins when set (`true` or `false`) and locks the popup toggle (`ownerTabsLocked = true`). Otherwise defaults to `false` unless explicitly enabled by the owner. Because resolution is gated on `allowed`, pausing the extension (`owner.enabled = false`), missing consent, or `managed.enabled = false` immediately disables owner-tab borrowing regardless of `managed.allowTaskScopedOwnerTabs`. |
 
 ### Fail-Closed Policy Loading
 
