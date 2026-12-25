@@ -1362,3 +1362,209 @@ async fn mcp_stdio_jsonrpc_full_roundtrip_over_duplex_streams() {
     server_task.await.expect("mcp server task join");
     spoke.shutdown().await;
 }
+
+#[tokio::test]
+async fn hub_router_server_enforces_peer_binding_non_ci_token_stripping_and_revoke_policy() {
+    let dir = TempSocketDir::new("harden");
+    let spoke_sock = dir.sock("spoke.sock");
+    let ci_hub_sock = dir.sock("ci-hub.sock");
+    let owner_hub_sock = dir.sock("owner-hub.sock");
+    let unbound_hub_sock = dir.sock("unbound-hub.sock");
+
+    let spoke = spawn_mock_spoke(
+        spoke_sock.clone(),
+        "spoke-a",
+        vec![(BrowserChannel::ChromeBeta, "Default".to_owned())],
+    );
+
+    let fleet = FleetConfig {
+        local_device: Some("hub".to_owned()),
+        default_allowed_callers: vec![
+            "hub".to_owned(),
+            "workstation-a".to_owned(),
+            "ci-burst-1".to_owned(),
+        ],
+        devices: vec![FleetDeviceConfig {
+            device_id: "spoke-a".to_owned(),
+            transport: DeviceTransportConfig::LocalUnix {
+                socket_path: spoke_sock,
+            },
+            allowed_callers: Vec::new(),
+            intermittent: false,
+            sleeping: false,
+            timeout_ms: 5_000,
+            declared_targets: Vec::new(),
+        }],
+    };
+
+    let policy = CallerPolicy::new()
+        .with_owned_hosts(vec!["hub".to_owned(), "workstation-a".to_owned()])
+        .with_owned_host_token_secret("workstation-a", b"synthetic-ws-token-1")
+        .with_revoke_policy(false)
+        .with_scoped_ci_grant(
+            ScopedCiGrant::new("ci-burst-1", "ci-job-7")
+                .with_token_secret(b"synthetic-ci-secret-7")
+                .with_allowed_targets(vec!["spoke-a".to_owned()]),
+        );
+
+    let observer = Arc::new(RecordingObserver::default());
+    let router = Arc::new(
+        HubRouter::from_fleet(fleet, policy)
+            .expect("build hardened router")
+            .with_telemetry_observer(observer.clone()),
+    );
+
+    let ci_server = HubRouterServer::bind(ci_hub_sock.clone(), Arc::clone(&router))
+        .expect("bind ci socket")
+        .with_trusted_peer_device("ci-burst-1")
+        .expect("bind ci peer")
+        .spawn();
+    let owner_server = HubRouterServer::bind(owner_hub_sock.clone(), Arc::clone(&router))
+        .expect("bind owner socket")
+        .with_trusted_peer_device("hub")
+        .expect("bind owner peer")
+        .spawn();
+    let unbound_server = HubRouterServer::bind(unbound_hub_sock.clone(), Arc::clone(&router))
+        .expect("bind unbound socket")
+        .spawn();
+
+    let target = TargetRef {
+        device: "spoke-a".to_owned(),
+        browser: BrowserChannel::ChromeBeta,
+        profile: "Default".to_owned(),
+    };
+
+    let ci_client = LocalClient::new(ci_hub_sock).expect("ci client");
+    let owner_client = LocalClient::new(owner_hub_sock).expect("owner client");
+    let unbound_client = LocalClient::new(unbound_hub_sock).expect("unbound client");
+
+    // 1. CI peer cannot spoof owned host "hub" with scoped_ci_task: false.
+    let spoofed_hub = TaskIdentity {
+        caller_device: "hub".to_owned(),
+        agent_id: "spoof".to_owned(),
+        task_id: "spoof-1".to_owned(),
+        scoped_ci_task: false,
+    };
+    let spoof_err = ci_client
+        .open_session(target.clone(), spoofed_hub, "spoof".to_owned())
+        .await
+        .expect_err("ci peer must not spoof owned host");
+    assert!(matches!(
+        spoof_err,
+        ClientError::Refused(Refusal::UnauthorizedCaller { reason })
+        if reason == "owned_host_peer_mismatch"
+    ));
+    assert!(spoke.snapshot_requests().is_empty());
+
+    // 2. Non-CI owned host with token authenticates over peer socket and strips :token downstream.
+    let ws_authed = TaskIdentity {
+        caller_device: "workstation-a".to_owned(),
+        agent_id: "ws-agent".to_owned(),
+        task_id: "ws-task-5:synthetic-ws-token-1".to_owned(),
+        scoped_ci_task: false,
+    };
+    let ws_session = ci_client
+        .open_session(target.clone(), ws_authed, "ws-authed".to_owned())
+        .await
+        .expect("authenticated owned host succeeds");
+    assert!(!ws_session.session_id.is_empty());
+    let forwarded_ws = spoke.last_caller().expect("spoke recorded caller");
+    assert_eq!(forwarded_ws.caller_device, "workstation-a");
+    assert_eq!(forwarded_ws.task_id, "ws-task-5");
+
+    // 3. Unauthenticated revoke is denied on unbound socket and on CI peer socket.
+    let unauth_revoke = unbound_client
+        .revoke(target.clone(), "unauthorized".to_owned())
+        .await
+        .expect_err("unauthenticated revoke must fail when policy disables it");
+    assert!(matches!(
+        unauth_revoke,
+        ClientError::Refused(Refusal::UnauthorizedCaller { reason })
+        if reason == "unauthenticated_revoke_denied"
+    ));
+
+    let ci_revoke = ci_client
+        .revoke(target.clone(), "ci-revoke".to_owned())
+        .await
+        .expect_err("ci peer must not revoke");
+    assert!(matches!(
+        ci_revoke,
+        ClientError::Refused(Refusal::UnauthorizedCaller { reason })
+        if reason == "caller_host_not_owned"
+    ));
+    assert_eq!(spoke.active_session_count(), 1);
+
+    // 4. Transport-authenticated owned-host socket can revoke even with allow_unauthenticated_revoke=false.
+    let drained = owner_client
+        .revoke(target.clone(), "owner-socket-revoke".to_owned())
+        .await
+        .expect("trusted owned peer revoke succeeds");
+    assert_eq!(drained.drained_sessions, 1);
+    assert_eq!(spoke.active_session_count(), 0);
+
+    // 5. Non-CI owned host without per-host token still strips any :suffix before forwarding.
+    let hub_with_suffix = TaskIdentity {
+        caller_device: "hub".to_owned(),
+        agent_id: "owner".to_owned(),
+        task_id: "owner-task-2:accidental-secret".to_owned(),
+        scoped_ci_task: false,
+    };
+    let _hub_session = owner_client
+        .open_session(target.clone(), hub_with_suffix, "owner".to_owned())
+        .await
+        .expect("owner session opens");
+    let forwarded_hub = spoke.last_caller().expect("spoke recorded hub caller");
+    assert_eq!(forwarded_hub.task_id, "owner-task-2");
+
+    // 6. Explicit authenticated revoke_as drains sessions while CI revoke_as is refused.
+    let auth_caller = TaskIdentity {
+        caller_device: "workstation-a".to_owned(),
+        agent_id: "ws-agent".to_owned(),
+        task_id: "ws-revoke".to_owned(),
+        scoped_ci_task: false,
+    };
+    let explicit_drained = router
+        .revoke_as(
+            target.clone(),
+            &auth_caller,
+            "explicit-owner-revoke".to_owned(),
+            Some("synthetic-ws-token-1"),
+        )
+        .await
+        .expect("authenticated revoke_as succeeds");
+    assert_eq!(explicit_drained.drained_sessions, 1);
+
+    // 7. Direct TelemetryEvent sanitization protects custom TelemetryObserver from hostile target device strings.
+    let hostile_target = TargetRef {
+        device: "https://private.example/secret?token=abc".to_owned(),
+        browser: BrowserChannel::ChromeBeta,
+        profile: "Default".to_owned(),
+    };
+    let _ = router.status(Some(hostile_target)).await;
+    let recorded = observer.snapshot();
+    let last_event = recorded.last().expect("telemetry recorded");
+    assert_eq!(last_event.device_id.as_deref(), Some("redacted"));
+    for event in &recorded {
+        let serialized = serde_json::to_string(event).expect("serialize event");
+        assert!(!serialized.contains("private.example"));
+    }
+
+    // 8. MCP revoke against a router with allow_unauthenticated_revoke=false returns refusal_code.
+    let mcp = McpServer::new(Arc::clone(&router));
+    let mcp_revoke = mcp
+        .handle_json_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"revoke","arguments":{"target":{"device":"spoke-a","browser":"chrome-beta","profile":"Default"},"reason":"mcp-attempt"}}}"#,
+        )
+        .await
+        .expect("mcp revoke reply");
+    assert_eq!(mcp_revoke["result"]["isError"], true);
+    assert_eq!(
+        mcp_revoke["result"]["structuredContent"]["refusal_code"],
+        "unauthorized_caller"
+    );
+
+    ci_server.shutdown().await;
+    owner_server.shutdown().await;
+    unbound_server.shutdown().await;
+    spoke.shutdown().await;
+}

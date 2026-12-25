@@ -38,6 +38,46 @@ export interface ExecutionStepRecord {
   readonly error?: string;
 }
 
+function toAbortError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const err = new Error(typeof reason === "string" ? reason : "execution aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw toAbortError(signal.reason);
+  }
+}
+
+async function raceWithAbort<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+  throwIfAborted(signal);
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = (): void => {
+      reject(toAbortError(signal.reason));
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  const opPromise = Promise.resolve().then(operation);
+  // Suppress late rejections if the abort signal wins the race first.
+  opPromise.catch(() => {});
+  try {
+    return await Promise.race([opPromise, abortPromise]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 /**
  * Per-execution step timing tracker recording high-resolution timings across helper calls.
  */
@@ -52,27 +92,47 @@ export class ExecutionSteps {
   async step<T>(name: string, fn: () => Promise<T> | T): Promise<T> {
     const start = performance.now();
     const offset = Math.round((start - this.epochMs) * 100) / 100;
+    const ctx = getExecutionContext();
+    const signal = ctx?.abortController.signal;
+    if (signal?.aborted === true) {
+      const abortErr = toAbortError(signal.reason);
+      if (ctx === undefined || !ctx.settled) {
+        this.items.push({
+          name,
+          startedOffsetMs: offset,
+          durationMs: 0,
+          status: "aborted",
+          error: scrubSensitiveText(abortErr.message),
+        });
+      }
+      throw abortErr;
+    }
     try {
-      const value = await fn();
-      this.items.push({
-        name,
-        startedOffsetMs: offset,
-        durationMs: Math.round((performance.now() - start) * 100) / 100,
-        status: "ok",
-      });
+      const value =
+        signal !== undefined ? await raceWithAbort(signal, async () => await fn()) : await fn();
+      if (ctx === undefined || !ctx.settled) {
+        this.items.push({
+          name,
+          startedOffsetMs: offset,
+          durationMs: Math.round((performance.now() - start) * 100) / 100,
+          status: "ok",
+        });
+      }
       return value;
     } catch (error) {
-      const signal = getExecutionSignal();
       const isAbort =
-        signal?.aborted === true || (error instanceof Error && error.name === "AbortError");
+        getExecutionSignal()?.aborted === true ||
+        (error instanceof Error && error.name === "AbortError");
       const errMsg = error instanceof Error ? error.message : String(error);
-      this.items.push({
-        name,
-        startedOffsetMs: offset,
-        durationMs: Math.round((performance.now() - start) * 100) / 100,
-        status: isAbort ? "aborted" : "error",
-        error: scrubSensitiveText(errMsg),
-      });
+      if (ctx === undefined || !ctx.settled) {
+        this.items.push({
+          name,
+          startedOffsetMs: offset,
+          durationMs: Math.round((performance.now() - start) * 100) / 100,
+          status: isAbort ? "aborted" : "error",
+          error: scrubSensitiveText(errMsg),
+        });
+      }
       throw error;
     }
   }
@@ -355,6 +415,14 @@ export interface ExecutorEngineOptions {
 /**
  * Isolated execution runtime running user automation snippets with `AsyncLocalStorage` scoping,
  * non-destructive timeout/abort preservation of `state`, step timings, and bounded output folding.
+ *
+ * ## Single-Event-Loop Containment Boundary
+ * Snippets run inside the executor's JavaScript event loop so persistent `state` survives across
+ * turns and cooperative cancellation via `AbortSignal` can interrupt async Playwright/CDP helpers
+ * promptly without tearing down the browser session. Because JavaScript executes on a single
+ * event-loop thread, a non-yielding synchronous loop (for example `while (true) {}`) blocks timers
+ * and out-of-band `abort` messages until it yields; hard containment of non-yielding CPU loops
+ * requires out-of-process supervision (terminating and respawning the isolated executor subprocess).
  */
 export class ExecutorEngine {
   readonly session: ExecutorSession | null;
@@ -364,6 +432,7 @@ export class ExecutorEngine {
   private readonly maxOutputChars: number;
   private readonly defaultTimeoutMs: number;
   private readonly activeContexts = new Map<string, ExecutionContext>();
+  private readonly abortCleanups = new WeakMap<ExecutionContext, Set<() => Promise<void>>>();
   private lastSnapshotText: string | undefined;
   private lastSnapshotRefs: SnapshotRefMap = new Map();
 
@@ -376,8 +445,34 @@ export class ExecutorEngine {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS;
   }
 
+  private registerAbortCleanup(ctx: ExecutionContext, cleanup: () => Promise<void>): () => void {
+    let set = this.abortCleanups.get(ctx);
+    if (set === undefined) {
+      set = new Set();
+      this.abortCleanups.set(ctx, set);
+    }
+    set.add(cleanup);
+    return (): void => {
+      set.delete(cleanup);
+    };
+  }
+
+  private async runAbortCleanups(ctx: ExecutionContext): Promise<void> {
+    const set = this.abortCleanups.get(ctx);
+    if (set === undefined || set.size === 0) {
+      return;
+    }
+    const pending = Array.from(set);
+    set.clear();
+    await Promise.allSettled(pending.map((cleanup) => cleanup()));
+  }
+
   /**
    * Non-destructively abort an in-flight execution by ID without destroying `state`.
+   *
+   * Aborts the execution's `AbortSignal` so cooperative async helpers reject promptly and any
+   * per-execution CDP helpers (`createDebugger`, `createEditor`) are disposed. Cannot preempt a
+   * non-yielding synchronous CPU loop inside the same JS event loop.
    */
   abort(executionId: string, reason = "aborted by caller"): boolean {
     const ctx = this.activeContexts.get(executionId);
@@ -390,6 +485,13 @@ export class ExecutorEngine {
     return true;
   }
 
+  /**
+   * Execute a single user automation snippet under cooperative timeout and abort control.
+   *
+   * Async helpers bound into the execution scope observe `ctx.abortController.signal` and stop
+   * promptly on abort/timeout, detaching per-execution CDP helpers while preserving `state`.
+   * Non-yielding synchronous loops are bounded only by external subprocess supervision.
+   */
   async execute(request: ExecutionRequestMessage): Promise<ExecutionResponse> {
     const startedAtMs = performance.now();
     const timeoutMs = Math.max(1, request.timeout_ms ?? this.defaultTimeoutMs);
@@ -431,16 +533,10 @@ export class ExecutorEngine {
 
         const fn = new AsyncFunctionCtor(...paramNames, request.code);
 
+        let onAbort: (() => void) | undefined;
         const abortPromise = new Promise<never>((_resolve, reject) => {
-          const onAbort = (): void => {
-            const reason = abortController.signal.reason;
-            if (reason instanceof Error) {
-              reject(reason);
-            } else {
-              const err = new Error(typeof reason === "string" ? reason : "execution aborted");
-              err.name = "AbortError";
-              reject(err);
-            }
+          onAbort = (): void => {
+            reject(toAbortError(abortController.signal.reason));
           };
           if (abortController.signal.aborted) {
             onAbort();
@@ -450,6 +546,8 @@ export class ExecutorEngine {
         });
 
         // Prevent unhandled rejection if user snippet rejects after abort race settles.
+        // Note: if user code enters a synchronous infinite loop, this single-thread event loop
+        // cannot resume until the outer host supervisor terminates the executor subprocess.
         const snippetPromise = Promise.resolve().then(() => fn(...paramValues));
         snippetPromise.catch(() => {});
 
@@ -478,6 +576,9 @@ export class ExecutorEngine {
             timedOut ||
             abortController.signal.aborted ||
             (error instanceof Error && error.name === "AbortError");
+          if (isAbort) {
+            await this.runAbortCleanups(ctx);
+          }
           const errObj = error instanceof Error ? error : new Error(String(error));
           const bounded = formatBoundedOutput({
             primaryOutput: "",
@@ -502,6 +603,10 @@ export class ExecutorEngine {
                 : {}),
             },
           };
+        } finally {
+          if (onAbort !== undefined) {
+            abortController.signal.removeEventListener("abort", onAbort);
+          }
         }
       });
     } finally {
@@ -608,13 +713,20 @@ export class ExecutorEngine {
           return res;
         }),
       getCleanHTML: async (opts?: Parameters<typeof getCleanHTML>[1]) =>
-        ctx.steps.step("getCleanHTML", async () => getCleanHTML(requirePage(), opts)),
+        ctx.steps.step("getCleanHTML", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await getCleanHTML(requirePage(), opts);
+        }),
       getPageMarkdown: async (opts?: Parameters<typeof getPageMarkdown>[1]) =>
-        ctx.steps.step("getPageMarkdown", async () => getPageMarkdown(requirePage(), opts)),
+        ctx.steps.step("getPageMarkdown", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await getPageMarkdown(requirePage(), opts);
+        }),
       inspect: async (target: Parameters<typeof inspect>[1], refMap?: SnapshotRefMap) =>
-        ctx.steps.step("inspect", async () =>
-          inspect(requirePage(), target, refMap ?? this.lastSnapshotRefs),
-        ),
+        ctx.steps.step("inspect", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await inspect(requirePage(), target, refMap ?? this.lastSnapshotRefs);
+        }),
       waitForPageLoad: async (opts?: Parameters<typeof waitForPageLoad>[1]) =>
         ctx.steps.step("waitForPageLoad", async () =>
           waitForPageLoad(requirePage(), {
@@ -624,29 +736,86 @@ export class ExecutorEngine {
         ),
       getLatestLogs: (opts?: Parameters<typeof getLatestLogs>[1]) =>
         getLatestLogs(requireSession(), opts),
-      getCDPSession: async () => getCDPSession(requirePage(), session?.cdpSessions),
-      createDebugger: async () =>
-        createDebugger(requirePage(), session !== null ? { cdpSessions: session.cdpSessions } : {}),
-      createEditor: async () =>
-        createEditor(requirePage(), session !== null ? { cdpSessions: session.cdpSessions } : {}),
+      getCDPSession: async () =>
+        raceWithAbort(ctx.abortController.signal, async () =>
+          getCDPSession(requirePage(), session?.cdpSessions),
+        ),
+      createDebugger: async () => {
+        const signal = ctx.abortController.signal;
+        throwIfAborted(signal);
+        const created = await raceWithAbort(signal, async () => {
+          const dbg = await createDebugger(
+            requirePage(),
+            session !== null ? { cdpSessions: session.cdpSessions } : {},
+          );
+          if (signal.aborted) {
+            await dbg.dispose().catch(() => {});
+            throw toAbortError(signal.reason);
+          }
+          return dbg;
+        });
+        const unregister = this.registerAbortCleanup(ctx, async () => {
+          await created.dispose().catch(() => {});
+        });
+        return {
+          ...created,
+          async dispose(): Promise<void> {
+            unregister();
+            await created.dispose();
+          },
+        };
+      },
+      createEditor: async () => {
+        const signal = ctx.abortController.signal;
+        throwIfAborted(signal);
+        const created = await raceWithAbort(signal, async () => {
+          const editor = await createEditor(
+            requirePage(),
+            session !== null ? { cdpSessions: session.cdpSessions } : {},
+          );
+          if (signal.aborted) {
+            await editor.dispose().catch(() => {});
+            throw toAbortError(signal.reason);
+          }
+          return editor;
+        });
+        const unregister = this.registerAbortCleanup(ctx, async () => {
+          await created.dispose().catch(() => {});
+        });
+        return {
+          ...created,
+          async dispose(): Promise<void> {
+            unregister();
+            await created.dispose();
+          },
+        };
+      },
       getStylesForLocator: async (target: Parameters<typeof getStylesForLocator>[1]) =>
-        ctx.steps.step("getStylesForLocator", async () =>
-          getStylesForLocator(requirePage(), target, {
+        ctx.steps.step("getStylesForLocator", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await getStylesForLocator(requirePage(), target, {
             ...(session !== null ? { cdpSessions: session.cdpSessions } : {}),
             refMap: this.lastSnapshotRefs,
-          }),
-        ),
+          });
+        }),
       getReactComponentInfo: async (target: Parameters<typeof getReactComponentInfo>[1]) =>
-        ctx.steps.step("getReactComponentInfo", async () =>
-          getReactComponentInfo(requirePage(), target, {
+        ctx.steps.step("getReactComponentInfo", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await getReactComponentInfo(requirePage(), target, {
             refMap: this.lastSnapshotRefs,
-          }),
-        ),
+          });
+        }),
       downloads: this.downloads,
       releasePage: async (opts?: Parameters<typeof releasePage>[1]) =>
-        ctx.steps.step("releasePage", async () => releasePage(requireSession(), opts)),
+        ctx.steps.step("releasePage", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await releasePage(requireSession(), opts);
+        }),
       handoff: async (opts: Parameters<typeof handoff>[1]) =>
-        ctx.steps.step("handoff", async () => handoff(requireSession(), opts)),
+        ctx.steps.step("handoff", async () => {
+          throwIfAborted(ctx.abortController.signal);
+          return await handoff(requireSession(), opts);
+        }),
     };
   }
 }

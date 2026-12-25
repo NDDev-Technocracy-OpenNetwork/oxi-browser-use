@@ -2,11 +2,20 @@
 
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import type { CDPSession, Page } from "playwright-core";
 import {
   assertSandboxedChromiumLaunch,
   buildBadgeOverlayCss,
@@ -18,6 +27,7 @@ import {
   type ExecutionResponse,
   ExecutionSteps,
   ExecutorEngine,
+  type ExecutorSession,
   filterLinesWithContext,
   foldConsecutiveLines,
   formatAccessibilitySnapshot,
@@ -34,12 +44,15 @@ import {
   resolveContainedArtifactPath,
   runNdjsonLoop,
   type SemanticElementNode,
+  type SnapshotResult,
   sanitizeArtifactFilename,
+  screenshotWithAccessibilityLabels,
   scrubSensitiveText,
   UnixCdpWebSocketTransport,
   validateSessionToken,
   validateUnixSocketPath,
 } from "./index.ts";
+import { translateCandidatesToDocument, writeFileNoFollow } from "./visual.ts";
 
 describe("executor security boundary & realpath jail", () => {
   test("rejects lexical traversal, absolute paths, and NUL bytes", () => {
@@ -122,6 +135,62 @@ describe("executor security boundary & realpath jail", () => {
         args: ["--user-data-dir=/home/user/.config/google-chrome"],
       }),
     ).toThrow(/--user-data-dir/);
+
+    const forbiddenArgs: readonly (readonly string[])[] = [
+      ["--disable-namespace-sandbox"],
+      ["--disable-seccomp-filter-sandbox"],
+      ["--disable-gpu-sandbox"],
+      ["--no-zygote"],
+      ["--single-process"],
+      ["--remote-debugging-port=9222"],
+      ["--remote-debugging-port", "0"],
+      ["--remote-debugging-address=127.0.0.1"],
+      ["--remote-debugging-address", "0.0.0.0"],
+      ["--DISABLE-GPU-SANDBOX"],
+      ["--disable-features=SitePerProcess"],
+      ["--disable-features=TranslateUI,IsolateOrigins,Foo"],
+      ["--disable-features=siteperprocess:param/1"],
+      ["--disable-features", "ISOLATEORIGINS"],
+    ];
+    for (const args of forbiddenArgs) {
+      expect(() => assertSandboxedChromiumLaunch({ chromiumSandbox: true, args })).toThrow(
+        /security invariant violated/,
+      );
+    }
+
+    // Benign feature flags stay allowed.
+    expect(() =>
+      assertSandboxedChromiumLaunch({
+        chromiumSandbox: true,
+        args: ["--disable-features=TranslateUI,OptimizationHints"],
+      }),
+    ).not.toThrow();
+  });
+
+  test("writeFileNoFollow creates 0600 files and rejects leaf symlinks", () => {
+    const root = mkdtempSync(join(tmpdir(), "oxi-bu-nofollow-"));
+    const outside = mkdtempSync(join(tmpdir(), "oxi-bu-nofollow-out-"));
+    try {
+      const target = join(root, "shot.png");
+      writeFileNoFollow(target, Buffer.from("png-bytes"));
+      expect(readFileSync(target, "utf8")).toBe("png-bytes");
+      if (process.platform !== "win32") {
+        const mode = lstatSync(target).mode & 0o777;
+        expect(mode).toBe(0o600);
+      }
+
+      const victim = join(outside, "victim.txt");
+      writeFileSync(victim, "untouched");
+      const leafLink = join(root, "leaf-link.png");
+      symlinkSync(victim, leafLink);
+      if (process.platform !== "win32") {
+        expect(() => writeFileNoFollow(leafLink, Buffer.from("overwrite"))).toThrow();
+        expect(readFileSync(victim, "utf8")).toBe("untouched");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   test("validates session tokens, filenames, Unix socket paths, and scrubs secrets", () => {
@@ -413,6 +482,113 @@ describe("output bounding, console folding & AsyncLocalStorage abort loop", () =
     expect(steps.records()[1]?.status).toBe("error");
     expect(steps.summary()).toContain("fetch:");
   });
+
+  test("aborted execution stops async steps promptly and skips post-abort step work", async () => {
+    const engine = new ExecutorEngine();
+    const started = performance.now();
+    const execPromise = engine.execute({
+      id: "abort-step",
+      timeout_ms: 5_000,
+      code: `
+        state.ranSecondStep = false;
+        try {
+          await steps.step("slow-op", () => new Promise((resolve) => setTimeout(resolve, 4_000)));
+        } catch (err) {
+          state.caughtName = err instanceof Error ? err.name : String(err);
+          // Subsequent step after abort must reject immediately without invoking its body.
+          try {
+            await steps.step("after-abort", () => { state.ranSecondStep = true; });
+          } catch (err2) {
+            state.secondCaught = err2 instanceof Error ? err2.name : String(err2);
+          }
+          throw err;
+        }
+      `,
+    });
+    await Bun.sleep(40);
+    expect(engine.abort("abort-step", "caller cancelled")).toBe(true);
+    const res = await execPromise;
+    // Allow the snippet's catch continuation one microtask turn to settle its rejected post-abort step.
+    await Bun.sleep(10);
+    expect(res.ok).toBe(false);
+    expect(res.aborted).toBe(true);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(engine.state.caughtName).toBe("AbortError");
+    expect(engine.state.secondCaught).toBe("AbortError");
+    expect(engine.state.ranSecondStep).toBe(false);
+  });
+
+  test("timeout/abort disposes per-execution CDP debugger and editor helpers cleanly", async () => {
+    const sentMethods: string[] = [];
+    const activeListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    const mockCdp = {
+      on(event: string, listener: (...args: unknown[]) => void): void {
+        let listeners = activeListeners.get(event);
+        if (listeners === undefined) {
+          listeners = new Set();
+          activeListeners.set(event, listeners);
+        }
+        listeners.add(listener);
+      },
+      off(event: string, listener: (...args: unknown[]) => void): void {
+        activeListeners.get(event)?.delete(listener);
+      },
+      async send(method: string): Promise<Record<string, unknown>> {
+        sentMethods.push(method);
+        return {};
+      },
+    } as unknown as CDPSession;
+
+    const mockPage = {
+      once(): void {},
+      on(): void {},
+      url: () => "http://127.0.0.1/app",
+      context: () => ({
+        newCDPSession: async () => mockCdp,
+      }),
+    } as unknown as Page;
+
+    const cdpSessions = new WeakMap<Page, CDPSession>([[mockPage, mockCdp]]);
+    const artifactsDir = mkdtempSync(join(tmpdir(), "oxi-bu-cdp-cleanup-"));
+    try {
+      const mockSession = {
+        state: {},
+        artifactsDir,
+        downloadsDir: join(artifactsDir, "downloads"),
+        cdpSessions,
+        context: null,
+        browser: null,
+        ensurePage: async () => mockPage,
+      } as unknown as ExecutorSession;
+
+      const engine = new ExecutorEngine({ session: mockSession, artifactsDir });
+      const res = await engine.execute({
+        id: "cdp-timeout",
+        timeout_ms: 50,
+        code: `
+          state.started = true;
+          await createDebugger();
+          await createEditor();
+          await new Promise((resolve) => setTimeout(resolve, 4_000));
+          return "never";
+        `,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.aborted).toBe(true);
+      expect(res.timed_out).toBe(true);
+      expect(engine.state.started).toBe(true);
+      expect(sentMethods).toContain("Debugger.enable");
+      expect(sentMethods).toContain("Debugger.disable");
+
+      let remainingListenerCount = 0;
+      for (const set of activeListeners.values()) {
+        remainingListenerCount += set.size;
+      }
+      expect(remainingListenerCount).toBe(0);
+    } finally {
+      rmSync(artifactsDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ARIA accessibility snapshot formatting, search & smart diff", () => {
@@ -559,6 +735,16 @@ describe("ARIA accessibility snapshot formatting, search & smart diff", () => {
   });
 });
 
+function makeSyntheticPng(width: number, height: number): Buffer {
+  const png = Buffer.alloc(24);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  png.writeUInt32BE(13, 8);
+  png.write("IHDR", 12, "ascii");
+  png.writeUInt32BE(width, 16);
+  png.writeUInt32BE(height, 20);
+  return png;
+}
+
 describe("visual geometry, PNG IHDR parsing & badge clamping", () => {
   test("parses PNG IHDR dimensions and rejects malformed buffers", () => {
     const png = Buffer.alloc(24);
@@ -631,10 +817,181 @@ describe("visual geometry, PNG IHDR parsing & badge clamping", () => {
 
     const css = buildBadgeOverlayCss(result.placements);
     expect(css).toContain('[data-oxi-a11y-badge="e1"]');
+    expect(css).toContain("position: fixed !important;");
     expect(css).toContain("caret-color: transparent !important;");
     expect(
       intersectRects({ x: 0, y: 0, width: 10, height: 10 }, { x: 20, y: 20, width: 5, height: 5 }),
     ).toBeNull();
+  });
+
+  test("fullPage mode translates scrolled candidates into document bounds and emits absolute overlay CSS", () => {
+    const docBounds = { width: 800, height: 2200 };
+    const viewportCandidates = [
+      {
+        ref: "e1",
+        role: "button",
+        name: "Above Scroll Fold",
+        elementBox: { x: 24, y: -120, width: 100, height: 30 },
+        clippedBox: { x: 24, y: -120, width: 100, height: 30 },
+        clippedByAncestor: false,
+      },
+      {
+        ref: "e2",
+        role: "button",
+        name: "Below Fold Submit",
+        elementBox: { x: 40, y: 1250, width: 140, height: 32 },
+        clippedBox: { x: 40, y: 1250, width: 140, height: 32 },
+        clippedByAncestor: false,
+      },
+      {
+        ref: "e3",
+        role: "button",
+        name: "Ancestor Clipped",
+        elementBox: { x: 400, y: 20, width: 80, height: 24 },
+        clippedBox: null,
+        clippedByAncestor: true,
+      },
+    ];
+
+    const docCandidates = translateCandidatesToDocument(viewportCandidates, { x: 0, y: 150 });
+    const placed = computeBadgePlacements(docCandidates, docBounds);
+    expect(placed.clippedBadgeCount).toBe(0);
+    expect(placed.skippedOffscreenCount).toBe(1);
+    expect(placed.placements).toHaveLength(2);
+    expect(placed.placements[0]?.visibleBox.y).toBe(30);
+    expect(placed.placements[1]?.visibleBox.y).toBe(1400);
+
+    const fullCss = buildBadgeOverlayCss(placed.placements, {
+      fullPage: true,
+      documentSize: docBounds,
+    });
+    expect(fullCss).toContain("position: absolute !important;");
+    expect(fullCss).toContain("left: 0 !important;");
+    expect(fullCss).toContain("top: 0 !important;");
+    expect(fullCss).toContain("width: 800px !important;");
+    expect(fullCss).toContain("height: 2200px !important;");
+    expect(fullCss).not.toContain("position: fixed !important;");
+  });
+
+  test("screenshotWithAccessibilityLabels computes fullPage document dimensions, badges, and O_NOFOLLOW writes", async () => {
+    const injectedStyles: string[] = [];
+    const mockCdp = {
+      async send(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        switch (method) {
+          case "DOM.enable":
+          case "CSS.enable":
+          case "Runtime.releaseObject":
+            return {};
+          case "Page.getFrameTree":
+            return { frameTree: { frame: { id: "main-frame" } } };
+          case "CSS.createStyleSheet":
+            return { styleSheetId: "ss-1" };
+          case "CSS.setStyleSheetText":
+            if (typeof params?.text === "string" && params.text.length > 0) {
+              injectedStyles.push(params.text);
+            }
+            return {};
+          case "DOM.resolveNode":
+            return { object: { objectId: "obj-101" } };
+          case "Runtime.callFunctionOn":
+            // Viewport-relative y = 1250 at scrollY = 150 -> document y = 1400 (below 600px fold).
+            return {
+              result: {
+                value: {
+                  elementBox: { x: 40, y: 1250, width: 140, height: 32 },
+                  clippedBox: { x: 40, y: 1250, width: 140, height: 32 },
+                  clippedByAncestor: false,
+                },
+              },
+            };
+          default:
+            return {};
+        }
+      },
+    } as unknown as CDPSession;
+
+    const mockPage = {
+      url: () => "http://127.0.0.1/dashboard",
+      async evaluate(fn: (...args: unknown[]) => unknown): Promise<unknown> {
+        const src = fn.toString();
+        if (src.includes("devicePixelRatio")) {
+          return { width: 800, height: 600, devicePixelRatio: 2, scrollX: 0, scrollY: 150 };
+        }
+        if (src.includes("scrollHeight")) {
+          return { scrollWidth: 800, scrollHeight: 2200 };
+        }
+        return undefined;
+      },
+      async screenshot(opts?: { readonly fullPage?: boolean }): Promise<Buffer> {
+        return opts?.fullPage === true
+          ? makeSyntheticPng(1600, 4400)
+          : makeSyntheticPng(1600, 1200);
+      },
+    } as unknown as Page;
+
+    const snapshot: SnapshotResult = {
+      text: '- button "Below Fold Submit" [ref=e1]',
+      fullText: '- button "Below Fold Submit" [ref=e1]',
+      refs: new Map([
+        [
+          "e1",
+          {
+            ref: "e1",
+            role: "button",
+            name: "Below Fold Submit",
+            backendDOMNodeId: 101,
+            frameUrl: "http://127.0.0.1/dashboard",
+            inShadowDom: false,
+            isUniqueId: false,
+            isUniqueTestId: false,
+            nthIndex: 0,
+          },
+        ],
+      ]),
+      refCount: 1,
+      approxTokens: 10,
+      frameCount: 1,
+      shadowElementCount: 0,
+    };
+
+    const cdpSessions = new WeakMap<Page, CDPSession>([[mockPage, mockCdp]]);
+    const artifactsDir = mkdtempSync(join(tmpdir(), "oxi-bu-fullpage-shot-"));
+    try {
+      const fullRes = await screenshotWithAccessibilityLabels(mockPage, {
+        fullPage: true,
+        snapshot,
+        cdpSessions,
+        artifactsDir,
+        outputPath: "shots/full.png",
+      });
+      expect(fullRes.expectedPixelWidth).toBe(1600);
+      expect(fullRes.expectedPixelHeight).toBe(4400);
+      expect(fullRes.dprDimensionMatch).toBe(true);
+      expect(fullRes.clippedBadgeCount).toBe(0);
+      expect(fullRes.badges).toHaveLength(1);
+      expect(fullRes.badges[0]?.visibleBox.y).toBe(1400);
+      expect(fullRes.path).toBeDefined();
+      if (process.platform !== "win32" && fullRes.path !== undefined) {
+        expect(lstatSync(fullRes.path).mode & 0o777).toBe(0o600);
+      }
+      expect(injectedStyles.at(-1)).toContain("position: absolute !important;");
+      expect(injectedStyles.at(-1)).toContain("height: 2200px !important;");
+
+      // Viewport mode keeps identical viewport clipping and fixed overlay CSS.
+      const vpRes = await screenshotWithAccessibilityLabels(mockPage, {
+        fullPage: false,
+        snapshot,
+        cdpSessions,
+      });
+      expect(vpRes.expectedPixelWidth).toBe(1600);
+      expect(vpRes.expectedPixelHeight).toBe(1200);
+      expect(vpRes.dprDimensionMatch).toBe(true);
+      expect(vpRes.badges).toHaveLength(0);
+      expect(vpRes.skippedOffscreenCount).toBe(1);
+      expect(injectedStyles.at(-1)).toContain("position: fixed !important;");
+    } finally {
+      rmSync(artifactsDir, { recursive: true, force: true });
+    }
   });
 });
 

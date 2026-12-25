@@ -10,10 +10,19 @@ export const MAX_UNIX_SOCKET_PATH_BYTES = 104;
 export const FORBIDDEN_CHROMIUM_ARGS = [
   "--no-sandbox",
   "--disable-setuid-sandbox",
+  "--disable-namespace-sandbox",
+  "--disable-seccomp-filter-sandbox",
+  "--disable-gpu-sandbox",
+  "--no-zygote",
+  "--single-process",
+  "--remote-debugging-port",
+  "--remote-debugging-address",
   "--disable-web-security",
   "--allow-running-insecure-content",
   "--disable-site-isolation-trials",
 ] as const;
+
+const FORBIDDEN_DISABLED_FEATURES = ["siteperprocess", "isolateorigins"] as const;
 
 const MAX_SYMLINK_DEPTH = 16;
 
@@ -231,7 +240,12 @@ export function assertSandboxedChromiumLaunch(options: {
   if (options.chromiumSandbox === false) {
     throw new Error("security invariant violated: chromiumSandbox must remain true");
   }
-  for (const arg of options.args ?? []) {
+  const args = options.args ?? [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      continue;
+    }
     const normalized = arg.trim().toLowerCase();
     for (const forbidden of FORBIDDEN_CHROMIUM_ARGS) {
       if (normalized === forbidden || normalized.startsWith(`${forbidden}=`)) {
@@ -241,6 +255,20 @@ export function assertSandboxedChromiumLaunch(options: {
     if (normalized.startsWith("--user-data-dir")) {
       throw new Error(
         "security invariant violated: do not pass --user-data-dir directly; use isolated temporary profiles",
+      );
+    }
+    let disabledFeatureList: string | undefined;
+    if (normalized.startsWith("--disable-features=")) {
+      disabledFeatureList = normalized.slice("--disable-features=".length);
+    } else if (normalized === "--disable-features") {
+      disabledFeatureList = args[i + 1]?.trim().toLowerCase();
+    }
+    if (
+      disabledFeatureList !== undefined &&
+      FORBIDDEN_DISABLED_FEATURES.some((feature) => disabledFeatureList.includes(feature))
+    ) {
+      throw new Error(
+        `security invariant violated: forbidden Chromium --disable-features value "${arg}"`,
       );
     }
   }
