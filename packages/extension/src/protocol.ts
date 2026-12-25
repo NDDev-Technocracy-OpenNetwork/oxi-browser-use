@@ -126,6 +126,13 @@ export type ExtensionMessage =
       error?: WireError;
     };
 
+export interface LoginCredential {
+  readonly matchedOrigin: string;
+  readonly username: string | undefined;
+  readonly password: string;
+  readonly credentialId: string | undefined;
+}
+
 export interface SessionLoginRequest {
   readonly requestId: string;
   readonly proof: OwnershipProof;
@@ -138,6 +145,7 @@ export interface SessionLoginRequest {
   readonly purpose: string;
   readonly allowedRoutineConsents: RoutineConsentGrant[];
   readonly timeoutMs: number;
+  credential?: LoginCredential | undefined;
 }
 
 export interface OwnerTabAttachRequest {
@@ -468,6 +476,46 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
         raw.timeout_ms === undefined || raw.timeout_ms === null
           ? DEFAULT_LOGIN_TIMEOUT_MS
           : integer(raw, "timeout_ms");
+      let credential: LoginCredential | undefined;
+      if (raw.credential !== undefined && raw.credential !== null) {
+        if (!isObject(raw.credential)) {
+          throw malformed("credential");
+        }
+        const matchedOrigin = text(raw.credential, "matched_origin");
+        const password = text(raw.credential, "password");
+        if (password.length === 0) {
+          throw malformed("credential.password");
+        }
+        const rawUsername = raw.credential.username;
+        if (rawUsername !== undefined && rawUsername !== null && typeof rawUsername !== "string") {
+          throw malformed("credential.username");
+        }
+        const rawCredentialId = raw.credential.credential_id;
+        if (
+          rawCredentialId !== undefined &&
+          rawCredentialId !== null &&
+          typeof rawCredentialId !== "string"
+        ) {
+          throw malformed("credential.credential_id");
+        }
+        if (
+          typeof rawCredentialId === "string" &&
+          rawCredentialId !== "" &&
+          !/^[A-Za-z0-9._:-]{1,64}$/.test(rawCredentialId)
+        ) {
+          throw malformed("credential.credential_id");
+        }
+        const trimmedUser = typeof rawUsername === "string" ? rawUsername.trim() : "";
+        credential = {
+          matchedOrigin,
+          username: trimmedUser.length > 0 ? trimmedUser : undefined,
+          password,
+          credentialId:
+            typeof rawCredentialId === "string" && rawCredentialId !== ""
+              ? rawCredentialId
+              : undefined,
+        };
+      }
       return {
         type: "session_login",
         request: {
@@ -482,6 +530,7 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
           purpose: text(raw, "purpose"),
           allowedRoutineConsents,
           timeoutMs,
+          ...(credential === undefined ? {} : { credential }),
         },
       };
     }

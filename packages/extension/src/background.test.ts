@@ -3676,4 +3676,133 @@ describe("secret-isolated authorized login barrier", () => {
       await settle();
     }
   });
+
+  test("executes host-resolved session_login with zero credential persistence in chrome.storage, audit, or wire replies", async () => {
+    const { chrome, controller } = await start();
+    const { proof, tabId } = await openSession(chrome, "s-resolver-bg");
+    const secretPass = "BgResolverSecret!9876";
+    let focusedField: "none" | "user" | "pw" = "none";
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        if (params.y === 80) focusedField = "user";
+        if (params.y === 120) focusedField = "pw";
+        if (params.y === 180) {
+          const tab = chrome.tabs.get(tabId);
+          if (tab !== undefined) tab.url = "https://app.example/dashboard";
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        expect(expr).not.toContain(secretPass);
+        if (expr.includes("oxi-active-username-focus-probe")) {
+          return {
+            result: {
+              value: { present: true, focused: focusedField === "user", readyState: "complete" },
+            },
+          };
+        }
+        if (expr.includes("oxi-select-active-password")) {
+          return {
+            result: {
+              value: { present: true, focused: focusedField === "pw", readyState: "complete" },
+            },
+          };
+        }
+        if (expr.includes("oxi-active-password-focus-probe")) {
+          return {
+            result: {
+              value: {
+                present: true,
+                focused: focusedField === "pw",
+                autofilled: false,
+                readyState: "complete",
+              },
+            },
+          };
+        }
+        const url = chrome.tabs.get(tabId)?.url ?? "";
+        if (url.includes("/dashboard")) {
+          return {
+            result: {
+              value: {
+                readyState: "complete",
+                anyPasswordInputCount: 0,
+                opaqueIframeCount: 0,
+                visiblePassword: null,
+                visibleUsername: null,
+                submitButton: null,
+                mfaDetected: false,
+                consentGate: null,
+                loginRejected: false,
+              },
+            },
+          };
+        }
+        return {
+          result: {
+            value: {
+              readyState: "complete",
+              anyPasswordInputCount: 1,
+              opaqueIframeCount: 0,
+              visiblePassword: { autofilled: false, x: 100, y: 120 },
+              visibleUsername: { value: "", x: 100, y: 80 },
+              submitButton: { x: 100, y: 180 },
+              mfaDetected: false,
+              consentGate: null,
+              loginRejected: false,
+            },
+          },
+        };
+      }
+      return {};
+    };
+
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-bg-res",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: tabId,
+      purpose: "Resolver login zero persistence check",
+      timeout_ms: 5_000,
+      credential: {
+        matched_origin: "https://app.example",
+        username: "ops@app.example",
+        password: secretPass,
+        credential_id: "acct:bg-1",
+      },
+    });
+    await settle(300);
+
+    const loginResult = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-bg-res");
+    expect(loginResult?.report).toMatchObject({
+      outcome: "authenticated",
+      autofill_used: false,
+      credential_source: "resolver",
+      credential_id: "acct:bg-1",
+      final_origin: "https://app.example",
+      final_path: "/dashboard",
+    });
+
+    const audit = controller.getLoginAuditEntries()[0];
+    expect(audit).toMatchObject({
+      session_id: "s-resolver-bg",
+      outcome: "authenticated",
+      credential_source: "resolver",
+      credential_id: "acct:bg-1",
+    });
+
+    // Zero secret persistence in chrome.storage.session, chrome.storage.local, audit, or outbound port frames!
+    const sessionDump = JSON.stringify(await chrome.api.storage.session.get(null));
+    const localDump = JSON.stringify(await chrome.api.storage.local.get(null));
+    const allEvidence = `${sessionDump}${localDump}${JSON.stringify(controller.getLoginAuditEntries())}${JSON.stringify(chrome.port.sent)}`;
+    expect(allEvidence).not.toContain(secretPass);
+    expect(allEvidence).not.toContain("ops@app.example");
+  });
 });

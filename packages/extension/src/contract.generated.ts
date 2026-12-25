@@ -648,6 +648,8 @@ export type AuthorizedLoginOutcome = "already_authenticated" | "authenticated" |
 
 export type AuthorizedLoginHandoffReason = "wrong_origin" | "no_saved_credential" | "account_picker_required" | "user_presence_or_mfa_required" | "material_consent_required" | "login_rejected" | "login_timeout";
 
+export type AuthorizedLoginCredentialSource = "resolver" | "native_autofill" | "none";
+
 export type AuthorizedLoginReport = {
 /**
  * Session identifier on which the login ran.
@@ -688,7 +690,15 @@ recovered_popup: boolean,
 /**
  * Elapsed wall-clock duration of the login workflow in milliseconds.
  */
-elapsed_ms: number, };
+elapsed_ms: number,
+/**
+ * Non-secret source of the credential used, when known.
+ */
+credential_source?: AuthorizedLoginCredentialSource | null,
+/**
+ * Non-secret opaque credential slug returned by a host-side resolver (`^[A-Za-z0-9._:-]{1,64}$`).
+ */
+credential_id?: string | null, };
 
 export type Request = { "type": "status",
 /**
@@ -1164,6 +1174,24 @@ error?: WireError | null, };
 
 export type WireCloseReason = "normal" | "cancel" | "crash" | "idle" | "revoke";
 
+export type WireLoginCredential = {
+/**
+ * Exact canonical `http://` or `https://` origin matched by the host-side resolver.
+ */
+matched_origin: string,
+/**
+ * Optional non-empty username or email identifier for the matched account.
+ */
+username?: string | null,
+/**
+ * Ephemeral password passed directly to isolated browser input insertion and zeroed on drop.
+ */
+password: string,
+/**
+ * Optional non-secret opaque credential slug (`^[A-Za-z0-9._:-]{1,64}$`).
+ */
+credential_id?: string | null, };
+
 export type WireHostMessage = { "type": "hello_ack",
 /**
  * Wire protocol version.
@@ -1442,4 +1470,8 @@ allowed_routine_consents?: Array<RoutineConsentGrant>,
 /**
  * Effective login timeout in milliseconds.
  */
-timeout_ms: number, };
+timeout_ms: number,
+/**
+ * Optional host-resolved credential for isolated extension UI fill/submit.
+ */
+credential?: WireLoginCredential | null, };

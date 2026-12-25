@@ -5,14 +5,16 @@ use std::fs::File;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use oxi_browser_use_contract::{
-    AuthorizedLoginOutcome, AuthorizedLoginRequest, CleanupReport, MAX_ALLOWED_AUTH_ORIGINS,
+    AuthorizedLoginCredentialSource, AuthorizedLoginHandoffReason, AuthorizedLoginOutcome,
+    AuthorizedLoginReport, AuthorizedLoginRequest, CleanupReport, MAX_ALLOWED_AUTH_ORIGINS,
     MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease,
     OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, RoutineConsentGrant, TargetRef,
-    TargetStatus, TaskIdentity, TelemetryMode,
+    TargetStatus, TaskIdentity, TelemetryMode, validate_credential_id,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, read_json_line,
@@ -34,6 +36,9 @@ use crate::cleanup::{
     CleanupPolicy, CleanupVerdict, Generation, OwnedSession, SessionPhase, verified_cleanup,
 };
 use crate::config::{HostConfig, LOCAL_DEVICE};
+use crate::credential_resolver::{
+    CredentialResolverRequest, RESOLVER_PROTOCOL_VERSION, ResolverOutcome, resolve_credential,
+};
 use crate::diagnostics::{DiagnosticJournal, unix_ms};
 use crate::error::{HostError, refusal_code, unavailable};
 use crate::handoff::{
@@ -1844,8 +1849,87 @@ impl Inner {
         let timeout_ms = request.effective_timeout_ms();
         let request_id = format!("login-{}", random_hex(8).map_err(HostError::into_refusal)?);
 
-        // Arm daemon-side secret isolation barrier BEFORE dispatching to the extension.
+        // Arm daemon-side secret isolation barrier BEFORE invoking credential_resolver or
+        // dispatching to the extension.
         let _blind_guard = entry.begin_blind_login()?;
+
+        let trimmed_account_hint = request.account_hint.map(|hint| hint.trim().to_owned());
+        let trimmed_purpose = request.purpose.trim().to_owned();
+
+        let resolved_credential =
+            if let Some(resolver_cfg) = self.options.config.credential_resolver.as_ref() {
+                let resolver_target = self.public_target(&entry.key);
+                let resolver_req = CredentialResolverRequest {
+                    protocol_version: RESOLVER_PROTOCOL_VERSION,
+                    allowed_origin: &canonical_origin,
+                    allowed_auth_origins: &canonical_auth_origins,
+                    login_url: &canonical_login_url,
+                    account_hint: trimmed_account_hint.as_deref(),
+                    purpose: &trimmed_purpose,
+                    session_id: &entry.id,
+                    target: &resolver_target,
+                    caller: &caller,
+                };
+                match resolve_credential(resolver_cfg, &resolver_req).await {
+                    ResolverOutcome::Matched(credential) => Some(credential),
+                    ResolverOutcome::NotFound => None,
+                    outcome @ (ResolverOutcome::Ambiguous | ResolverOutcome::DeniedOrFailed) => {
+                        let handoff_reason = match outcome {
+                            ResolverOutcome::Ambiguous => {
+                                AuthorizedLoginHandoffReason::AccountPickerRequired
+                            }
+                            _ => AuthorizedLoginHandoffReason::NoSavedCredential,
+                        };
+                        let safe_tab_id = request
+                            .tab_id
+                            .or_else(|| {
+                                lock(&entry.ledger)
+                                    .owned_tabs()
+                                    .next()
+                                    .map(|tab| tab.tab_id)
+                            })
+                            .unwrap_or(0);
+                        let report = AuthorizedLoginReport {
+                            session_id: entry.id.clone(),
+                            tab_id: safe_tab_id,
+                            outcome: AuthorizedLoginOutcome::OwnerHandoffRequired,
+                            handoff_reason: Some(handoff_reason),
+                            final_origin: String::new(),
+                            final_path: String::new(),
+                            autofill_used: false,
+                            consent_accepted: false,
+                            recovered_popup: false,
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            credential_source: Some(AuthorizedLoginCredentialSource::None),
+                            credential_id: None,
+                        };
+                        drop(_blind_guard);
+                        let ok: Result<(), Refusal> = Ok(());
+                        self.metadata(&entry.key, "session_login", started, 1, &ok);
+                        self.detail(
+                            &entry,
+                            "session_login",
+                            &json!({
+                                "tab_id": report.tab_id,
+                                "outcome": report.outcome,
+                                "handoff_reason": report.handoff_reason,
+                                "final_origin": report.final_origin,
+                                "final_path": report.final_path,
+                                "autofill_used": report.autofill_used,
+                                "consent_accepted": report.consent_accepted,
+                                "recovered_popup": report.recovered_popup,
+                                "elapsed_ms": report.elapsed_ms,
+                                "credential_source": report.credential_source,
+                                "credential_id": report.credential_id,
+                            }),
+                        );
+                        return Ok(Reply::SessionLogin(report));
+                    }
+                }
+            } else {
+                None
+            };
 
         let params = SessionLoginParams {
             allowed_origin: canonical_origin,
@@ -1853,10 +1937,11 @@ impl Inner {
             login_url: canonical_login_url,
             authenticated_url_prefix: canonical_auth_prefix,
             tab_id: request.tab_id,
-            account_hint: request.account_hint.map(|hint| hint.trim().to_owned()),
-            purpose: request.purpose.trim().to_owned(),
+            account_hint: trimmed_account_hint,
+            purpose: trimmed_purpose,
             allowed_routine_consents: grants,
             timeout_ms,
+            credential: resolved_credential,
         };
         let rpc_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(5_000));
         let waiting = link.session_login(&request_id, &snapshot, params, rpc_timeout);
@@ -1915,8 +2000,13 @@ impl Inner {
         }
 
         self.metadata(&entry.key, "session_login", started, 1, &outcome);
-        let report = outcome?;
-        // Record strictly non-secret metadata only (never account_hint, cookies, or query strings).
+        let mut report = outcome?;
+        if let Some(ref id) = report.credential_id
+            && validate_credential_id(id).is_err()
+        {
+            report.credential_id = None;
+        }
+        // Record strictly non-secret metadata only (never username, password, account_hint, cookies, or query strings).
         self.detail(
             &entry,
             "session_login",
@@ -1930,6 +2020,8 @@ impl Inner {
                 "consent_accepted": report.consent_accepted,
                 "recovered_popup": report.recovered_popup,
                 "elapsed_ms": report.elapsed_ms,
+                "credential_source": report.credential_source,
+                "credential_id": report.credential_id,
             }),
         );
         Ok(Reply::SessionLogin(report))
@@ -2291,10 +2383,11 @@ async fn write_bridge(
     write: &mut OwnedWriteHalf,
     mut queue: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), HostError> {
-    while let Some(frame) = queue.recv().await {
-        write_frame(write, &frame)
-            .await
-            .map_err(TransportError::Io)?;
+    while let Some(mut frame) = queue.recv().await {
+        let written = write_frame(write, &frame).await.map_err(TransportError::Io);
+        frame.fill(0);
+        compiler_fence(Ordering::SeqCst);
+        written?;
     }
     Ok(())
 }

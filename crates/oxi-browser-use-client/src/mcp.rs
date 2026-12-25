@@ -2851,6 +2851,8 @@ mod tests {
                     consent_accepted: !request.allowed_routine_consents.is_empty(),
                     recovered_popup: false,
                     elapsed_ms: 45,
+                    credential_source: None,
+                    credential_id: None,
                 })
             })
         }
@@ -3201,6 +3203,8 @@ mod tests {
                     consent_accepted: false,
                     recovered_popup: false,
                     elapsed_ms: 25,
+                    credential_source: None,
+                    credential_id: None,
                 })
             })
         }

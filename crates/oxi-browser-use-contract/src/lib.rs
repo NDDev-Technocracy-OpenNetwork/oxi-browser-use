@@ -82,6 +82,9 @@ pub const MAX_ROUTINE_CONSENT_LABEL_CHARS: usize = 64;
 /// Maximum length in Unicode scalar values for [`RoutineConsentGrant::expected_prompt_text`].
 pub const MAX_ROUTINE_CONSENT_PROMPT_CHARS: usize = 120;
 
+/// Maximum byte length for a non-secret opaque [`AuthorizedLoginReport::credential_id`] slug.
+pub const MAX_CREDENTIAL_ID_BYTES: usize = 64;
+
 /// Native messaging host identifier registered with Chromium browsers.
 pub const NATIVE_HOST_NAME: &str = "ai.nddev.oxi.browser_use";
 
@@ -645,6 +648,18 @@ pub enum AuthorizedLoginHandoffReason {
     LoginTimeout,
 }
 
+/// Non-secret source of the credential used to complete an authorized login workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizedLoginCredentialSource {
+    /// Host-side external `[credential_resolver]` hook provided the credential for isolated UI fill.
+    Resolver,
+    /// Chrome Password Manager native autofill completed the login form.
+    NativeAutofill,
+    /// No credential was submitted (already authenticated or owner handoff required).
+    None,
+}
+
 /// Metadata-only report returned by [`Request::SessionLogin`].
 ///
 /// Structurally omits full URLs with queries/fragments, page titles, DOM payloads, cookies,
@@ -673,6 +688,14 @@ pub struct AuthorizedLoginReport {
     pub recovered_popup: bool,
     /// Elapsed wall-clock duration of the login workflow in milliseconds.
     pub elapsed_ms: u64,
+    /// Non-secret source of the credential used, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub credential_source: Option<AuthorizedLoginCredentialSource>,
+    /// Non-secret opaque credential slug returned by a host-side resolver (`^[A-Za-z0-9._:-]{1,64}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub credential_id: Option<String>,
 }
 
 /// Control request sent over `AF_UNIX` or SSH-tunneled router channels.
@@ -1207,6 +1230,55 @@ impl WireCloseReason {
     }
 }
 
+/// Internal host-to-extension login credential carried only inside [`WireHostMessage::SessionLogin`].
+///
+/// Never exposed on [`AuthorizedLoginRequest`], [`Request::SessionLogin`], CLI flags, MCP tools,
+/// logs, diagnostics, or browser storage. Sensitive buffers are overwritten with zeros on [`Drop`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WireLoginCredential {
+    /// Exact canonical `http://` or `https://` origin matched by the host-side resolver.
+    pub matched_origin: String,
+    /// Optional non-empty username or email identifier for the matched account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub username: Option<String>,
+    /// Ephemeral password passed directly to isolated browser input insertion and zeroed on drop.
+    pub password: String,
+    /// Optional non-secret opaque credential slug (`^[A-Za-z0-9._:-]{1,64}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub credential_id: Option<String>,
+}
+
+fn zeroize_string_in_place(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    let cap = bytes.capacity();
+    bytes.resize(cap, 0);
+    bytes.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl std::fmt::Debug for WireLoginCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireLoginCredential")
+            .field("matched_origin", &self.matched_origin)
+            .field("credential_id", &self.credential_id)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for WireLoginCredential {
+    fn drop(&mut self) {
+        zeroize_string_in_place(&mut self.password);
+        if let Some(username) = self.username.as_mut() {
+            zeroize_string_in_place(username);
+        }
+    }
+}
+
 /// Native Messaging envelope from the host to the extension.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1409,6 +1481,10 @@ pub enum WireHostMessage {
         allowed_routine_consents: Vec<RoutineConsentGrant>,
         /// Effective login timeout in milliseconds.
         timeout_ms: u32,
+        /// Optional host-resolved credential for isolated extension UI fill/submit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        credential: Option<WireLoginCredential>,
     },
 }
 
@@ -1823,6 +1899,28 @@ fn validate_origin_scheme(raw_origin: &str) -> Result<(), Refusal> {
         });
     }
     Ok(())
+}
+
+/// Validate a non-secret opaque credential slug (`^[A-Za-z0-9._:-]{1,64}$`, no secret patterns).
+pub fn validate_credential_id(raw: &str) -> Result<String, Refusal> {
+    if raw.is_empty()
+        || raw.len() > MAX_CREDENTIAL_ID_BYTES
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(Refusal::InvalidConfiguration {
+            detail: format!(
+                "credential_id must be 1..={MAX_CREDENTIAL_ID_BYTES} ASCII chars in [A-Za-z0-9._:-]"
+            ),
+        });
+    }
+    if contains_secret_pattern(raw) {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "credential_id must not contain secret tokens or credential markers".to_owned(),
+        });
+    }
+    Ok(raw.to_owned())
 }
 
 /// Validate that an owner-tab purpose string is non-empty, bounded to 120 characters,
@@ -2245,10 +2343,86 @@ mod tests {
             consent_accepted: false,
             recovered_popup: false,
             elapsed_ms: 120,
+            credential_source: Some(AuthorizedLoginCredentialSource::NativeAutofill),
+            credential_id: None,
         });
         let encoded_reply = serde_json::to_string(&reply).expect("serialize login reply");
         let decoded_reply: Reply =
             serde_json::from_str(&encoded_reply).expect("deserialize login reply");
         assert_eq!(decoded_reply, reply);
+
+        // v0.1.9 wire compatibility: omitting credential_source/credential_id parses cleanly
+        let legacy_json = r#"{
+            "session_id": "sess-legacy",
+            "tab_id": 7,
+            "outcome": "already_authenticated",
+            "handoff_reason": null,
+            "final_origin": "https://app.example",
+            "final_path": "/dashboard",
+            "autofill_used": false,
+            "consent_accepted": false,
+            "recovered_popup": false,
+            "elapsed_ms": 12
+        }"#;
+        let legacy: AuthorizedLoginReport =
+            serde_json::from_str(legacy_json).expect("legacy login report");
+        assert_eq!(legacy.credential_source, None);
+        assert_eq!(legacy.credential_id, None);
+        let reencoded = serde_json::to_value(&legacy).expect("reencode legacy report");
+        assert!(reencoded.get("credential_source").is_none());
+        assert!(reencoded.get("credential_id").is_none());
+    }
+
+    #[test]
+    fn wire_login_credential_redacts_debug_and_validates_credential_id() {
+        let cred = WireLoginCredential {
+            matched_origin: "https://app.example".to_owned(),
+            username: Some("ops-user@app.example".to_owned()),
+            password: "SuperSecretSynthPass!998".to_owned(),
+            credential_id: Some("acct:ops.staging-1".to_owned()),
+        };
+        let debug_text = format!("{cred:?}");
+        assert!(debug_text.contains("https://app.example"));
+        assert!(debug_text.contains("acct:ops.staging-1"));
+        assert!(debug_text.contains("[REDACTED]"));
+        assert!(!debug_text.contains("ops-user@app.example"));
+        assert!(!debug_text.contains("SuperSecretSynthPass!998"));
+
+        let host_msg = WireHostMessage::SessionLogin {
+            request_id: "req-1".to_owned(),
+            session_id: "s-1".to_owned(),
+            generation: "gen".to_owned(),
+            reclaim_digest: "a".repeat(64),
+            allowed_origin: "https://app.example".to_owned(),
+            allowed_auth_origins: vec![],
+            login_url: "https://app.example/login".to_owned(),
+            authenticated_url_prefix: "/dashboard".to_owned(),
+            tab_id: None,
+            account_hint: None,
+            purpose: "Sign in".to_owned(),
+            allowed_routine_consents: vec![],
+            timeout_ms: 15_000,
+            credential: Some(cred),
+        };
+        let msg_debug = format!("{host_msg:?}");
+        assert!(!msg_debug.contains("ops-user@app.example"));
+        assert!(!msg_debug.contains("SuperSecretSynthPass!998"));
+
+        assert_eq!(
+            validate_credential_id("acct:ops.staging-1").expect("valid slug"),
+            "acct:ops.staging-1"
+        );
+        for bad in [
+            "",
+            "ops@app.example",
+            "has space",
+            "sk-1234567890",
+            "ghp_1234567890",
+            "password:abc",
+            &"a".repeat(32),
+            &"x-".repeat(33),
+        ] {
+            assert!(validate_credential_id(bad).is_err(), "should reject {bad}");
+        }
     }
 }

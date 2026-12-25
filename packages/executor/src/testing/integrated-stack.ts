@@ -64,6 +64,12 @@ export interface OpenedSession {
   readonly token: string;
 }
 
+export interface CredentialResolverOption {
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly timeoutMs?: number;
+}
+
 export function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -286,18 +292,36 @@ export class IntegratedStack {
     return path;
   }
 
-  writeConfig(idleTimeoutMs: number): void {
-    this.writePrivate(
-      "config.toml",
-      [
-        `device = "${DEVICE}"`,
-        "[settings]",
-        'telemetry_mode = "full"',
-        `idle_timeout_ms = ${idleTimeoutMs}`,
-        'protected_domains = ["localhost"]',
-        "",
-      ].join("\n"),
-    );
+  writeResolverScript(name: string, body: string): string {
+    const dir = join(this.root, "cfg", "resolvers");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const path = join(dir, name);
+    writeFileSync(path, body, { mode: 0o700 });
+    chmodSync(path, 0o700);
+    return path;
+  }
+
+  writeConfig(idleTimeoutMs: number, credentialResolver?: CredentialResolverOption): void {
+    const lines = [
+      `device = "${DEVICE}"`,
+      "[settings]",
+      'telemetry_mode = "full"',
+      `idle_timeout_ms = ${idleTimeoutMs}`,
+      'protected_domains = ["localhost"]',
+    ];
+    if (credentialResolver !== undefined) {
+      lines.push("[credential_resolver]");
+      lines.push(`command = ${JSON.stringify(credentialResolver.command)}`);
+      if (credentialResolver.args !== undefined && credentialResolver.args.length > 0) {
+        lines.push(`args = ${JSON.stringify(credentialResolver.args)}`);
+      }
+      if (credentialResolver.timeoutMs !== undefined) {
+        lines.push(`timeout_ms = ${credentialResolver.timeoutMs}`);
+      }
+    }
+    lines.push("");
+    this.writePrivate("config.toml", lines.join("\n"));
   }
 
   /** Fleet file whose only device is the daemon of this stack. */

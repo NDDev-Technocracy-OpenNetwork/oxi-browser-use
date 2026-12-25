@@ -4,6 +4,7 @@
 import type { ChromeApi, ChromePort, ChromeTab, Debuggee, MessageSender } from "./chrome.ts";
 import { extensionApi } from "./chrome.ts";
 import type {
+  AuthorizedLoginCredentialSource,
   AuthorizedLoginHandoffReason,
   AuthorizedLoginOutcome,
   AuthorizedLoginReport,
@@ -111,6 +112,8 @@ export interface LoginAuditEntry {
   readonly consent_accepted: boolean;
   readonly recovered_popup: boolean;
   readonly elapsed_ms: number;
+  readonly credential_source: AuthorizedLoginCredentialSource | null;
+  readonly credential_id: string | null;
   readonly recorded_at: number;
 }
 
@@ -1409,6 +1412,8 @@ export class ExtensionController {
       consent_accepted: report.consent_accepted,
       recovered_popup: report.recovered_popup,
       elapsed_ms: report.elapsed_ms,
+      credential_source: report.credential_source ?? null,
+      credential_id: report.credential_id ?? null,
       recorded_at: Date.now(),
     });
     if (this.loginAudit.length > MAX_LOGIN_AUDIT_ENTRIES) {
@@ -1560,6 +1565,15 @@ export class ExtensionController {
   }
 
   private async sessionLogin(request: SessionLoginRequest): Promise<void> {
+    try {
+      await this.runSessionLogin(request);
+    } finally {
+      // Unconditionally drop any ephemeral host-resolved credential reference.
+      request.credential = undefined;
+    }
+  }
+
+  private async runSessionLogin(request: SessionLoginRequest): Promise<void> {
     this.requireEnabled();
     if (this.pendingUpdate !== undefined) {
       throw new ExtensionError("handoff_in_progress", "an extension update is waiting");

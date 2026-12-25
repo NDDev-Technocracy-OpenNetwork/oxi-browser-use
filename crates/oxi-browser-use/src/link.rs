@@ -1,12 +1,12 @@
 //! Connection from the daemon to one browser profile, multiplexing all of its sessions.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oxi_browser_use_contract::{
-    AuthorizedLoginReport, OwnerTabAuditEntry, Refusal, RoutineConsentGrant,
+    AuthorizedLoginReport, OwnerTabAuditEntry, Refusal, RoutineConsentGrant, WireLoginCredential,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -89,6 +89,8 @@ pub struct SessionLoginParams {
     pub allowed_routine_consents: Vec<RoutineConsentGrant>,
     /// Effective timeout in milliseconds.
     pub timeout_ms: u32,
+    /// Optional host-resolved credential for isolated extension UI fill/submit.
+    pub credential: Option<WireLoginCredential>,
 }
 
 /// Messages queued towards the bridge before senders wait.
@@ -173,15 +175,24 @@ impl ProfileLink {
 
     /// Queue one message for the extension.
     pub async fn send(&self, message: &HostMessage) -> Result<(), Refusal> {
-        let bytes =
+        let mut bytes =
             serde_json::to_vec(message).map_err(|err| HostError::from(err).into_refusal())?;
         if *self.closed.borrow() {
+            bytes.fill(0);
+            compiler_fence(Ordering::SeqCst);
             return Err(unavailable("extension_disconnected"));
         }
         let mut closed = self.closed.subscribe();
         tokio::select! {
             sent = self.outbound.send(bytes) => {
-                sent.map_err(|_| unavailable("extension_disconnected"))
+                match sent {
+                    Ok(()) => Ok(()),
+                    Err(mut rejected) => {
+                        rejected.0.fill(0);
+                        compiler_fence(Ordering::SeqCst);
+                        Err(unavailable("extension_disconnected"))
+                    }
+                }
             }
             _ = closed.changed() => Err(unavailable("extension_disconnected")),
         }
@@ -434,6 +445,7 @@ impl ProfileLink {
             purpose: params.purpose,
             allowed_routine_consents: params.allowed_routine_consents,
             timeout_ms: params.timeout_ms,
+            credential: params.credential,
         };
         let answer = self
             .exchange(request_id, WaitKind::SessionLogin, &message, timeout)

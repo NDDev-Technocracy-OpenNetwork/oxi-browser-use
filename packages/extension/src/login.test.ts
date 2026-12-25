@@ -9,8 +9,10 @@ import {
   isTabSafePostHandoff,
   type LoginPageProbe,
   NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
+  NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION,
   NON_SECRET_LOGIN_PROBE_EXPRESSION,
   NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
+  NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION,
   runAuthorizedLogin,
 } from "./login.ts";
 import type { JsonObject, SessionLoginRequest } from "./protocol.ts";
@@ -69,6 +71,8 @@ describe("login probe security invariants", () => {
     const expressions = [
       NON_SECRET_LOGIN_PROBE_EXPRESSION,
       NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
+      NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION,
+      NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION,
       NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
       buildConsentHitTestExpression(100, 200, "Continue"),
     ];
@@ -93,6 +97,10 @@ describe("login probe security invariants", () => {
     }
     expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).not.toContain(".value");
     expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).not.toContain('getAttribute("value")');
+    expect(NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION).not.toContain(".value");
+    expect(NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION).not.toContain('getAttribute("value")');
+    expect(NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION).not.toContain(".value");
+    expect(NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION).not.toContain('getAttribute("value")');
     expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).toContain(":-webkit-autofill");
     expect(NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION).toContain("activeElement");
     expect(NON_SECRET_LOGIN_PROBE_EXPRESSION).toContain(":-webkit-autofill");
@@ -2072,5 +2080,806 @@ describe("non-secret DOM probe expressions", () => {
       readyState: "complete",
     });
     expect(valueGetterTouched).toBe(false);
+  });
+
+  test("NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION and NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION enforce hit-test occlusion without reading password value", () => {
+    const defaultView = {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    };
+    const ownerDocument = { defaultView };
+    let valueGetterTouched = false;
+    let pwSelected = false;
+    let userSelected = false;
+
+    const pw = {
+      nodeType: 1,
+      tagName: "INPUT",
+      type: "password",
+      ownerDocument,
+      parentElement: null,
+      parentNode: null,
+      get value(): string {
+        valueGetterTouched = true;
+        return "NeverTouchPasswordValue!";
+      },
+      getAttribute: (name: string) => (name === "type" ? "password" : null),
+      getBoundingClientRect: () => ({ left: 20, top: 80, width: 200, height: 32 }),
+      contains: (other: unknown) => other === pw,
+      select: () => {
+        pwSelected = true;
+      },
+    };
+    const user = {
+      nodeType: 1,
+      tagName: "INPUT",
+      type: "email",
+      ownerDocument,
+      parentElement: null,
+      parentNode: null,
+      getAttribute: (name: string) => (name === "type" ? "email" : null),
+      getBoundingClientRect: () => ({ left: 20, top: 20, width: 200, height: 32 }),
+      contains: (other: unknown) => other === user,
+      select: () => {
+        userSelected = true;
+      },
+    };
+    const overlay = makeMockHitEl("DIV", { opacity: "0" });
+
+    let topHit: object = pw;
+    const doc = {
+      readyState: "complete",
+      activeElement: pw as object,
+      elementFromPoint: () => topHit,
+      querySelectorAll: (sel: string) => (sel === "input" ? [user, pw] : []),
+    };
+
+    expect(runProbeExpression(NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION, doc)).toEqual({
+      present: true,
+      focused: true,
+      readyState: "complete",
+    });
+    expect(pwSelected).toBe(true);
+    expect(valueGetterTouched).toBe(false);
+
+    // Transparent overlay covering password input -> focused: false and select() NOT called
+    pwSelected = false;
+    topHit = overlay;
+    expect(runProbeExpression(NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION, doc)).toEqual({
+      present: true,
+      focused: false,
+      readyState: "complete",
+    });
+    expect(pwSelected).toBe(false);
+    expect(valueGetterTouched).toBe(false);
+
+    // Username focus probe refuses password input and accepts unoccluded email input
+    expect(runProbeExpression(NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION, doc)).toEqual({
+      present: false,
+      focused: false,
+      readyState: "complete",
+    });
+    doc.activeElement = user;
+    topHit = user;
+    expect(runProbeExpression(NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION, doc)).toEqual({
+      present: true,
+      focused: true,
+      readyState: "complete",
+    });
+    expect(userSelected).toBe(true);
+    expect(valueGetterTouched).toBe(false);
+  });
+});
+
+describe("host-side credential resolver UI fill and same-URL SPA settle guards", () => {
+  test("fills and submits 1-page login via CDP Input.insertText without embedding password in Runtime.evaluate and wipes credential", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    const secretPass = "SynthResolverPass!9811";
+    const inserted: string[] = [];
+    let focusedField: "none" | "user" | "pw" = "none";
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        if (params.y === 80) {
+          focusedField = "user";
+        } else if (params.y === 120) {
+          focusedField = "pw";
+        } else if (params.y === 180) {
+          const tab = chrome.tabs.get(tabId);
+          if (tab !== undefined) {
+            tab.url = `${ORIGIN}/dashboard?tok=never-leak`;
+          }
+        }
+        return {};
+      }
+      if (method === "Input.insertText") {
+        inserted.push(String(params.text ?? ""));
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        expect(expr).not.toContain(secretPass);
+        if (expr.includes("oxi-active-username-focus-probe")) {
+          return {
+            result: {
+              value: { present: true, focused: focusedField === "user", readyState: "complete" },
+            },
+          };
+        }
+        if (expr.includes("oxi-select-active-password")) {
+          return {
+            result: {
+              value: { present: true, focused: focusedField === "pw", readyState: "complete" },
+            },
+          };
+        }
+        if (expr.includes("oxi-active-password-focus-probe")) {
+          return {
+            result: {
+              value: {
+                present: true,
+                focused: focusedField === "pw",
+                autofilled: false,
+                readyState: "complete",
+              },
+            },
+          };
+        }
+        const url = chrome.tabs.get(tabId)?.url ?? "";
+        if (url.includes("/dashboard")) {
+          return { result: { value: makeProbe() } };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: false, x: 100, y: 120 },
+              visibleUsername: { value: "", x: 100, y: 80 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+
+    const req = baseRequest({
+      credential: {
+        matchedOrigin: ORIGIN,
+        username: "ops@app.example",
+        password: secretPass,
+        credentialId: "acct:ops-1",
+      },
+    });
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(req, tabId, true, deps);
+
+    expect(req.credential).toBeUndefined();
+    expect(inserted).toEqual(["ops@app.example", secretPass]);
+    expect(report).toMatchObject({
+      outcome: "authenticated",
+      handoff_reason: null,
+      autofill_used: false,
+      credential_source: "resolver",
+      credential_id: "acct:ops-1",
+      final_origin: ORIGIN,
+      final_path: "/dashboard",
+    });
+    expect(JSON.stringify(report)).not.toContain(secretPass);
+    expect(JSON.stringify(report)).not.toContain("ops@app.example");
+    expect(
+      chrome.commands
+        .filter((cmd) => cmd.method === "Runtime.evaluate")
+        .every((cmd) => !String(cmd.params.expression ?? "").includes(secretPass)),
+    ).toBe(true);
+    expect(chrome.attached.size).toBe(0);
+  });
+
+  test("completes 2-step username -> Next -> password flow across allowed_auth_origins via resolver", async () => {
+    const idpOrigin = "https://accounts.example";
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    const secretPass = "SynthTwoStepPass!9822";
+    const inserted: string[] = [];
+    let step = 1;
+    let focusedField: "none" | "user" | "pw" = "none";
+
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        if (step === 1 && params.y === 80) {
+          focusedField = "user";
+        } else if (step === 1 && params.y === 160) {
+          step = 2;
+          focusedField = "none";
+          const tab = chrome.tabs.get(tabId);
+          if (tab !== undefined) {
+            tab.url = `${idpOrigin}/login/password`;
+          }
+        } else if (step === 2 && params.y === 120) {
+          focusedField = "pw";
+        } else if (step === 2 && params.y === 200) {
+          step = 3;
+          const tab = chrome.tabs.get(tabId);
+          if (tab !== undefined) {
+            tab.url = `${ORIGIN}/dashboard`;
+          }
+        }
+        return {};
+      }
+      if (method === "Input.insertText") {
+        inserted.push(String(params.text ?? ""));
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        expect(expr).not.toContain(secretPass);
+        if (expr.includes("oxi-active-username-focus-probe")) {
+          return {
+            result: {
+              value: { present: true, focused: focusedField === "user", readyState: "complete" },
+            },
+          };
+        }
+        if (expr.includes("oxi-select-active-password")) {
+          return {
+            result: {
+              value: { present: true, focused: focusedField === "pw", readyState: "complete" },
+            },
+          };
+        }
+        if (expr.includes("oxi-active-password-focus-probe")) {
+          return {
+            result: {
+              value: {
+                present: true,
+                focused: focusedField === "pw",
+                autofilled: false,
+                readyState: "complete",
+              },
+            },
+          };
+        }
+        if (step === 1) {
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 0,
+                visibleUsername: { value: "", x: 100, y: 80 },
+                submitButton: { x: 100, y: 160 },
+              }),
+            },
+          };
+        }
+        if (step === 2) {
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                lockedAccountIdentifier: "ops@app.example",
+                submitButton: { x: 100, y: 200 },
+              }),
+            },
+          };
+        }
+        return { result: { value: makeProbe() } };
+      }
+      return {};
+    };
+
+    const req = baseRequest({
+      allowedAuthOrigins: [idpOrigin],
+      loginUrl: `${idpOrigin}/login`,
+      accountHint: "ops@app.example",
+      credential: {
+        matchedOrigin: idpOrigin,
+        username: "ops@app.example",
+        password: secretPass,
+        credentialId: "acct:idp-2step",
+      },
+    });
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(req, tabId, true, deps);
+
+    expect(req.credential).toBeUndefined();
+    expect(inserted).toEqual(["ops@app.example", secretPass]);
+    expect(report).toMatchObject({
+      outcome: "authenticated",
+      autofill_used: false,
+      credential_source: "resolver",
+      credential_id: "acct:idp-2step",
+      final_origin: ORIGIN,
+      final_path: "/dashboard",
+    });
+  });
+
+  test("handles password-only reauth, locked identifier mismatch, already_authenticated, wrong_origin, MFA, focus theft, and single-submit anti-loop", async () => {
+    // 1. Password-only reauth succeeds when lockedAccountIdentifier matches credential.username
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let focused = false;
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          if (params.y === 120) focused = true;
+          if (params.y === 180) {
+            const tab = chrome.tabs.get(tabId);
+            if (tab !== undefined) tab.url = `${ORIGIN}/dashboard`;
+          }
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("oxi-select-active-password")) {
+            return { result: { value: { present: true, focused, readyState: "complete" } } };
+          }
+          if (expr.includes("oxi-active-password-focus-probe")) {
+            return {
+              result: {
+                value: { present: true, focused, autofilled: false, readyState: "complete" },
+              },
+            };
+          }
+          if ((chrome.tabs.get(tabId)?.url ?? "").includes("/dashboard")) {
+            return { result: { value: makeProbe() } };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                lockedAccountIdentifier: "ops@app.example",
+                submitButton: { x: 100, y: 180 },
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          credential: {
+            matchedOrigin: ORIGIN,
+            username: "ops@app.example",
+            password: "ReauthOnlyPass!1",
+            credentialId: "acct:reauth",
+          },
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report).toMatchObject({
+        outcome: "authenticated",
+        credential_source: "resolver",
+        credential_id: "acct:reauth",
+        autofill_used: false,
+      });
+    }
+
+    // 2. Locked identifier mismatch fails closed BEFORE typing password
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate"
+          ? {
+              result: {
+                value: makeProbe({
+                  anyPasswordInputCount: 1,
+                  visiblePassword: { autofilled: false, x: 100, y: 120 },
+                  lockedAccountIdentifier: "other@app.example",
+                  submitButton: { x: 100, y: 180 },
+                }),
+              },
+            }
+          : {};
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          credential: {
+            matchedOrigin: ORIGIN,
+            username: "ops@app.example",
+            password: "MustNeverType!2",
+            credentialId: "acct:mismatch",
+          },
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: "account_picker_required",
+        credential_source: "none",
+      });
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.insertText")).toBe(false);
+    }
+
+    // 3. already_authenticated skips credential fill and returns credential_source: "none"
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate" ? { result: { value: makeProbe() } } : {};
+      const req = baseRequest({
+        credential: {
+          matchedOrigin: ORIGIN,
+          username: "ops@app.example",
+          password: "UnusedAlreadyAuth!3",
+          credentialId: "acct:unused",
+        },
+      });
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(req, tabId, false, deps);
+      expect(req.credential).toBeUndefined();
+      expect(report).toMatchObject({
+        outcome: "already_authenticated",
+        autofill_used: false,
+        credential_source: "none",
+      });
+      expect(report.credential_id).toBeUndefined();
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.insertText")).toBe(false);
+    }
+
+    // 4. Redirect to different allowed hop != credential.matchedOrigin fails closed wrong_origin before fill
+    {
+      const idpOrigin = "https://accounts.example";
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      const origUpdate = chrome.api.tabs.update;
+      chrome.api.tabs.update = async (id, opts) => {
+        await origUpdate(id, { ...opts, url: `${idpOrigin}/login` });
+      };
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate"
+          ? {
+              result: {
+                value: makeProbe({
+                  anyPasswordInputCount: 1,
+                  visiblePassword: { autofilled: false, x: 100, y: 120 },
+                  submitButton: { x: 100, y: 180 },
+                }),
+              },
+            }
+          : {};
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          allowedAuthOrigins: [idpOrigin],
+          credential: {
+            matchedOrigin: ORIGIN, // bound strictly to app origin, NOT idpOrigin!
+            username: "ops@app.example",
+            password: "WrongOriginPass!4",
+            credentialId: "acct:wrong-origin",
+          },
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: "wrong_origin",
+        credential_source: "none",
+      });
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.insertText")).toBe(false);
+    }
+
+    // 5. MFA/CAPTCHA detected with valid resolver credential -> fails closed without typing password
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate"
+          ? {
+              result: {
+                value: makeProbe({
+                  anyPasswordInputCount: 1,
+                  visiblePassword: { autofilled: false, x: 100, y: 120 },
+                  submitButton: { x: 100, y: 180 },
+                  mfaDetected: true,
+                }),
+              },
+            }
+          : {};
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          credential: {
+            matchedOrigin: ORIGIN,
+            username: "ops@app.example",
+            password: "MfaMustNotType!5",
+            credentialId: "acct:mfa",
+          },
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: "user_presence_or_mfa_required",
+        credential_source: "none",
+      });
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.insertText")).toBe(false);
+    }
+
+    // 6. Focus theft / occlusion on password input -> fails closed without calling Input.insertText
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("oxi-select-active-password")) {
+            return { result: { value: { present: true, focused: false, readyState: "complete" } } };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                submitButton: { x: 100, y: 180 },
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          credential: {
+            matchedOrigin: ORIGIN,
+            username: undefined,
+            password: "OccludedMustNotType!6",
+            credentialId: "acct:occluded",
+          },
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: "no_saved_credential",
+        credential_source: "none",
+      });
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.insertText")).toBe(false);
+    }
+
+    // 7. Single-submit anti-loop guard: rejected submit stays on login form -> fails closed login_rejected with at most 1 password fill
+    {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let passwordInserts = 0;
+      let submitted = false;
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.insertText") {
+          passwordInserts += 1;
+          return {};
+        }
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          if (params.y === 180) submitted = true;
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("oxi-select-active-password")) {
+            return { result: { value: { present: true, focused: true, readyState: "complete" } } };
+          }
+          if (expr.includes("oxi-active-password-focus-probe")) {
+            return {
+              result: {
+                value: { present: true, focused: true, autofilled: false, readyState: "complete" },
+              },
+            };
+          }
+          return {
+            result: {
+              value: makeProbe({
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: false, x: 100, y: 120 },
+                submitButton: { x: 100, y: 180 },
+                loginRejected: submitted,
+              }),
+            },
+          };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          credential: {
+            matchedOrigin: ORIGIN,
+            username: undefined,
+            password: "SingleSubmitPass!7",
+            credentialId: "acct:single",
+          },
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      expect(passwordInserts).toBe(1);
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: "login_rejected",
+        credential_source: "none",
+      });
+    }
+  });
+
+  test("same-URL SPA waits for async login-mount (250ms), fills via resolver, and fails closed on async post-submit OTP (202 -> one-time-code)", async () => {
+    for (const keepPasswordDuringPost of [false, true]) {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let nowMs = 1_000;
+      let navTimeMs = 0;
+      let submitTimeMs = 0;
+      let focusedField: "none" | "user" | "pw" = "none";
+      const inserted: string[] = [];
+
+      const origUpdate = chrome.api.tabs.update;
+      chrome.api.tabs.update = async (id, opts) => {
+        await origUpdate(id, opts);
+        if (opts.url !== undefined) {
+          navTimeMs = nowMs;
+        }
+      };
+
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          if (params.y === 80) focusedField = "user";
+          if (params.y === 120) focusedField = "pw";
+          if (params.y === 180) submitTimeMs = nowMs;
+          return {};
+        }
+        if (method === "Input.insertText") {
+          inserted.push(String(params.text ?? ""));
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("oxi-active-username-focus-probe")) {
+            return {
+              result: {
+                value: { present: true, focused: focusedField === "user", readyState: "complete" },
+              },
+            };
+          }
+          if (expr.includes("oxi-select-active-password")) {
+            return {
+              result: {
+                value: { present: true, focused: focusedField === "pw", readyState: "complete" },
+              },
+            };
+          }
+          if (expr.includes("oxi-active-password-focus-probe")) {
+            return {
+              result: {
+                value: {
+                  present: true,
+                  focused: focusedField === "pw",
+                  autofilled: false,
+                  readyState: "complete",
+                },
+              },
+            };
+          }
+          // Before submit: 0..249ms is loading shell (0 inputs); >=250ms mounts login form!
+          if (submitTimeMs === 0) {
+            if (nowMs - navTimeMs < 250) {
+              return { result: { value: makeProbe() } };
+            }
+            return {
+              result: {
+                value: makeProbe({
+                  anyPasswordInputCount: 1,
+                  visiblePassword: { autofilled: false, x: 100, y: 120 },
+                  visibleUsername: { value: "", x: 100, y: 80 },
+                  submitButton: { x: 100, y: 180 },
+                }),
+              },
+            };
+          }
+          // Post submit: 0..249ms awaiting async 202 (either spinner or disabled form); >=250ms mounts OTP!
+          if (nowMs - submitTimeMs < 250) {
+            return {
+              result: {
+                value: keepPasswordDuringPost
+                  ? makeProbe({
+                      anyPasswordInputCount: 1,
+                      visiblePassword: { autofilled: false, x: 100, y: 120 },
+                      submitButton: { x: 100, y: 180 },
+                    })
+                  : makeProbe(),
+              },
+            };
+          }
+          return { result: { value: makeProbe({ mfaDetected: true }) } };
+        }
+        return {};
+      };
+
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          loginUrl: `${ORIGIN}/`,
+          authenticatedUrlPrefix: "/",
+          timeoutMs: 10_000,
+          credential: {
+            matchedOrigin: ORIGIN,
+            username: "spa-user@app.example",
+            password: "SpaStep1Pass!98",
+            credentialId: "acct:spa",
+          },
+        }),
+        tabId,
+        true,
+        {
+          ...deps,
+          now: () => nowMs,
+          sleep: async (ms: number) => {
+            nowMs += ms;
+          },
+          pollStepMs: 100,
+          spaSettleMs: 1_200,
+        },
+      );
+
+      expect(inserted).toEqual(["spa-user@app.example", "SpaStep1Pass!98"]);
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: "user_presence_or_mfa_required",
+        credential_source: "none",
+        autofill_used: false,
+      });
+    }
+  });
+
+  test("same-URL SPA already authenticated (loading shell 250ms -> dashboard) returns already_authenticated without touching credentials", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab(`${ORIGIN}/`);
+    let nowMs = 1_000;
+    chrome.respondToCommand = (method) =>
+      method === "Runtime.evaluate" ? { result: { value: makeProbe() } } : {};
+
+    const req = baseRequest({
+      loginUrl: `${ORIGIN}/`,
+      authenticatedUrlPrefix: "/",
+      timeoutMs: 10_000,
+      credential: {
+        matchedOrigin: ORIGIN,
+        username: "spa-user@app.example",
+        password: "NeverTouchSpaAlreadyAuth!98",
+        credentialId: "acct:spa-auth",
+      },
+    });
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(req, tabId, false, {
+      ...deps,
+      now: () => nowMs,
+      sleep: async (ms: number) => {
+        nowMs += ms;
+      },
+      pollStepMs: 100,
+      spaSettleMs: 1_200,
+    });
+
+    expect(req.credential).toBeUndefined();
+    expect(nowMs - 1_000).toBeGreaterThanOrEqual(1_200);
+    expect(report).toMatchObject({
+      outcome: "already_authenticated",
+      autofill_used: false,
+      credential_source: "none",
+      final_origin: ORIGIN,
+      final_path: "/",
+    });
+    expect(report.credential_id).toBeUndefined();
+    expect(chrome.commands.some((cmd) => cmd.method === "Input.insertText")).toBe(false);
   });
 });

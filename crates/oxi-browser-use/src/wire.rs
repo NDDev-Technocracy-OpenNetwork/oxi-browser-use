@@ -6,8 +6,9 @@ use oxi_browser_use_contract::{Refusal, TargetRef, TelemetryMode};
 pub use oxi_browser_use_contract::{
     WireCloseReason as CloseReason, WireError,
     WireExtensionCleanupReport as ExtensionCleanupReport, WireExtensionMessage as ExtensionMessage,
-    WireHello as Hello, WireHostMessage as HostMessage, WireOwnerHandoffState as OwnerHandoffState,
-    WireTabEventKind as TabEventKind, WireTabInfo as TabInfo, WireUpdateState as UpdateState,
+    WireHello as Hello, WireHostMessage as HostMessage, WireLoginCredential,
+    WireOwnerHandoffState as OwnerHandoffState, WireTabEventKind as TabEventKind,
+    WireTabInfo as TabInfo, WireUpdateState as UpdateState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -390,7 +391,14 @@ mod tests {
             purpose: "Sign in".into(),
             allowed_routine_consents: vec![],
             timeout_ms: 15_000,
+            credential: Some(WireLoginCredential {
+                matched_origin: "https://app.example".into(),
+                username: Some("synth-bob".into()),
+                password: "SynthWirePass!98".into(),
+                credential_id: Some("acct-1".into()),
+            }),
         };
+        assert!(!format!("{host:?}").contains("SynthWirePass!98"));
         let encoded = serde_json::to_value(&host).expect("encode host login");
         assert_eq!(encoded["type"], "session_login");
         let decoded: HostMessage = serde_json::from_value(encoded).expect("decode host login");
@@ -407,10 +415,12 @@ mod tests {
                 "handoff_reason": null,
                 "final_origin": "https://app.example",
                 "final_path": "/dashboard",
-                "autofill_used": true,
+                "autofill_used": false,
                 "consent_accepted": false,
                 "recovered_popup": false,
-                "elapsed_ms": 110
+                "elapsed_ms": 110,
+                "credential_source": "resolver",
+                "credential_id": "acct-1"
             }
         });
         let parsed: ExtensionMessage = serde_json::from_value(reply.clone()).expect("parse reply");

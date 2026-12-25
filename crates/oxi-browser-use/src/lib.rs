@@ -10,6 +10,7 @@ pub mod channel;
 pub mod cleanup;
 pub mod config;
 pub mod control;
+pub mod credential_resolver;
 pub mod daemon;
 pub mod diagnostics;
 pub mod doctor;
