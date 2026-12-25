@@ -60,6 +60,9 @@ oxi-browser-use session list                                     # Local daemon 
 oxi-browser-use session ownership <session_id>                   # Local daemon only
 oxi-browser-use [--fleet <path>] session close <session_id> --digest <digest> --browser chrome-beta --profile Default [--device <id>] [--keep-tabs]
 oxi-browser-use session reclaim <session_id> --digest <digest> --browser chrome-beta --profile Default
+oxi-browser-use [--fleet <path>] session attach-owner-tab --browser chrome-beta --profile Default --origin <origin> --purpose <text> [--url-prefix <prefix>] [--tab-id <id>] [--ttl <secs>] [--agent-id <id>] [--task-id <id>] [--device <id>] [--cdp]
+oxi-browser-use [--fleet <path>] session detach-owner-tab <lease_id> --digest <digest> --browser chrome-beta --profile Default [--device <id>] [--agent-id <id>] [--task-id <id>] [--reason <text>] # Alias: detach
+oxi-browser-use [--fleet <path>] session audit --browser chrome-beta --profile Default [--device <id>] [--agent-id <id>] [--task-id <id>] [--limit <n>] [--json]
 oxi-browser-use [--fleet <path>] revoke --browser chrome-beta --profile Default [--device <id>] [--reason <text>]
 
 oxi-browser-use install --browser chrome-beta --extension-id ncglmljpkcjkpdcbhnhdajcbagigoble

@@ -227,6 +227,9 @@ profile = "Default"
 [caller_policy]
 owned_hosts = ["hub"]
 deny_hosts = []
+# Optional task-scoped existing owner-tab grants (disabled by default):
+# allow_task_scoped_owner_tabs = false
+# owner_tab_allowed_hosts = ["hub"]
 
 [[caller_policy.scoped_ci_grants]]
 caller_device = "ci-runner-1"
@@ -235,9 +238,10 @@ task_id = "release-smoke-001"
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 allowed_target_devices = ["workstation-linux"]
 allowed_agents = ["smoke-agent"]
-# Optional expiry and key name for zero-downtime token rotation:
+# Optional expiry, key name for zero-downtime token rotation, and owner-tab grant (default false):
 # expires_at_unix_ms = 1798761600000
 # key_id = "primary-2026"
+# allow_task_scoped_owner_tabs = false
 ```
 
 Lock down permissions before starting the router or running `--fleet` commands:
@@ -245,6 +249,24 @@ Lock down permissions before starting the router or running `--fleet` commands:
 ```sh
 chmod 0600 ~/.config/oxi-browser-use/fleet.toml
 ```
+
+### Optional Task-Scoped Owner-Tab Grants (`[caller_policy]`)
+
+Task-scoped borrowing of existing owner tabs (`session attach-owner-tab`) is **disabled by default**
+and requires both an explicit router grant in `fleet.toml` and an explicit extension policy opt-in
+(`allowTaskScopedOwnerTabs: true` in managed or owner extension policy; see
+[Enterprise Policies & Non-Disruptive Updates](enterprise-policies.md)):
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `caller_policy.allow_task_scoped_owner_tabs` | `bool` | `false` | When `true`, grants all hosts listed in `caller_policy.owned_hosts` permission to borrow existing owner tabs (`scoped_ci_task = false` only; never applies to scoped CI tasks). |
+| `caller_policy.owner_tab_allowed_hosts` | `string[]` | `[]` | Grants task-scoped owner-tab access only to the named interactive hosts (each host must also be listed in `caller_policy.owned_hosts` and not in `deny_hosts`). Prefer this narrower allowlist over `allow_task_scoped_owner_tabs = true`. |
+| `caller_policy.scoped_ci_grants[].allow_task_scoped_owner_tabs` | `bool` | `false` | Per-grant opt-in (`ScopedCiGrant::allow_task_scoped_owner_tabs`) required for a scoped CI/burst task (`scoped_ci_task = true`) to borrow an existing owner tab. |
+
+Unlisted callers or ungranted tasks fail closed with `Refusal::UnauthorizedCaller`
+(`owner_tab_access_not_granted` or `ci_task_owner_tab_access_not_granted`). Authorized callers can
+always run `session detach-owner-tab` and `session audit` even if owner-tab borrowing is later
+disabled.
 
 ### SSH Transport Hardening Checklist
 
@@ -272,9 +294,9 @@ ignore are rejected fail-closed.
 | Flag | Scope | Behavior |
 |---|---|---|
 | `--local` | Contract commands, `mcp`, or standalone | Targets the local daemon. Without a subcommand (`oxi-browser-use --local`), serves one public-contract JSON request line on stdio for `SshStdioTransport`. Cannot be combined with `--fleet` or `router`. |
-| `--fleet <path>` | `router`, `mcp`, `status`, `targets list`, `session new`, `session close`, `revoke` | Loads a `0600` `fleet.toml` file directly. Cannot be combined with `--local` or `--socket`, and is refused on local-only commands (`session list`, `session ownership`, `session reclaim`, `session new --cdp`). |
+| `--fleet <path>` | `router`, `mcp`, `status`, `targets list`, `session new`, `session close`, `session attach-owner-tab`, `session detach-owner-tab`, `session audit`, `revoke` | Loads a `0600` `fleet.toml` file directly. Cannot be combined with `--local` or `--socket`, and is refused on local-only commands (`session list`, `session ownership`, `session reclaim`, `session new --cdp`, `session attach-owner-tab --cdp`). |
 | `--socket <path>` | `router`, `mcp`, `status`, `targets list`, `session *`, `revoke`, `--local` | Connects to a specific daemon or router Unix socket (or sets the bind path for `router`, defaulting to `router.sock` in the private runtime directory). |
-| `--device <id>` | `status`, `targets list`, `session new`, `session close`, `revoke` | Scopes the operation to a single device. When paired with `--fleet`, only `<id>` is contacted — no other fleet device is dialed. |
+| `--device <id>` | `status`, `targets list`, `session new`, `session close`, `session attach-owner-tab`, `session detach-owner-tab`, `session audit`, `revoke` | Scopes the operation to a single device. When paired with `--fleet`, only `<id>` is contacted — no other fleet device is dialed. |
 
 ### Command Summary
 
@@ -291,6 +313,9 @@ ignore are rejected fail-closed.
 | `oxi-browser-use session ownership <session_id>` | Print owned tab details for a local session. | Local only |
 | `oxi-browser-use session close <session_id> --digest <recovery_digest> --browser <ch> --profile <prof> [--device <id>] [--keep-tabs]` | Close an agent session and verify `surviving_tabs == 0` (`--keep-tabs` releases tabs to the owner without closing them). | Local or `--fleet` |
 | `oxi-browser-use session reclaim <session_id> --digest <recovery_digest> --browser <ch> --profile <prof> [--device <id>]` | Reclaim and clean up verified tabs left behind by a crashed local daemon. | Local only |
+| `oxi-browser-use session attach-owner-tab --browser <ch> --profile <prof> --origin <origin> --purpose <text> [--url-prefix <prefix>] [--tab-id <id>] [--ttl <secs>] [--agent-id <id>] [--task-id <id>] [--device <id>] [--cdp]` | Borrow a single existing owner tab matching `--origin` (optional `--url-prefix`/`--tab-id`, `--purpose` <= 120 chars, `--ttl` default `300`, max `900` s; detach-only, never closed). `--cdp` prints the private `AF_UNIX` CDP endpoint (local-only). | Local or `--fleet` (without `--cdp`) |
+| `oxi-browser-use session detach-owner-tab <lease_id> --digest <recovery_digest> --browser <ch> --profile <prof> [--device <id>] [--agent-id <id>] [--task-id <id>] [--reason <text>]` (alias `detach`) | Detach `chrome.debugger` from a borrowed owner tab without closing the tab (`--reason` defaults to `normal`). | Local or `--fleet` |
+| `oxi-browser-use session audit --browser <ch> --profile <prof> [--device <id>] [--agent-id <id>] [--task-id <id>] [--limit <n>]` | Print bounded metadata-only owner-tab access audit entries for the target profile. | Local or `--fleet` |
 | `oxi-browser-use revoke --browser <ch> --profile <prof> [--device <id>] [--reason <text>]` | Immediately close every active agent session on the target profile. | Local or `--fleet` |
 | `oxi-browser-use install --browser <ch> --extension-id <id> [--replace]` | Admit extension ID(s) in `admission.json` (`0600`) and write per-user Native Messaging manifest(s). | Local host |
 | `oxi-browser-use update [--binary <path> \| --rollback] [--drain-timeout <secs>]` | Atomically install or roll back the host binary and drain-restart the daemon. | Local host |
