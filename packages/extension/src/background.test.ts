@@ -473,6 +473,7 @@ describe("sessions and CDP", () => {
     test("a domain that becomes protected takes effect on open pages", async () => {
       const { chrome, tabId } = await planted();
       await host(chrome, { ...ACK, type: "policy_update", protected_domains: ["shop.example"] });
+      expect(chrome.commands.shift()?.method).toBe("Fetch.enable");
       expectIsolated(chrome, tabId);
     });
 
@@ -499,6 +500,7 @@ describe("sessions and CDP", () => {
       chrome.events.beforeNavigate.emit({ tabId: userTab, frameId: 0, url: BANK });
       expect(chrome.commands).toEqual([
         { target: { tabId: userTab }, method: remove, params: { identifier: "7" } },
+        { target: { tabId: userTab }, method: "Fetch.disable", params: {} },
       ]);
       expect(chrome.log).toEqual([`detach:${userTab}`]);
       expect((await cdp(chrome, plant)).error?.code).toBe("unauthorized_caller");
@@ -524,6 +526,7 @@ describe("sessions and CDP", () => {
       const target = { tabId, sessionId: "widget" };
       expect(chrome.commands).toEqual([
         { target, method: remove, params: { identifier: "7" } },
+        { target, method: "Fetch.disable", params: {} },
         { target, method: "Runtime.runIfWaitingForDebugger", params: {} },
         { target: { tabId }, method: "Target.detachFromTarget", params: { sessionId: "widget" } },
       ]);
@@ -543,6 +546,12 @@ describe("sessions and CDP", () => {
         expect((await inFrame("widget")).error?.code).toBe("unauthorized_caller");
         expect((await inFrame("other")).error).toBeUndefined();
         expect((await cdp(chrome, evaluate)).error).toBeUndefined();
+
+        // Chrome attaches the frame once more before the protected page commits.
+        const targetInfo = { targetId: "frame-widget", url: "https://widget.example/" };
+        const params = { sessionId: "again", targetInfo };
+        chrome.events.debuggerEvent.emit({ tabId }, "Target.attachedToTarget", params);
+        expect((await inFrame("again")).error?.code).toBe("unauthorized_caller");
       });
 
       test.each([
@@ -583,6 +592,7 @@ describe("sessions and CDP", () => {
           type: "policy_update",
           protected_domains: ["login.example.org"],
         });
+        sameSite.chrome.commands.length = 0;
         const url = "https://login.example.org/";
         sameSite.chrome.events.beforeNavigate.emit({ tabId: sameSite.tabId, frameId: 3, url });
         expectIsolated(sameSite.chrome, sameSite.tabId);
@@ -593,6 +603,44 @@ describe("sessions and CDP", () => {
         const frame = { id: "f", parentId: "main", url: BANK };
         chrome.events.debuggerEvent.emit({ tabId }, "Page.frameNavigated", { frame });
         expectIsolated(chrome, tabId);
+      });
+
+      test("a frame that attaches before its URL is known stays hidden", async () => {
+        const { chrome, tabId, command } = await withFrames();
+        const paused = { ...documentRequest(BANK, "frame-late"), resourceType: "Document" };
+        const params = { ...paused, requestId: "r1" };
+        chrome.events.debuggerEvent.emit({ tabId }, "Fetch.requestPaused", params);
+        expect(chrome.commands).toEqual([
+          { target: { tabId }, method: "Fetch.continueRequest", params: { requestId: "r1" } },
+        ]);
+        const before = chrome.port.ofType("cdp_event").length;
+        attachChild(chrome, tabId, "late", "");
+        expect(chrome.port.ofType("cdp_event")).toHaveLength(before);
+        const evaluate = { ...command, cdp_session_id: "late", method: add };
+        expect((await cdp(chrome, evaluate)).error?.code).toBe("unauthorized_caller");
+
+        // The same frame is usable again after it went elsewhere.
+        const away = documentRequest("https://widget.example/", "frame-late");
+        chrome.events.debuggerEvent.emit({ tabId }, "Network.requestWillBeSent", away);
+        attachChild(chrome, tabId, "again", "");
+        expect((await cdp(chrome, { ...evaluate, cdp_session_id: "again" })).error).toBeUndefined();
+      });
+
+      test("requests that only the guard paused go on without the agent", async () => {
+        const { chrome, tabId, command } = await withFrames();
+        await cdp(chrome, { ...command, method: "Fetch.disable" });
+        chrome.commands.length = 0;
+        const seen = chrome.port.ofType("cdp_event").length;
+        const url = "https://news.example/?about=bank.example";
+        const paused = { ...documentRequest(url, "frame-x"), resourceType: "Document" };
+        const params = { ...paused, requestId: "r1" };
+        chrome.events.debuggerEvent.emit({ tabId }, "Fetch.requestPaused", params);
+        expect(chrome.port.ofType("cdp_event")).toHaveLength(seen);
+        expect(chrome.commands.map(({ method }) => method)).toEqual(["Fetch.continueRequest"]);
+
+        await cdp(chrome, { ...command, method: "Fetch.enable", params: {} });
+        chrome.events.debuggerEvent.emit({ tabId }, "Fetch.requestPaused", params);
+        expect(chrome.port.ofType("cdp_event")).toHaveLength(seen + 1);
       });
 
       test("the agent cannot intercept requests to protected hosts", async () => {

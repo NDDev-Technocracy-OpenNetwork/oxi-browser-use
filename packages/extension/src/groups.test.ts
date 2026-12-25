@@ -259,9 +259,15 @@ describe("tab ownership", () => {
     const proof = await proofFor("s1");
     await registry.open(proof, "t", "blue");
     const ids = registry.tabIds("s1");
+    // Pre-upgrade session records may omit the `closing` flag.
+    const stored = chrome.session.data.ownedGroups as Record<string, unknown>[];
+    if (stored[0] !== undefined) {
+      delete stored[0].closing;
+    }
     registry = createRegistry();
     await registry.load();
     expect(registry.tabIds("s1")).toEqual(ids);
+    expect(registry.owns("s1", ids[0] ?? -1)).toBe(true);
     expect(registry.reviewCount).toBe(0);
     expect((await registry.close(proof, false, noDetach)).closed_tabs).toEqual(ids);
   });

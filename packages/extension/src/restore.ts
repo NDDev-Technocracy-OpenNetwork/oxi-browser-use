@@ -3,7 +3,7 @@
 
 import type { ChromeApi, Debuggee } from "./chrome.ts";
 import type { JsonObject } from "./protocol.ts";
-import { describeError, ExtensionError } from "./protocol.ts";
+import { describeError, ExtensionError, isObject } from "./protocol.ts";
 
 export const MAX_REPLAY_COMMANDS = 256;
 export const MAX_REPLAY_BYTES = 1024 * 1024;
@@ -42,11 +42,10 @@ interface SetupCommand {
 /** Each call adds state; every other setup command replaces the previous call of its method. */
 const ACCUMULATING = new Set(["Page.addScriptToEvaluateOnNewDocument", "Runtime.addBinding"]);
 
-/** Commands whose effect reaches documents that the tab has not opened yet. */
-const PERSISTENT = new Set([...ACCUMULATING, "Fetch.enable"]);
+/** Commands whose effect reaches documents and frames that the tab has not opened yet. */
+const GUARDED = new Set([...ACCUMULATING, "Fetch.enable", "Target.setAutoAttach"]);
 
 const REPLACING = new Set([
-  "Fetch.enable",
   "Network.setBypassServiceWorker",
   "Network.setCacheDisabled",
   "Network.setExtraHTTPHeaders",
@@ -66,12 +65,109 @@ function isReplacing(method: string): boolean {
   );
 }
 
+/** Match a `urlPattern` of the Fetch domain: `*`, `?`, and a backslash that escapes them. */
+function matchesPattern(url: string, pattern: string): boolean {
+  let u = 0;
+  let p = 0;
+  let starP = -1;
+  let starU = 0;
+  while (u < url.length) {
+    const ch = pattern[p];
+    if (ch === "*") {
+      starP = p;
+      p += 1;
+      starU = u;
+      continue;
+    }
+    if (ch === "?") {
+      p += 1;
+      u += 1;
+      continue;
+    }
+    const escaped = ch === "\\" && p + 1 < pattern.length;
+    const literal = escaped ? pattern[p + 1] : ch;
+    if (literal !== undefined && url[u] === literal) {
+      p += escaped ? 2 : 1;
+      u += 1;
+    } else if (starP !== -1) {
+      starU += 1;
+      u = starU;
+      p = starP + 1;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[p] === "*") {
+    p += 1;
+  }
+  return p === pattern.length;
+}
+
+/**
+ * Request interception of one debugger session. Chrome keeps one set of patterns per session, so
+ * the ones of the agent are merged with a guard: documents of protected hosts stay paused until
+ * the extension has removed what the agent planted. Events alone would lose that race against a
+ * fast server.
+ */
+export class Interception {
+  /** Parameters of the agent's own `Fetch.enable`. */
+  agent: JsonObject | undefined;
+  guarded = false;
+
+  /** The command that puts the current state into effect. */
+  command(domains: readonly string[]): { method: string; params: JsonObject } {
+    // Broader than the hosts, which covers ports and subdomains. Other matches just continue.
+    const guard = this.guarded
+      ? domains.map((domain) => ({ urlPattern: `*${domain}*`, resourceType: "Document" }))
+      : [];
+    const own = this.agentPatterns;
+    if (this.agent === undefined && guard.length === 0) {
+      return { method: "Fetch.disable", params: {} };
+    }
+    // Without patterns Chrome pauses every request, which includes the guarded ones.
+    const patterns = this.agent !== undefined && own.length === 0 ? [] : [...own, ...guard];
+    return {
+      method: "Fetch.enable",
+      params: { ...this.agent, ...(patterns.length === 0 ? {} : { patterns }) },
+    };
+  }
+
+  isActive(domains: readonly string[]): boolean {
+    return this.command(domains).method === "Fetch.enable";
+  }
+
+  /** Whether the agent asked for a paused request, or only the guard did. */
+  wants(params: JsonObject): boolean {
+    if (this.agent === undefined) {
+      return false;
+    }
+    const { request, resourceType, responseStatusCode, responseErrorReason } = params;
+    const own = this.agentPatterns;
+    // The guard never pauses responses.
+    if (own.length === 0 || (responseStatusCode ?? responseErrorReason) !== undefined) {
+      return true;
+    }
+    const url = isObject(request) ? String(request.url) : "";
+    return own.some(
+      (pattern) =>
+        pattern.requestStage !== "Response" &&
+        (pattern.resourceType ?? resourceType) === resourceType &&
+        matchesPattern(url, String(pattern.urlPattern ?? "*")),
+    );
+  }
+
+  private get agentPatterns(): JsonObject[] {
+    const patterns = this.agent?.patterns;
+    return Array.isArray(patterns) ? patterns.filter(isObject) : [];
+  }
+}
+
 /** Bounded record of the commands that put one tab into its current state. */
 export class SetupJournal {
   private commands: SetupCommand[] = [];
   private bytes = 0;
   private overflowed = false;
-  private watching = false;
+  readonly interception = new Interception();
 
   get entries(): readonly SetupCommand[] {
     return this.commands;
@@ -82,50 +178,31 @@ export class SetupJournal {
     return !this.overflowed;
   }
 
-  /** Whether the tab must keep reporting its requests, because the agent planted something. */
-  get watched(): boolean {
-    return this.watching;
-  }
-
-  /** Start watching. Returns the parameters for `Network.enable`. */
-  watch(): JsonObject {
-    this.watching = true;
-    const known = this.commands.find((entry) => entry.method === "Network.enable");
-    if (known === undefined) {
-      this.record("Network.enable", {}, {});
-    }
-    return known?.params ?? {};
-  }
-
   /**
    * Forget everything, so nothing can be replayed, and return the commands that take back what
    * would act on the next document.
    */
-  purge(): { method: string; params: JsonObject }[] {
-    const undo = this.commands.flatMap(({ method, params, identifier }) => {
-      switch (method) {
-        case "Page.addScriptToEvaluateOnNewDocument":
-          return identifier === undefined
-            ? []
-            : [{ method: "Page.removeScriptToEvaluateOnNewDocument", params: { identifier } }];
-        case "Runtime.addBinding":
-          return [{ method: "Runtime.removeBinding", params: { name: params.name } }];
-        case "Fetch.enable":
-          return [{ method: "Fetch.disable", params: {} }];
-        default:
-          return [];
+  purge(domains: readonly string[]): { method: string; params: JsonObject }[] {
+    const undo: { method: string; params: JsonObject }[] = [];
+    for (const { method, params, identifier } of this.commands) {
+      if (identifier !== undefined) {
+        undo.push({ method: "Page.removeScriptToEvaluateOnNewDocument", params: { identifier } });
+      } else if (method === "Runtime.addBinding") {
+        undo.push({ method: "Runtime.removeBinding", params: { name: params.name } });
       }
-    });
+    }
     this.commands = [];
     this.bytes = 0;
-    this.watching = false;
+    // Last, because it lets paused requests go on.
+    if (this.interception.isActive(domains)) {
+      undo.push({ method: "Fetch.disable", params: {} });
+    }
+    this.interception.guarded = false;
+    this.interception.agent = undefined;
     return undo;
   }
 
   record(method: string, params: JsonObject, result: JsonObject | undefined): void {
-    if (method === "Network.disable" && this.watching) {
-      return;
-    }
     if (method.endsWith(".disable")) {
       const domain = method.slice(0, -"disable".length);
       this.drop((entry) => entry.method === `${domain}enable`);
@@ -246,6 +323,7 @@ export class DebuggerSupervisor {
   private readonly listener: SupervisorListener;
   private readonly now: () => number;
   private readonly attachments = new Map<number, Attachment>();
+  private protectedDomains: readonly string[] = [];
 
   constructor(api: ChromeApi, listener: SupervisorListener, now: () => number = Date.now) {
     this.api = api;
@@ -313,6 +391,37 @@ export class DebuggerSupervisor {
     await this.detachQuietly(tabId);
   }
 
+  /** Replace the hosts whose documents wait for the extension. */
+  protect(domains: readonly string[]): void {
+    if (domains.join() === this.protectedDomains.join()) {
+      return;
+    }
+    this.protectedDomains = domains;
+    for (const [tabId, attachment] of this.attachments) {
+      if (attachment.attached) {
+        this.intercept({ tabId }, attachment.journal);
+        for (const [sessionId, journal] of attachment.children) {
+          this.intercept({ tabId, sessionId }, journal);
+        }
+      }
+    }
+  }
+
+  /** Whether the agent, and not only the guard, paused this request. */
+  wantsRequest(tabId: number, sessionId: string | undefined, params: JsonObject): boolean {
+    const attachment = this.attachments.get(tabId);
+    const journal =
+      sessionId === undefined ? attachment?.journal : attachment?.children.get(sessionId);
+    return journal?.interception.wants(params) === true;
+  }
+
+  private intercept(target: Debuggee, journal: SetupJournal): void {
+    if (journal.interception.guarded) {
+      const { method, params } = journal.interception.command(this.protectedDomains);
+      this.post(target, method, params);
+    }
+  }
+
   /**
    * The tab is about to show a page that the agent must not touch. Everything is sent in the
    * current tick, because the page can commit before any answer arrives. Detaching alone already
@@ -354,7 +463,7 @@ export class DebuggerSupervisor {
     journal: SetupJournal,
     scriptIds: ReadonlyMap<string, string> = new Map(),
   ): void {
-    for (const { method, params } of journal.purge()) {
+    for (const { method, params } of journal.purge(this.protectedDomains)) {
       const replayed = scriptIds.get(String(params.identifier));
       this.post(target, method, replayed === undefined ? params : { identifier: replayed });
     }
@@ -439,6 +548,10 @@ export class DebuggerSupervisor {
   }
 
   private async replay(tabId: number, attachment: Attachment): Promise<void> {
+    // First, so no replayed script can meet a protected page.
+    if (attachment.journal.interception.isActive(this.protectedDomains)) {
+      this.intercept({ tabId }, attachment.journal);
+    }
     for (const { method, params, identifier } of attachment.journal.entries) {
       // The tab may be isolated or released while a previous command is running.
       if (this.attachments.get(tabId) !== attachment) {
@@ -465,12 +578,19 @@ export class DebuggerSupervisor {
       cdpSessionId === undefined
         ? attachment.journal
         : childJournal(attachment.children, cdpSessionId);
-    // Network events announce redirects, which `webNavigation` reports only after they committed.
-    if (method === "Network.disable" && journal.watched) {
-      return {};
+    const { interception } = journal;
+    if (GUARDED.has(method) && !interception.guarded) {
+      interception.guarded = true;
+      if (method !== "Fetch.enable" && this.protectedDomains.length > 0) {
+        this.intercept(target, journal);
+      }
     }
-    if (PERSISTENT.has(method) && !journal.watched) {
-      this.post(target, "Network.enable", journal.watch());
+    if (method === "Fetch.enable" || method === "Fetch.disable") {
+      return this.setInterception(
+        target,
+        interception,
+        method === "Fetch.enable" ? params : undefined,
+      );
     }
     const identifier = cdpSessionId === undefined ? params.identifier : undefined;
     const replayed =
@@ -484,6 +604,24 @@ export class DebuggerSupervisor {
     }
     journal.record(method, params, result);
     return result ?? {};
+  }
+
+  private async setInterception(
+    target: Debuggee,
+    interception: Interception,
+    agent: JsonObject | undefined,
+  ): Promise<JsonObject> {
+    const previous = interception.agent;
+    interception.agent = agent;
+    const { method, params } = interception.command(this.protectedDomains);
+    try {
+      return (await this.api.debugger.sendCommand(target, method, params)) ?? {};
+    } catch (error) {
+      if (interception.agent === agent) {
+        interception.agent = previous;
+      }
+      throw new ExtensionError("cdp_error", describeError(error));
+    }
   }
 
   private async stripForeignFrames(tabId: number): Promise<void> {

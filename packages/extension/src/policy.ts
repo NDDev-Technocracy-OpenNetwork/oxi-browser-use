@@ -150,9 +150,10 @@ function isIpAddress(host: string): boolean {
 
 /** Registrable domain, or a longer common part when the registry is unknown. */
 function siteOf(host: string): string {
-  const labels = host.replace(/\.+$/, "").split(".");
+  const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+  const labels = normalized.split(".");
   const suffix = isPublicSuffix(labels.slice(-2).join(".")) ? 3 : 2;
-  return isIpAddress(host) ? host : labels.slice(-suffix).join(".");
+  return isIpAddress(normalized) ? normalized : labels.slice(-suffix).join(".");
 }
 
 /**

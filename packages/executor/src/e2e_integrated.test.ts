@@ -38,14 +38,24 @@ function page(title: string, body: string): Response {
   );
 }
 
-/** `beacons` lists the addresses of the pages that ran the init script of the isolation test. */
-function startFixtures(): { url: string; beacons: string[]; stop(): Promise<void> } {
+interface Fixtures {
+  readonly url: string;
+  /** Addresses of the pages that ran the init script of the isolation test. */
+  readonly beacons: string[];
+  /** Pages served under the protected name of this server. */
+  readonly protectedLoads: { count: number };
+  stop(): Promise<void>;
+}
+
+function startFixtures(): Fixtures {
   const beacons: string[] = [];
+  const protectedLoads = { count: 0 };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      const { pathname, searchParams, port } = new URL(request.url);
+      const { pathname, searchParams, port, hostname } = new URL(request.url);
+      protectedLoads.count += hostname === "localhost" && pathname === "/app" ? 1 : 0;
       if (pathname === "/beacon") {
         beacons.push(searchParams.get("from") ?? "");
         return new Response(null, { status: 204 });
@@ -64,7 +74,12 @@ function startFixtures(): { url: string; beacons: string[]; stop(): Promise<void
       );
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, beacons, stop: () => server.stop(true) };
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    beacons,
+    protectedLoads,
+    stop: () => server.stop(true),
+  };
 }
 
 describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandboxed Chrome", () => {
@@ -237,6 +252,8 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     }, beacon);
     const elsewhere = fixtures.url.replace("127.0.0.1", "localhost");
 
+    const fromProtected = (): string[] =>
+      fixtures.beacons.filter((from) => new URL(from).hostname === "localhost");
     const [tabId] = await stack.ownedTabs(session);
 
     // The destination of the second one is known only after the server answered.
@@ -252,6 +269,8 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       expect(await stack.ownedTabs(session)).toEqual([tabId ?? 0]);
       const live = (await chrome.tabs()).find(({ id }) => id === tabId);
       expect(live?.url).toBe("about:blank");
+      await Bun.sleep(200);
+      expect(fromProtected()).toEqual([]);
     }
 
     // The returned tab is a working page again.
@@ -259,14 +278,35 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     await agent.goto(`${fixtures.url}/app`);
     expect(await agent.title()).toBe("Agent app");
     // A protected frame of another site does not disturb the page around it.
-    await agent.evaluate((url) => {
-      const frame = document.createElement("iframe");
-      frame.src = url;
-      document.body.append(frame);
-    }, `${elsewhere}/app`);
+    const addFrame = (url: string): Promise<void> =>
+      agent.evaluate((address) => {
+        const frame = document.createElement("iframe");
+        frame.src = address;
+        document.body.append(frame);
+      }, url);
+    const loads = (): number => fixtures.protectedLoads.count;
+    let before = loads();
+    await addFrame(`${elsewhere}/app`);
+    await waitFor("protected frame", () => (loads() > before ? true : undefined));
+
+    // An ordinary frame runs the script, but not any more once it goes to a protected page.
+    const widget = `${fixtures.url.replace("127.0.0.1", "widget.example")}/app`;
+    await addFrame(widget);
+    await waitFor("script in frame", () => (fixtures.beacons.includes(widget) ? true : undefined));
+    const frame = agent.frames().find((candidate) => candidate.url() === widget);
+    before = loads();
+    await frame?.evaluate(`location.href = "${elsewhere}/app"`).catch(() => undefined);
+    await waitFor("protected frame", () => (loads() > before ? true : undefined));
     await Bun.sleep(500);
     expect(await agent.title()).toBe("Agent app");
-    expect(fixtures.beacons.filter((from) => from.includes("localhost"))).toEqual([]);
+    expect(fromProtected()).toEqual([]);
+
+    // Interception by the agent works, and a page that it does not concern is left alone.
+    await agent.route("**/mocked", (route) => route.fulfill({ body: "mocked" }));
+    expect(await agent.evaluate("fetch('/mocked').then((answer) => answer.text())")).toBe("mocked");
+    await agent.unroute("**/mocked");
+    await agent.goto(`${fixtures.url}/app?about=localhost`);
+    expect(await agent.title()).toBe("Agent app");
 
     const cdp = await context.newCDPSession(agent);
     const cookie = { name: "agent", value: "1" };

@@ -149,6 +149,8 @@ export class ExtensionController {
   private readonly children = new Map<string, ChildTarget>();
   /** Host of each frame as last committed, by tab and by the frame ID of `webNavigation`. */
   private readonly frameHosts = new Map<number, Map<number, string>>();
+  /** CDP frame IDs that show or load a protected page, by tab. */
+  private readonly hiddenFrames = new Map<number, Set<string>>();
   /** Agent tabs on their way from a protected page to a blank one. The host sees them as closed. */
   private readonly isolated = new Set<number>();
   /** Tabs whose debugging the owner stopped, or that could not be restored. */
@@ -407,7 +409,7 @@ export class ExtensionController {
     }
     const before = this.settings.telemetryMode;
     this.settings = overlaySettings(this.owner, this.managed, this.hostPolicy);
-    this.isolateHidden();
+    this.protectPages();
     if (!this.settings.allowed) {
       await this.stop(this.settings.consented ? "paused" : "consent_required");
       await this.call(this.api.alarms.clear(RECONNECT_ALARM));
@@ -612,7 +614,7 @@ export class ExtensionController {
     this.hostPolicy = policy;
     // Applied before the next message, so no command can slip past a newly protected domain.
     this.settings = overlaySettings(this.owner, this.managed, policy);
-    this.isolateHidden();
+    this.protectPages();
     this.setState(policy.enabled ? "ready" : "host_disabled");
     if (!policy.enabled) {
       this.supervisor.detachAll().catch(logFailure);
@@ -859,7 +861,7 @@ export class ExtensionController {
     if (navigation !== undefined && this.navigationAnnounced(source, tabId, navigation)) {
       return;
     }
-    if (this.passHiddenRequest(source, method, params)) {
+    if (this.passRequest(source, method, params)) {
       return;
     }
     if (method === "Target.attachedToTarget" && !this.childAttached(source, params)) {
@@ -894,7 +896,10 @@ export class ExtensionController {
       return false;
     }
     const url = String(targetInfo.url ?? "");
-    const hidden = this.isHidden(url);
+    // A frame can attach before its URL is known. Its target has the ID of the frame.
+    const hidden =
+      this.isHidden(url) ||
+      this.hiddenFrames.get(parent.tabId)?.has(String(targetInfo.targetId)) === true;
     this.children.set(sessionId, {
       tabId: parent.tabId,
       targetId: String(targetInfo.targetId),
@@ -906,6 +911,11 @@ export class ExtensionController {
       this.supervisor.isolateChild(parent.tabId, sessionId, parent.sessionId);
     }
     return !hidden;
+  }
+
+  private markHidden(tabId: number, frameId: string): void {
+    const frames = this.hiddenFrames.get(tabId) ?? new Set<string>();
+    this.hiddenFrames.set(tabId, frames.add(frameId));
   }
 
   /** End access to a child target that the agent already knows, and to everything below it. */
@@ -920,6 +930,8 @@ export class ExtensionController {
       }
     }
     const { tabId, targetId, parentId } = child;
+    // Chrome attaches the frame again right away, still under the URL that it is leaving.
+    this.markHidden(tabId, targetId);
     this.supervisor.isolateChild(tabId, sessionId, parentId);
     const owner = this.sessionOf(tabId);
     if (owner !== undefined) {
@@ -954,6 +966,7 @@ export class ExtensionController {
     }
     if (frameId === 0) {
       this.frameHosts.delete(tabId);
+      this.hiddenFrames.delete(tabId);
       if (this.pageUrls.has(tabId)) {
         this.pageUrls.set(tabId, url);
       }
@@ -988,8 +1001,10 @@ export class ExtensionController {
       }
     }
     if (!this.isHidden(url)) {
+      this.hiddenFrames.get(tabId)?.delete(String(frameId));
       return false;
     }
+    this.markHidden(tabId, String(frameId));
     // A subframe that commits inside a target shares its process, and with it every script.
     if (!isRoot && !committed) {
       this.hideSubframe(tabId, url, "");
@@ -1022,15 +1037,19 @@ export class ExtensionController {
     }
   }
 
-  /** The agent must not answer or alter requests to a protected page, so they continue as they are. */
-  private passHiddenRequest(source: Debuggee, method: string, params: JsonObject): boolean {
+  /**
+   * Let requests go on that the agent must not answer or alter: those to a protected page, and
+   * those that only the guard for protected pages paused.
+   */
+  private passRequest(source: Debuggee, method: string, params: JsonObject): boolean {
     const { request, requestId } = params;
     const isAuth = method === "Fetch.authRequired";
-    if (
-      (!isAuth && method !== "Fetch.requestPaused") ||
-      !isObject(request) ||
-      !this.isHidden(String(request.url))
-    ) {
+    if ((!isAuth && method !== "Fetch.requestPaused") || !isObject(request)) {
+      return false;
+    }
+    const isAgents =
+      isAuth || this.supervisor.wantsRequest(source.tabId ?? -1, source.sessionId, params);
+    if (isAgents && !this.isHidden(String(request.url))) {
       return false;
     }
     const answer = isAuth
@@ -1044,7 +1063,8 @@ export class ExtensionController {
   }
 
   /** Tabs may already show a page that has just become protected. */
-  private isolateHidden(): void {
+  private protectPages(): void {
+    this.supervisor.protect(this.settings.protectedDomains);
     for (const [tabId, url] of this.pageUrls) {
       this.isolateIfHidden(tabId, url);
     }
@@ -1202,6 +1222,7 @@ export class ExtensionController {
     this.stopped.delete(tabId);
     this.isolated.delete(tabId);
     this.frameHosts.delete(tabId);
+    this.hiddenFrames.delete(tabId);
     this.forgetChildren(tabId);
   }
 

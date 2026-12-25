@@ -164,6 +164,7 @@ export class GroupRegistry {
       this.review = listOf(session[REVIEW_KEY], isReview);
       this.sessions.clear();
       for (const group of listOf(session[SESSION_KEY], isSessionGroup)) {
+        group.closing = group.closing === true;
         group.tabs = await this.liveTabs(group);
         this.sessions.set(group.sessionId, group);
       }
