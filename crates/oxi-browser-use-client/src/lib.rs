@@ -1,24 +1,42 @@
 //! Pure async Rust client SDK for `oxi-browser-use`.
 //!
-//! Embedders (including fleet CLIs such as `nddev`) depend on this crate to drive
-//! local daemons or SSH-tunneled routers without installing global tracing subscribers
-//! or coupling to host configuration files.
+//! Embedders and standalone hosts depend on this crate to drive local daemons,
+//! cross-device hub routers, or optional stdio MCP adapters without installing
+//! global tracing subscribers or coupling to host configuration files.
 
+#![forbid(unsafe_code)]
+
+pub mod mcp;
+pub mod router;
+
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
-use oxi_browser_use_contract::{MAX_SESSIONS_PER_PROFILE, Refusal, Reply, Request};
-use oxi_browser_use_transport::{
-    CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, ValidatedSocketPath,
-    read_json_line, write_json_line,
+use oxi_browser_use_contract::{
+    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, Refusal, Reply, Request, TargetRef,
+    TargetStatus, TaskIdentity, TelemetryMode,
 };
+use oxi_browser_use_transport::{
+    CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, RemoteTransport, TransportError,
+    ValidatedSocketPath, read_json_line, write_json_line,
+};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::BufReader;
 use tokio::sync::Semaphore;
 
 /// Default control-plane RPC deadline.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum byte length permitted for bounded string fields inside [`TelemetryEvent`].
+pub const MAX_TELEMETRY_LABEL_BYTES: usize = 64;
+
+/// Boxed future returned by dyn-compatible [`OxiBrowserUse`] async methods.
+pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Client SDK errors.
 #[derive(Debug, Error)]
@@ -35,14 +53,314 @@ pub enum ClientError {
     /// Client concurrency gate was closed.
     #[error("client concurrency limiter closed")]
     Closed,
+    /// Peer replied with a variant that did not match the issued request.
+    #[error("unexpected reply variant from peer: {0}")]
+    UnexpectedReply(&'static str),
+}
+
+/// Structured status response returned by [`OxiBrowserUse::status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusResponse {
+    /// Wire protocol version reported by the responding daemon or router.
+    pub protocol_version: u32,
+    /// Live and offline target statuses visible to the caller.
+    pub targets: Vec<TargetStatus>,
+}
+
+/// Handle returned when a new isolated browser tab-group session is opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenedSession {
+    /// Unique session identifier.
+    pub session_id: String,
+    /// SHA-256 hex digest proving session ownership on close or recovery.
+    pub recovery_digest: String,
+}
+
+/// Summary returned when active sessions are revoked on a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeReport {
+    /// Number of active sessions drained by the revocation.
+    pub drained_sessions: usize,
+}
+
+/// Outcome classification carried by [`TelemetryEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryOutcome {
+    /// Operation succeeded.
+    Ok,
+    /// Operation was rejected fail-closed with a contract [`Refusal`].
+    Refused,
+    /// Operation failed due to transport, timeout, or protocol error.
+    Error,
+}
+
+/// Bounded, metadata-only operational event delivered to [`TelemetryObserver`].
+///
+/// Structurally omits URLs, DOM/HTML payloads, cookies, credentials, session labels,
+/// recovery digests, task tokens, profile names, prompts, and any other PII.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryEvent {
+    /// Bounded static operational event name (e.g. `open_session`, `list_targets`).
+    pub event_name: String,
+    /// Logical target device identifier, when the operation targets a single device.
+    pub device_id: Option<String>,
+    /// Chromium-family browser channel, when the operation targets a specific browser.
+    pub browser_channel: Option<BrowserChannel>,
+    /// Bounded operational outcome (`ok`, `refused`, `error`).
+    pub outcome: TelemetryOutcome,
+    /// Stable snake-case refusal code when `outcome` is [`TelemetryOutcome::Refused`].
+    pub refusal_code: Option<String>,
+    /// Operation duration in milliseconds.
+    pub duration_ms: u64,
+    /// Tab count associated with the operation (for example closed or surviving tabs).
+    pub tab_count: Option<usize>,
+    /// Active or drained session count associated with the operation.
+    pub session_count: Option<usize>,
+}
+
+impl TelemetryEvent {
+    /// Construct a bounded metadata-only [`TelemetryEvent`] clamping labels to
+    /// [`MAX_TELEMETRY_LABEL_BYTES`] on UTF-8 character boundaries.
+    #[must_use]
+    pub fn new(event_name: &str, outcome: TelemetryOutcome, duration_ms: u64) -> Self {
+        Self {
+            event_name: clamp_label(event_name),
+            device_id: None,
+            browser_channel: None,
+            outcome,
+            refusal_code: None,
+            duration_ms,
+            tab_count: None,
+            session_count: None,
+        }
+    }
+
+    /// Attach a bounded target device identifier.
+    #[must_use]
+    pub fn with_device_id(mut self, device_id: Option<&str>) -> Self {
+        self.device_id = device_id.map(clamp_label);
+        self
+    }
+
+    /// Attach a target Chromium-family browser channel.
+    #[must_use]
+    pub const fn with_browser_channel(mut self, browser_channel: Option<BrowserChannel>) -> Self {
+        self.browser_channel = browser_channel;
+        self
+    }
+
+    /// Attach a bounded stable refusal code.
+    #[must_use]
+    pub fn with_refusal_code(mut self, refusal_code: Option<&str>) -> Self {
+        self.refusal_code = refusal_code.map(clamp_label);
+        self
+    }
+
+    /// Attach a tab count observed during the operation.
+    #[must_use]
+    pub const fn with_tab_count(mut self, tab_count: Option<usize>) -> Self {
+        self.tab_count = tab_count;
+        self
+    }
+
+    /// Attach an active or drained session count observed during the operation.
+    #[must_use]
+    pub const fn with_session_count(mut self, session_count: Option<usize>) -> Self {
+        self.session_count = session_count;
+        self
+    }
+}
+
+/// Pluggable metadata-only observer hook for operational counters and traces.
+///
+/// Embedders implement this trait to bridge bounded operational events to OTLP
+/// or metrics sinks without adding telemetry dependencies to `oxi-browser-use-client`.
+pub trait TelemetryObserver: Send + Sync {
+    /// Record a single bounded metadata-only operational event.
+    fn record(&self, event: TelemetryEvent);
+}
+
+/// Default zero-cost no-op telemetry observer.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTelemetryObserver;
+
+impl TelemetryObserver for NoopTelemetryObserver {
+    fn record(&self, _event: TelemetryEvent) {}
+}
+
+impl<T> TelemetryObserver for Arc<T>
+where
+    T: TelemetryObserver + ?Sized,
+{
+    fn record(&self, event: TelemetryEvent) {
+        (**self).record(event);
+    }
+}
+
+/// Map a contract [`Refusal`] to its stable snake-case telemetry refusal code.
+#[must_use]
+pub const fn refusal_code(refusal: &Refusal) -> &'static str {
+    match refusal {
+        Refusal::DeviceSleeping { .. } => "device_sleeping",
+        Refusal::UnauthorizedCaller { .. } => "unauthorized_caller",
+        Refusal::BrowserUnavailable { .. } => "browser_unavailable",
+        Refusal::ProtectedDomain => "protected_domain",
+        Refusal::CookiePolicyBlocked { .. } => "cookie_policy_blocked",
+        Refusal::CleanupUnconfirmed { .. } => "cleanup_unconfirmed",
+        Refusal::OwnerReviewRequired { .. } => "owner_review_required",
+        Refusal::PolicyUnreadable { .. } => "policy_unreadable",
+        Refusal::HandoffInProgress => "handoff_in_progress",
+        Refusal::InvalidConfiguration { .. } => "invalid_configuration",
+        Refusal::Timeout { .. } => "timeout",
+    }
+}
+
+/// Pure async client SDK interface implemented by [`LocalClient`], [`RemoteClient`],
+/// and [`router::HubRouter`].
+pub trait OxiBrowserUse: Send + Sync {
+    /// Query daemon or router health and live/offline target statuses.
+    fn status<'a>(
+        &'a self,
+        target: Option<TargetRef>,
+    ) -> ClientFuture<'a, Result<StatusResponse, ClientError>>;
+
+    /// List known targets across local or fleet scope.
+    fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>>;
+
+    /// Open a new isolated agent tab-group session on an explicit target.
+    fn open_session<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+    ) -> ClientFuture<'a, Result<OpenedSession, ClientError>>;
+
+    /// Close an active session and verify live tab removal.
+    fn close_session<'a>(
+        &'a self,
+        target: TargetRef,
+        session_id: String,
+        recovery_digest: String,
+        keep_tabs: bool,
+    ) -> ClientFuture<'a, Result<CleanupReport, ClientError>>;
+
+    /// Immediately revoke active agent sessions on a target device/profile.
+    fn revoke<'a>(
+        &'a self,
+        target: TargetRef,
+        reason: String,
+    ) -> ClientFuture<'a, Result<RevokeReport, ClientError>>;
+}
+
+impl<T> OxiBrowserUse for Arc<T>
+where
+    T: OxiBrowserUse + ?Sized,
+{
+    fn status<'a>(
+        &'a self,
+        target: Option<TargetRef>,
+    ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+        (**self).status(target)
+    }
+
+    fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+        (**self).list_targets()
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+    ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+        (**self).open_session(target, caller, session_label)
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        target: TargetRef,
+        session_id: String,
+        recovery_digest: String,
+        keep_tabs: bool,
+    ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+        (**self).close_session(target, session_id, recovery_digest, keep_tabs)
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        target: TargetRef,
+        reason: String,
+    ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+        (**self).revoke(target, reason)
+    }
+}
+
+impl<T> OxiBrowserUse for Box<T>
+where
+    T: OxiBrowserUse + ?Sized,
+{
+    fn status<'a>(
+        &'a self,
+        target: Option<TargetRef>,
+    ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+        (**self).status(target)
+    }
+
+    fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+        (**self).list_targets()
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+    ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+        (**self).open_session(target, caller, session_label)
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        target: TargetRef,
+        session_id: String,
+        recovery_digest: String,
+        keep_tabs: bool,
+    ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+        (**self).close_session(target, session_id, recovery_digest, keep_tabs)
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        target: TargetRef,
+        reason: String,
+    ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+        (**self).revoke(target, reason)
+    }
 }
 
 /// Configuration for a local Unix-socket `oxi-browser-use` client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalClient {
     socket: ValidatedSocketPath,
     timeout: Duration,
     permits: Arc<Semaphore>,
+    telemetry: Arc<dyn TelemetryObserver>,
+    telemetry_mode: Arc<AtomicU8>,
+}
+
+impl std::fmt::Debug for LocalClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalClient")
+            .field("socket", &self.socket)
+            .field("timeout", &self.timeout)
+            .field("telemetry_mode", &self.telemetry_mode())
+            .finish()
+    }
 }
 
 impl LocalClient {
@@ -53,6 +371,10 @@ impl LocalClient {
             socket,
             timeout: DEFAULT_CONTROL_TIMEOUT,
             permits: Arc::new(Semaphore::new(MAX_SESSIONS_PER_PROFILE)),
+            telemetry: Arc::new(NoopTelemetryObserver),
+            telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
+                TelemetryMode::Standard,
+            ))),
         })
     }
 
@@ -61,6 +383,39 @@ impl LocalClient {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Override the bounded concurrent RPC limit (clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.permits = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        self
+    }
+
+    /// Attach a pluggable metadata-only [`TelemetryObserver`].
+    #[must_use]
+    pub fn with_telemetry_observer(mut self, observer: Arc<dyn TelemetryObserver>) -> Self {
+        self.telemetry = observer;
+        self
+    }
+
+    /// Configure the active [`TelemetryMode`] (`Off` suppresses all observer callbacks).
+    #[must_use]
+    pub fn with_telemetry_mode(self, mode: TelemetryMode) -> Self {
+        self.set_telemetry_mode(mode);
+        self
+    }
+
+    /// Atomically update the active [`TelemetryMode`].
+    pub fn set_telemetry_mode(&self, mode: TelemetryMode) {
+        self.telemetry_mode
+            .store(encode_telemetry_mode(mode), Ordering::Release);
+    }
+
+    /// Read the active [`TelemetryMode`].
+    #[must_use]
+    pub fn telemetry_mode(&self) -> TelemetryMode {
+        decode_telemetry_mode(self.telemetry_mode.load(Ordering::Acquire))
     }
 
     /// Return the validated socket path targeted by this client.
@@ -98,19 +453,557 @@ impl LocalClient {
             .await
             .map_err(|_| ClientError::Timeout)?
     }
+
+    async fn send_platform(&self, request: &Request) -> Result<Reply, ClientError> {
+        #[cfg(unix)]
+        {
+            self.send(request).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            Err(ClientError::Transport(TransportError::TunnelUnreachable {
+                device: "local".to_owned(),
+                detail: "AF_UNIX client transport is unavailable on this platform".to_owned(),
+            }))
+        }
+    }
+
+    fn emit_telemetry(&self, event: TelemetryEvent) {
+        if self.telemetry_mode() != TelemetryMode::Off {
+            self.telemetry.record(event);
+        }
+    }
+}
+
+impl OxiBrowserUse for LocalClient {
+    fn status<'a>(
+        &'a self,
+        target: Option<TargetRef>,
+    ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.as_ref().map(|t| t.device.clone());
+            let channel = target.as_ref().map(|t| t.browser);
+            let res = decode_status_reply(self.send_platform(&Request::Status { target }).await);
+            let session_count = res
+                .as_ref()
+                .ok()
+                .map(|r| r.targets.iter().map(|t| t.active_sessions).sum());
+            self.emit_telemetry(build_outcome_event(
+                "status",
+                device_id.as_deref(),
+                channel,
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+
+    fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let res = decode_status_reply(self.send_platform(&Request::ListTargets).await)
+                .map(|resp| resp.targets);
+            let session_count = res
+                .as_ref()
+                .ok()
+                .map(|targets| targets.iter().map(|t| t.active_sessions).sum());
+            self.emit_telemetry(build_outcome_event(
+                "list_targets",
+                None,
+                None,
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+    ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::OpenSession {
+                target,
+                caller,
+                session_label,
+            };
+            let res = decode_open_reply(self.send_platform(&req).await);
+            let session_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "open_session",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        target: TargetRef,
+        session_id: String,
+        recovery_digest: String,
+        keep_tabs: bool,
+    ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::CloseSession {
+                target,
+                session_id,
+                recovery_digest,
+                keep_tabs,
+            };
+            let res = decode_close_reply(self.send_platform(&req).await);
+            let tab_count = match &res {
+                Ok(report) => Some(report.closed_tabs),
+                Err(ClientError::Refused(Refusal::CleanupUnconfirmed { surviving_tabs })) => {
+                    Some(*surviving_tabs)
+                }
+                Err(_) => None,
+            };
+            self.emit_telemetry(build_outcome_event(
+                "close_session",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                None,
+            ));
+            res
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        target: TargetRef,
+        reason: String,
+    ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::Revoke { target, reason };
+            let res = decode_revoke_reply(self.send_platform(&req).await);
+            let session_count = res.as_ref().ok().map(|r| r.drained_sessions);
+            self.emit_telemetry(build_outcome_event(
+                "revoke",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+}
+
+/// Pure async client backed by any pluggable [`RemoteTransport`] (local Unix,
+/// forwarded Unix, or OpenSSH stdio tunnel).
+#[derive(Clone)]
+pub struct RemoteClient {
+    transport: Arc<dyn RemoteTransport>,
+    timeout: Duration,
+    permits: Arc<Semaphore>,
+    telemetry: Arc<dyn TelemetryObserver>,
+    telemetry_mode: Arc<AtomicU8>,
+}
+
+impl std::fmt::Debug for RemoteClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteClient")
+            .field("transport_kind", &self.transport.kind())
+            .field("timeout", &self.timeout)
+            .field("telemetry_mode", &self.telemetry_mode())
+            .finish()
+    }
+}
+
+impl RemoteClient {
+    /// Wrap any [`RemoteTransport`] implementation with bounded concurrency, deadlines,
+    /// and optional metadata-only telemetry observation.
+    #[must_use]
+    pub fn new(transport: Arc<dyn RemoteTransport>) -> Self {
+        Self {
+            transport,
+            timeout: DEFAULT_CONTROL_TIMEOUT,
+            permits: Arc::new(Semaphore::new(MAX_SESSIONS_PER_PROFILE)),
+            telemetry: Arc::new(NoopTelemetryObserver),
+            telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
+                TelemetryMode::Standard,
+            ))),
+        }
+    }
+
+    /// Override the per-request RPC deadline.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Override the bounded concurrent RPC limit (clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.permits = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        self
+    }
+
+    /// Attach a pluggable metadata-only [`TelemetryObserver`].
+    #[must_use]
+    pub fn with_telemetry_observer(mut self, observer: Arc<dyn TelemetryObserver>) -> Self {
+        self.telemetry = observer;
+        self
+    }
+
+    /// Configure the active [`TelemetryMode`].
+    #[must_use]
+    pub fn with_telemetry_mode(self, mode: TelemetryMode) -> Self {
+        self.set_telemetry_mode(mode);
+        self
+    }
+
+    /// Atomically update the active [`TelemetryMode`].
+    pub fn set_telemetry_mode(&self, mode: TelemetryMode) {
+        self.telemetry_mode
+            .store(encode_telemetry_mode(mode), Ordering::Release);
+    }
+
+    /// Read the active [`TelemetryMode`].
+    #[must_use]
+    pub fn telemetry_mode(&self) -> TelemetryMode {
+        decode_telemetry_mode(self.telemetry_mode.load(Ordering::Acquire))
+    }
+
+    /// Send a raw framed [`Request`] over the underlying [`RemoteTransport`].
+    pub async fn send(&self, request: &Request) -> Result<Reply, ClientError> {
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ClientError::Closed)?;
+
+        let reply = tokio::time::timeout(self.timeout, self.transport.send(request))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+        if let Reply::Refused(refusal) = reply {
+            return Err(ClientError::Refused(refusal));
+        }
+        Ok(reply)
+    }
+
+    fn emit_telemetry(&self, event: TelemetryEvent) {
+        if self.telemetry_mode() != TelemetryMode::Off {
+            self.telemetry.record(event);
+        }
+    }
+}
+
+impl OxiBrowserUse for RemoteClient {
+    fn status<'a>(
+        &'a self,
+        target: Option<TargetRef>,
+    ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.as_ref().map(|t| t.device.clone());
+            let channel = target.as_ref().map(|t| t.browser);
+            let res = decode_status_reply(self.send(&Request::Status { target }).await);
+            let session_count = res
+                .as_ref()
+                .ok()
+                .map(|r| r.targets.iter().map(|t| t.active_sessions).sum());
+            self.emit_telemetry(build_outcome_event(
+                "status",
+                device_id.as_deref(),
+                channel,
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+
+    fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let res = decode_status_reply(self.send(&Request::ListTargets).await)
+                .map(|resp| resp.targets);
+            let session_count = res
+                .as_ref()
+                .ok()
+                .map(|targets| targets.iter().map(|t| t.active_sessions).sum());
+            self.emit_telemetry(build_outcome_event(
+                "list_targets",
+                None,
+                None,
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+    ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::OpenSession {
+                target,
+                caller,
+                session_label,
+            };
+            let res = decode_open_reply(self.send(&req).await);
+            let session_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "open_session",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        target: TargetRef,
+        session_id: String,
+        recovery_digest: String,
+        keep_tabs: bool,
+    ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::CloseSession {
+                target,
+                session_id,
+                recovery_digest,
+                keep_tabs,
+            };
+            let res = decode_close_reply(self.send(&req).await);
+            let tab_count = match &res {
+                Ok(report) => Some(report.closed_tabs),
+                Err(ClientError::Refused(Refusal::CleanupUnconfirmed { surviving_tabs })) => {
+                    Some(*surviving_tabs)
+                }
+                Err(_) => None,
+            };
+            self.emit_telemetry(build_outcome_event(
+                "close_session",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                None,
+            ));
+            res
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        target: TargetRef,
+        reason: String,
+    ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::Revoke { target, reason };
+            let res = decode_revoke_reply(self.send(&req).await);
+            let session_count = res.as_ref().ok().map(|r| r.drained_sessions);
+            self.emit_telemetry(build_outcome_event(
+                "revoke",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                session_count,
+            ));
+            res
+        })
+    }
+}
+
+pub(crate) fn encode_telemetry_mode(mode: TelemetryMode) -> u8 {
+    match mode {
+        TelemetryMode::Off => 0,
+        TelemetryMode::Standard => 1,
+        TelemetryMode::Full => 2,
+    }
+}
+
+pub(crate) fn decode_telemetry_mode(raw: u8) -> TelemetryMode {
+    match raw {
+        0 => TelemetryMode::Off,
+        2 => TelemetryMode::Full,
+        _ => TelemetryMode::Standard,
+    }
+}
+
+pub(crate) fn duration_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn clamp_label(raw: &str) -> String {
+    if raw.len() <= MAX_TELEMETRY_LABEL_BYTES {
+        return raw.to_owned();
+    }
+    let mut end = MAX_TELEMETRY_LABEL_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_owned()
+}
+
+pub(crate) fn build_outcome_event<T>(
+    event_name: &str,
+    device_id: Option<&str>,
+    browser_channel: Option<BrowserChannel>,
+    result: &Result<T, ClientError>,
+    started: Instant,
+    tab_count: Option<usize>,
+    session_count: Option<usize>,
+) -> TelemetryEvent {
+    let (outcome, code) = match result {
+        Ok(_) => (TelemetryOutcome::Ok, None),
+        Err(ClientError::Refused(refusal)) => {
+            (TelemetryOutcome::Refused, Some(refusal_code(refusal)))
+        }
+        Err(_) => (TelemetryOutcome::Error, None),
+    };
+    TelemetryEvent::new(event_name, outcome, duration_ms(started))
+        .with_device_id(device_id)
+        .with_browser_channel(browser_channel)
+        .with_refusal_code(code)
+        .with_tab_count(tab_count)
+        .with_session_count(session_count)
+}
+
+pub(crate) fn decode_status_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<StatusResponse, ClientError> {
+    match reply? {
+        Reply::Status {
+            protocol_version,
+            targets,
+        } => Ok(StatusResponse {
+            protocol_version,
+            targets,
+        }),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
+        Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
+        Reply::Revoked { .. } => Err(ClientError::UnexpectedReply("revoked")),
+    }
+}
+
+pub(crate) fn decode_open_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<OpenedSession, ClientError> {
+    match reply? {
+        Reply::SessionOpened {
+            session_id,
+            recovery_digest,
+        } => Ok(OpenedSession {
+            session_id,
+            recovery_digest,
+        }),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
+        Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
+        Reply::Revoked { .. } => Err(ClientError::UnexpectedReply("revoked")),
+    }
+}
+
+pub(crate) fn decode_close_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<CleanupReport, ClientError> {
+    match reply? {
+        Reply::SessionClosed(report) => Ok(report),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
+        Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
+        Reply::Revoked { .. } => Err(ClientError::UnexpectedReply("revoked")),
+    }
+}
+
+pub(crate) fn decode_revoke_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<RevokeReport, ClientError> {
+    match reply? {
+        Reply::Revoked { drained_sessions } => Ok(RevokeReport { drained_sessions }),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
+        Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
+        Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use oxi_browser_use_contract::PROTOCOL_VERSION;
+    use std::sync::Mutex;
     use tokio::net::UnixListener;
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        events: Mutex<Vec<TelemetryEvent>>,
+    }
+
+    impl TelemetryObserver for RecordingObserver {
+        fn record(&self, event: TelemetryEvent) {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(event);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn local_client_roundtrip_over_unix_socket() {
-        let dir = std::env::temp_dir().join(format!("oxi-bu-client-test-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/obu-cl-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let sock = dir.join("control.sock");
+        let sock = dir.join("c.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).expect("bind unix socket");
 
@@ -135,15 +1028,20 @@ mod tests {
             .expect("write reply");
         });
 
-        let client = LocalClient::new(sock.clone()).expect("create client");
-        let reply = client.send(&Request::ListTargets).await.expect("send");
-        assert!(matches!(
-            reply,
-            Reply::Status {
-                protocol_version: PROTOCOL_VERSION,
-                ..
-            }
-        ));
+        let observer = Arc::new(RecordingObserver::default());
+        let client = LocalClient::new(sock.clone())
+            .expect("create client")
+            .with_telemetry_observer(observer.clone());
+        let targets = client.list_targets().await.expect("list targets");
+        assert!(targets.is_empty());
+
+        {
+            let events = observer.events.lock().expect("lock events");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_name, "list_targets");
+            assert_eq!(events[0].outcome, TelemetryOutcome::Ok);
+            assert_eq!(events[0].refusal_code, None);
+        }
 
         server.await.expect("server join");
         let _ = std::fs::remove_file(&sock);

@@ -11,13 +11,12 @@ description = "Memory-safe local AF_UNIX, Native Messaging framing, and remote S
 workspace = true
 
 [dependencies]
+oxi-browser-use-contract = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-
-[dev-dependencies]
-oxi-browser-use-contract = { workspace = true }
+toml = "0.9.8"
 
 [target.'cfg(windows)'.dependencies]
 async-io = { workspace = true }
