@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import type { RoutineConsentGrant } from "./contract.generated.ts";
 import {
+  buildConsentHitTestExpression,
   type ConsentGateProbe,
   evaluateConsentGate,
+  isTabSafePostHandoff,
   type LoginPageProbe,
   NON_SECRET_LOGIN_PROBE_EXPRESSION,
   NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
@@ -35,6 +37,7 @@ function makeProbe(overrides: Partial<LoginPageProbe> = {}): LoginPageProbe {
   return {
     readyState: "complete",
     anyPasswordInputCount: 0,
+    opaqueIframeCount: 0,
     visiblePassword: null,
     visibleUsername: null,
     submitButton: null,
@@ -57,24 +60,33 @@ function consentGrant(overrides: Partial<RoutineConsentGrant> = {}): RoutineCons
 }
 
 describe("login probe security invariants", () => {
-  test("probe expression never reads cookies, storage, raw HTML, or password value", () => {
-    for (const forbidden of [
-      "document.cookie",
-      "localStorage",
-      "sessionStorage",
-      "innerHTML",
-      "outerHTML",
-      "Network.enable",
-      "Fetch.enable",
-      "DOM.enable",
-      "Page.captureScreenshot",
-      "getCookies",
-      "getRequestPostData",
-      "Runtime.getProperties",
-    ]) {
-      expect(NON_SECRET_LOGIN_PROBE_EXPRESSION).not.toContain(forbidden);
+  test("probe and hit-test expressions never read cookies, storage, raw HTML, or password value", () => {
+    const expressions = [
+      NON_SECRET_LOGIN_PROBE_EXPRESSION,
+      NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
+      buildConsentHitTestExpression(100, 200, "Continue"),
+    ];
+    for (const expr of expressions) {
+      for (const forbidden of [
+        "document.cookie",
+        "localStorage",
+        "sessionStorage",
+        "innerHTML",
+        "outerHTML",
+        "Network.enable",
+        "Fetch.enable",
+        "DOM.enable",
+        "Page.captureScreenshot",
+        "getCookies",
+        "getRequestPostData",
+        "Runtime.getProperties",
+      ]) {
+        expect(expr).not.toContain(forbidden);
+      }
     }
     expect(NON_SECRET_LOGIN_PROBE_EXPRESSION).toContain(":-webkit-autofill");
+    expect(NON_SECRET_LOGIN_PROBE_EXPRESSION).toContain("elementFromPoint");
+    expect(buildConsentHitTestExpression(100, 200, "Continue")).toContain("elementFromPoint");
   });
 });
 
@@ -525,6 +537,9 @@ describe("runAuthorizedLogin state machine", () => {
         return {};
       }
       if (method === "Runtime.evaluate") {
+        if (String(params.expression ?? "").includes("oxi-consent-hit-test")) {
+          return { result: { value: { ok: true, reason: "ok", label: "Continue" } } };
+        }
         const lastTarget = chrome.commands.at(-1)?.target.tabId;
         const url = chrome.tabs.get(lastTarget ?? tabId)?.url ?? "";
         if (url.includes("/popup-consent")) {
@@ -658,6 +673,9 @@ describe("runAuthorizedLogin state machine", () => {
         return {};
       }
       if (method === "Runtime.evaluate") {
+        if (String(params.expression ?? "").includes("oxi-consent-hit-test")) {
+          return { result: { value: { ok: true, reason: "ok", label: "Continue" } } };
+        }
         return {
           result: {
             value: makeProbe({
@@ -686,7 +704,7 @@ describe("runAuthorizedLogin state machine", () => {
     expect(accepted).toBe(true);
   });
 
-  test("allows benign non-modal container on authenticated_url_prefix with zero material terms and no matching grant", async () => {
+  test("fails closed on unmatched inline consent on authenticated_url_prefix even without material keywords", async () => {
     const chrome = new FakeChrome();
     const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
     chrome.respondToCommand = (method) =>
@@ -696,8 +714,8 @@ describe("runAuthorizedLogin state machine", () => {
               value: makeProbe({
                 consentGate: {
                   isModal: false,
-                  containerText: "Confirm display preferences for dashboard layout",
-                  buttons: [{ label: "Save", x: 100, y: 180 }],
+                  containerText: "Review and approve external workspace connector sync",
+                  buttons: [{ label: "Approve", x: 100, y: 180 }],
                 },
               }),
             },
@@ -705,8 +723,128 @@ describe("runAuthorizedLogin state machine", () => {
         : {};
     const { deps } = setupRunner(chrome);
     const { report } = await runAuthorizedLogin(baseRequest(), tabId, false, deps);
-    expect(report.outcome).toBe("already_authenticated");
+    expect(report.outcome).toBe("owner_handoff_required");
+    expect(report.handoff_reason).toBe("material_consent_required");
     expect(report.consent_accepted).toBe(false);
+    expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchMouseEvent")).toBe(false);
+  });
+
+  test("fails closed without clicking when click-time hit-test detects an overlay covering a granted consent button", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Runtime.evaluate") {
+        if (String(params.expression ?? "").includes("oxi-consent-hit-test")) {
+          return { result: { value: { ok: false, reason: "transparent_overlay", label: "" } } };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              consentGate: {
+                isModal: true,
+                containerText: "Keep this browser session active for workspace tools",
+                buttons: [{ label: "Continue", x: 100, y: 180 }],
+              },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(
+      baseRequest({ allowedRoutineConsents: [consentGrant()] }),
+      tabId,
+      false,
+      deps,
+    );
+    expect(report.outcome).toBe("owner_handoff_required");
+    expect(report.handoff_reason).toBe("material_consent_required");
+    expect(report.consent_accepted).toBe(false);
+    expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchMouseEvent")).toBe(false);
+  });
+
+  test("fails closed when authenticated_url_prefix carries an uninspectable opaque/cross-origin iframe", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        const tab = chrome.tabs.get(tabId);
+        if (tab !== undefined) {
+          tab.url = `${ORIGIN}/dashboard`;
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const url = chrome.tabs.get(tabId)?.url ?? "";
+        if (url.includes("/dashboard")) {
+          return {
+            result: {
+              value: makeProbe({ anyPasswordInputCount: 0, opaqueIframeCount: 1 }),
+            },
+          };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: true, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(baseRequest(), tabId, true, deps);
+    expect(report.outcome).toBe("owner_handoff_required");
+    expect(report.handoff_reason).toBe("login_rejected");
+    expect(chrome.attached.size).toBe(0);
+  });
+});
+
+describe("isTabSafePostHandoff", () => {
+  test("requires expected post-auth URL scope, zero passwords, and zero opaque iframes", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab(`${ORIGIN}/login`);
+    const scope = {
+      canonicalOrigin: ORIGIN,
+      normalizedAuthPrefix: `${ORIGIN}/dashboard`,
+    };
+    const detachStrict = async (id: number) => {
+      await chrome.api.debugger.detach({ tabId: id });
+    };
+
+    chrome.respondToCommand = () => ({
+      result: { value: { readyState: "complete", anyPasswordInputCount: 0, opaqueIframeCount: 0 } },
+    });
+
+    // Wrong path (/login instead of /dashboard) -> fails closed even with 0 passwords!
+    expect(
+      await isTabSafePostHandoff(chrome.api, tabId, ["bank.example"], detachStrict, scope),
+    ).toBe(false);
+
+    // Move to /dashboard, but page carries an uninspectable cross-origin/opaque iframe -> fails closed!
+    const tab = chrome.tabs.get(tabId);
+    if (tab !== undefined) {
+      tab.url = `${ORIGIN}/dashboard/home`;
+    }
+    chrome.respondToCommand = () => ({
+      result: { value: { readyState: "complete", anyPasswordInputCount: 0, opaqueIframeCount: 1 } },
+    });
+    expect(
+      await isTabSafePostHandoff(chrome.api, tabId, ["bank.example"], detachStrict, scope),
+    ).toBe(false);
+
+    // /dashboard with 0 passwords and 0 opaque iframes -> safe!
+    chrome.respondToCommand = () => ({
+      result: { value: { readyState: "complete", anyPasswordInputCount: 0, opaqueIframeCount: 0 } },
+    });
+    expect(
+      await isTabSafePostHandoff(chrome.api, tabId, ["bank.example"], detachStrict, scope),
+    ).toBe(true);
+    expect(chrome.attached.size).toBe(0);
   });
 });
 
@@ -767,10 +905,41 @@ function makeMockDomDocument(
   };
 }
 
+function makeMockHitEl(
+  tagName: string,
+  opts: {
+    text?: string;
+    opacity?: string;
+    rect?: { left: number; top: number; width: number; height: number };
+    attrs?: Record<string, string>;
+    parentElement?: object | null;
+  } = {},
+) {
+  const style = { display: "block", visibility: "visible", opacity: opts.opacity ?? "1" };
+  const ownerDocument = { defaultView: { getComputedStyle: () => style } };
+  const el = {
+    nodeType: 1,
+    tagName,
+    innerText: opts.text ?? "",
+    textContent: opts.text ?? "",
+    disabled: false,
+    parentElement: opts.parentElement ?? null,
+    parentNode: opts.parentElement ?? null,
+    ownerDocument,
+    getAttribute: (name: string) => opts.attrs?.[name] ?? null,
+    hasAttribute: (name: string) => opts.attrs?.[name] !== undefined,
+    getBoundingClientRect: () => opts.rect ?? { left: 100, top: 200, width: 100, height: 40 },
+    contains: (other: unknown) => other === el,
+    querySelectorAll: () => [] as object[],
+  };
+  return el;
+}
+
 function runProbeExpression(expression: string, doc: object): Record<string, unknown> {
   return runInNewContext(expression, {
     document: doc,
     CSS: { escape: (s: string) => s },
+    URL,
   }) as Record<string, unknown>;
 }
 
@@ -847,5 +1016,254 @@ describe("non-secret DOM probe expressions", () => {
     expect(probe.anyPasswordInputCount).toBe(1);
     expect(probe.visibleUsername).toMatchObject({ value: "synth-bob" });
     expect(JSON.stringify(probe)).not.toContain("RealPass!123");
+  });
+
+  test("counts cross-origin, null-document, and sandboxed iframes as opaqueIframeCount while recursing into same-origin iframes", () => {
+    const defaultView = {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    };
+    const ownerDocument = { defaultView };
+    const sameOriginDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/frame` },
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll: (sel: string) =>
+        sel === "input"
+          ? [
+              {
+                tagName: "INPUT",
+                type: "password",
+                value: "IframePass!123",
+                form: null,
+                ownerDocument,
+                getAttribute: (name: string) => (name === "type" ? "password" : null),
+                getBoundingClientRect: () => ({ left: 5, top: 5, width: 100, height: 24 }),
+                matches: () => false,
+                closest: () => null,
+              },
+            ]
+          : [],
+    };
+    const throwingIframe = {
+      tagName: "IFRAME",
+      ownerDocument,
+      getAttribute: (name: string) => (name === "src" ? "https://idp.other.example/login" : null),
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 200 }),
+      get contentDocument(): never {
+        throw new Error("SecurityError: cross-origin frame");
+      },
+    };
+    const nullDocIframe = {
+      tagName: "IFRAME",
+      ownerDocument,
+      getAttribute: (name: string) => (name === "src" ? "https://idp2.other.example/embed" : null),
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 220, width: 300, height: 200 }),
+      contentDocument: null,
+    };
+    const sandboxedIframe = {
+      tagName: "IFRAME",
+      ownerDocument,
+      getAttribute: (name: string) => (name === "sandbox" ? "allow-scripts" : null),
+      hasAttribute: (name: string) => name === "sandbox",
+      getBoundingClientRect: () => ({ left: 0, top: 440, width: 300, height: 200 }),
+      contentDocument: sameOriginDoc,
+    };
+    const sameOriginIframe = {
+      tagName: "IFRAME",
+      ownerDocument,
+      getAttribute: (name: string) => (name === "src" ? "/frame" : null),
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 660, width: 300, height: 200 }),
+      contentDocument: sameOriginDoc,
+    };
+
+    const doc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/dashboard` },
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll: (sel: string) =>
+        sel === "*" ? [throwingIframe, nullDocIframe, sandboxedIframe, sameOriginIframe] : [],
+    };
+
+    const probe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, doc);
+    expect(probe.opaqueIframeCount).toBe(3);
+    expect(probe.anyPasswordInputCount).toBe(1);
+    expect(JSON.stringify(probe)).not.toContain("IframePass!123");
+
+    const presence = runProbeExpression(NON_SECRET_PASSWORD_PRESENCE_EXPRESSION, doc);
+    expect(presence.opaqueIframeCount).toBe(3);
+    expect(presence.anyPasswordInputCount).toBe(1);
+  });
+
+  test("excludes consent buttons occluded by opacity:0 overlay, cross-origin iframe, or competing element in probe and click-time hit-test", () => {
+    const continueBtn = makeMockHitEl("BUTTON", { text: "Continue" });
+    const dialog = {
+      ...makeMockHitEl("SECTION", {
+        text: "Keep this browser session active for workspace tools. Continue",
+        attrs: { role: "dialog" },
+      }),
+      querySelectorAll: (sel: string) => (sel.includes("button") ? [continueBtn] : []),
+    };
+
+    const makeDocWithTopHit = (hitEl: object | null) => ({
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/dashboard` },
+      body: { innerText: "" },
+      elementFromPoint: () => hitEl,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel.includes('[role="dialog"]') ? [dialog] : []),
+    });
+
+    // 1. Unobstructed button passes both extractButtons and buildConsentHitTestExpression
+    const clearDoc = makeDocWithTopHit(continueBtn);
+    const clearProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, clearDoc);
+    expect(clearProbe.consentGate).toMatchObject({
+      isModal: true,
+      buttons: [{ label: "Continue", x: 150, y: 220 }],
+    });
+    expect(
+      runProbeExpression(buildConsentHitTestExpression(150, 220, "Continue"), clearDoc),
+    ).toMatchObject({ ok: true, label: "Continue" });
+
+    // 2. Transparent (opacity: 0) overlay covering button -> excluded from buttons and hit-test fails
+    const transparentOverlay = makeMockHitEl("DIV", { opacity: "0" });
+    const overlayDoc = makeDocWithTopHit(transparentOverlay);
+    const overlayProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, overlayDoc);
+    expect(overlayProbe.consentGate).toMatchObject({ isModal: true, buttons: [] });
+    expect(
+      runProbeExpression(buildConsentHitTestExpression(150, 220, "Continue"), overlayDoc),
+    ).toMatchObject({ ok: false, reason: "transparent_overlay" });
+
+    // 3. Cross-origin iframe covering button -> excluded from buttons and hit-test fails
+    const crossIframe = {
+      ...makeMockHitEl("IFRAME", { attrs: { src: "https://evil.example/clickjack" } }),
+      contentDocument: null,
+    };
+    const iframeDoc = makeDocWithTopHit(crossIframe);
+    const iframeProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, iframeDoc);
+    expect(iframeProbe.consentGate).toMatchObject({ isModal: true, buttons: [] });
+    expect(
+      runProbeExpression(buildConsentHitTestExpression(150, 220, "Continue"), iframeDoc),
+    ).toMatchObject({ ok: false, reason: "opaque_iframe" });
+
+    // 4. Competing visible div covering button -> excluded from buttons and hit-test fails
+    const blockerDiv = makeMockHitEl("DIV", { opacity: "1" });
+    const blockerDoc = makeDocWithTopHit(blockerDiv);
+    const blockerProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, blockerDoc);
+    expect(blockerProbe.consentGate).toMatchObject({ isModal: true, buttons: [] });
+    expect(
+      runProbeExpression(buildConsentHitTestExpression(150, 220, "Continue"), blockerDoc),
+    ).toMatchObject({ ok: false, reason: "not_clickable_button" });
+
+    // 5. Button inside an open shadowRoot passes both probe and click-time hit-test
+    const shadowBtn = makeMockHitEl("BUTTON", { text: "Continue" });
+    const shadowDialog = {
+      ...makeMockHitEl("SECTION", {
+        text: "Keep this browser session active. Continue",
+        attrs: { role: "dialog" },
+      }),
+      querySelectorAll: (sel: string) => (sel.includes("button") ? [shadowBtn] : []),
+    };
+    const shadowRoot = {
+      elementFromPoint: () => shadowBtn,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel.includes('[role="dialog"]') ? [shadowDialog] : []),
+    };
+    const shadowHost = {
+      ...makeMockHitEl("DIV"),
+      shadowRoot,
+    };
+    const shadowDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/dashboard` },
+      body: { innerText: "" },
+      elementFromPoint: () => shadowHost,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "*" ? [shadowHost] : []),
+    };
+    const shadowProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, shadowDoc);
+    expect(shadowProbe.consentGate).toMatchObject({
+      isModal: true,
+      buttons: [{ label: "Continue", x: 150, y: 220 }],
+    });
+    expect(
+      runProbeExpression(buildConsentHitTestExpression(150, 220, "Continue"), shadowDoc),
+    ).toMatchObject({ ok: true, label: "Continue" });
+  });
+
+  test("distinguishes ordinary authenticated CRUD pages from genuine inline consent prompts", () => {
+    const defaultView = {
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    };
+    const ownerDocument = { defaultView };
+    const makeButton = (label: string) => {
+      const btn = {
+        nodeType: 1,
+        tagName: "BUTTON",
+        innerText: label,
+        textContent: label,
+        disabled: false,
+        parentElement: null,
+        parentNode: null,
+        ownerDocument,
+        getAttribute: () => null,
+        getBoundingClientRect: () => ({ left: 20, top: 40, width: 120, height: 32 }),
+        contains: (other: unknown) => other === btn,
+      };
+      return btn;
+    };
+
+    // 1. Ordinary Orders CRUD page with "Save order" MUST NOT false-trigger pageConsent!
+    const saveOrderBtn = makeButton("Save order");
+    const ordersMain = {
+      nodeType: 1,
+      tagName: "MAIN",
+      innerText: "Orders Customer Save order",
+      textContent: "Orders Customer Save order",
+      ownerDocument,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      querySelectorAll: (sel: string) => (sel.includes("button") ? [saveOrderBtn] : []),
+    };
+    const ordersDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/dashboard/orders` },
+      body: { innerText: "" },
+      elementFromPoint: () => saveOrderBtn,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "main" ? [ordersMain] : []),
+    };
+    const ordersProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, ordersDoc);
+    expect(ordersProbe.consentGate).toBeNull();
+
+    // 2. Genuine inline permission/authorization prompt DOES populate pageConsent!
+    const approveBtn = makeButton("Approve");
+    const consentSection = {
+      nodeType: 1,
+      tagName: "SECTION",
+      innerText: "Workspace Permission Request. Approve access for External Connector.",
+      textContent: "Workspace Permission Request. Approve access for External Connector.",
+      ownerDocument,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 300 }),
+      querySelectorAll: (sel: string) => (sel.includes("button") ? [approveBtn] : []),
+    };
+    const consentDoc = {
+      readyState: "complete",
+      location: { origin: ORIGIN, href: `${ORIGIN}/dashboard` },
+      body: { innerText: "" },
+      elementFromPoint: () => approveBtn,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "form, section" ? [consentSection] : []),
+    };
+    const consentProbe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, consentDoc);
+    expect(consentProbe.consentGate).toMatchObject({
+      isModal: false,
+      buttons: [{ label: "Approve", x: 80, y: 56 }],
+    });
   });
 });

@@ -2398,6 +2398,7 @@ describe("secret-isolated authorized login barrier", () => {
               value: {
                 readyState: "complete",
                 anyPasswordInputCount: 1,
+                opaqueIframeCount: 0,
                 visiblePassword: { autofilled: true, x: 100, y: 120 },
                 visibleUsername: { value: "synth-alice", x: 100, y: 80 },
                 submitButton: { x: 100, y: 180 },
@@ -2413,6 +2414,7 @@ describe("secret-isolated authorized login barrier", () => {
             value: {
               readyState: "complete",
               anyPasswordInputCount: 0,
+              opaqueIframeCount: 0,
               visiblePassword: null,
               visibleUsername: null,
               submitButton: null,
@@ -2532,12 +2534,23 @@ describe("secret-isolated authorized login barrier", () => {
     expect(afterAuth.error).toBeUndefined();
   });
 
-  test("keeps pendingLoginHandoffTabs blocked until safe non-password page and respects telemetry_mode off", async () => {
+  test("keeps session-wide barrier blocked until pending handoff reaches safe post-auth prefix without passwords or opaque iframes, and respects telemetry_mode off", async () => {
     const { chrome, controller } = await start();
     await popup(chrome, "popup.telemetry", "off");
     const { proof, tabId } = await openSession(chrome, "s-handoff");
 
+    // Create a sibling tab in the same session BEFORE login to verify session-wide handoff barrier.
+    const siblingResp = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: null,
+      method: "Target.createTarget",
+      params: { url: "https://app.example/notes" },
+    });
+    const siblingTabId = (siblingResp.result?.tab as { tab_id?: number } | undefined)?.tab_id ?? -1;
+    expect(siblingTabId).toBeGreaterThan(0);
+
     let passwordPresent = true;
+    let opaqueIframeCount = 0;
     chrome.respondToCommand = (method) => {
       if (method === "Runtime.evaluate") {
         return {
@@ -2545,6 +2558,7 @@ describe("secret-isolated authorized login barrier", () => {
             value: {
               readyState: "complete",
               anyPasswordInputCount: passwordPresent ? 1 : 0,
+              opaqueIframeCount,
               visiblePassword: passwordPresent ? { autofilled: true, x: 100, y: 120 } : null,
               visibleUsername: passwordPresent ? { value: "synth-alice", x: 100, y: 80 } : null,
               submitButton: passwordPresent ? { x: 100, y: 180 } : null,
@@ -2587,7 +2601,8 @@ describe("secret-isolated authorized login barrier", () => {
       true,
     );
 
-    // Raw CDP stays blocked while handoff is pending
+    // Raw CDP stays blocked SESSION-WIDE while handoff is pending:
+    // handoff tab, sibling tab, Target.createTarget, AND debugger events on sibling tab!
     const stillBlocked = await cdp(chrome, {
       session_id: "s-handoff",
       tab_id: tabId,
@@ -2596,7 +2611,31 @@ describe("secret-isolated authorized login barrier", () => {
     });
     expect(stillBlocked.error?.code).toBe("unauthorized_caller");
 
-    // User clicks Done prematurely while password form is STILL present -> stays blocked!
+    const siblingBlocked = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: siblingTabId,
+      method: "Page.navigate",
+      params: { url: "https://app.example/login" },
+    });
+    expect(siblingBlocked.error?.code).toBe("unauthorized_caller");
+
+    const createTargetBlocked = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: null,
+      method: "Target.createTarget",
+      params: { url: "https://app.example/login" },
+    });
+    expect(createTargetBlocked.error?.code).toBe("unauthorized_caller");
+
+    const cdpEventsBefore = chrome.port.ofType("cdp_event").length;
+    chrome.events.debuggerEvent.emit({ tabId: siblingTabId }, "Network.requestWillBeSent", {
+      request: { url: "https://app.example/login" },
+    });
+    await settle();
+    expect(chrome.port.ofType("cdp_event").length).toBe(cdpEventsBefore);
+
+    // User clicks Done prematurely while still on /login (even if password field is removed!) -> stays blocked!
+    passwordPresent = false;
     const cardArgs = chrome.scripts.find((s) => s.name === "renderHandoffCard")?.args[0] as
       | HandoffCard
       | undefined;
@@ -2611,20 +2650,31 @@ describe("secret-isolated authorized login barrier", () => {
       );
     }
     await settle(30);
-    const blockedAfterEarlyDone = await cdp(chrome, {
+    const blockedOnLoginUrl = await cdp(chrome, {
       session_id: "s-handoff",
       tab_id: tabId,
       method: "Runtime.evaluate",
       params: { expression: "1" },
     });
-    expect(blockedAfterEarlyDone.error?.code).toBe("unauthorized_caller");
+    expect(blockedOnLoginUrl.error?.code).toBe("unauthorized_caller");
 
-    // Once the user navigates to a safe non-password page and navigation completes -> unlocks!
-    passwordPresent = false;
+    // Navigating to /dashboard while an opaque cross-origin iframe is present -> STILL blocked!
+    opaqueIframeCount = 1;
     const t = chrome.tabs.get(tabId);
     if (t !== undefined) {
       t.url = "https://app.example/dashboard";
     }
+    chrome.events.completed.emit({ tabId, frameId: 0, url: "https://app.example/dashboard" });
+    await settle(30);
+    const blockedWithOpaqueIframe = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: siblingTabId,
+      method: "Page.enable",
+    });
+    expect(blockedWithOpaqueIframe.error?.code).toBe("unauthorized_caller");
+
+    // Once on /dashboard with zero passwords and zero opaque iframes -> whole session unlocks!
+    opaqueIframeCount = 0;
     chrome.events.completed.emit({ tabId, frameId: 0, url: "https://app.example/dashboard" });
     await settle(30);
     const unlocked = await cdp(chrome, {
@@ -2633,6 +2683,19 @@ describe("secret-isolated authorized login barrier", () => {
       method: "Page.enable",
     });
     expect(unlocked.error).toBeUndefined();
+    const siblingUnlocked = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: siblingTabId,
+      method: "Page.enable",
+    });
+    expect(siblingUnlocked.error).toBeUndefined();
+    const createUnlocked = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: null,
+      method: "Target.createTarget",
+      params: { url: "https://app.example/after-handoff" },
+    });
+    expect(createUnlocked.error).toBeUndefined();
   });
 
   test("refuses owner_borrowed and personal sessions and cleans up created tab on protected error", async () => {
@@ -2693,7 +2756,7 @@ describe("secret-isolated authorized login barrier", () => {
     expect(chrome.tabs.has(userTab)).toBe(true);
   });
 
-  test("shields ALL auth-involved tabs on popup-triggered owner_handoff_required and completes SPA pushState post-handoff release", async () => {
+  test("shields ALL auth-involved tabs on popup-triggered owner_handoff_required, announces suppressed popup as created on release, and completes SPA pushState post-handoff release", async () => {
     const { chrome } = await start();
     const { proof, tabId } = await openSession(chrome, "s-popup-handoff");
 
@@ -2724,6 +2787,7 @@ describe("secret-isolated authorized login barrier", () => {
                 ? {
                     readyState: "complete",
                     anyPasswordInputCount: 0,
+                    opaqueIframeCount: 0,
                     visiblePassword: null,
                     visibleUsername: null,
                     submitButton: null,
@@ -2734,6 +2798,7 @@ describe("secret-isolated authorized login barrier", () => {
                 : {
                     readyState: "complete",
                     anyPasswordInputCount: 0,
+                    opaqueIframeCount: 0,
                     visiblePassword: null,
                     visibleUsername: null,
                     submitButton: null,
@@ -2753,6 +2818,7 @@ describe("secret-isolated authorized login barrier", () => {
             value: {
               readyState: "complete",
               anyPasswordInputCount: primaryHasPassword ? 1 : 0,
+              opaqueIframeCount: 0,
               visiblePassword: primaryHasPassword ? { autofilled: true, x: 100, y: 120 } : null,
               visibleUsername: primaryHasPassword ? { value: "synth-alice", x: 100, y: 80 } : null,
               submitButton: primaryHasPassword ? { x: 100, y: 180 } : null,
@@ -2789,30 +2855,50 @@ describe("secret-isolated authorized login barrier", () => {
       recovered_popup: true,
     });
 
-    // BOTH the popup handoff tab AND the primary password-bearing tab MUST stay shielded!
-    const blockedPopup = await cdp(chrome, {
-      session_id: "s-popup-handoff",
-      tab_id: popupTabId,
-      method: "Runtime.evaluate",
-      params: { expression: "1" },
-    });
-    expect(blockedPopup.error?.code).toBe("unauthorized_caller");
-    const blockedPrimary = await cdp(chrome, {
-      session_id: "s-popup-handoff",
-      tab_id: tabId,
-      method: "Runtime.evaluate",
-      params: { expression: "1" },
-    });
-    expect(blockedPrimary.error?.code).toBe("unauthorized_caller");
+    // Suppressed popup MUST NOT have been announced yet during blind login or pending handoff.
+    const popupEventsBeforeDone = chrome.port
+      .ofType("tab_event")
+      .filter((m) => (m.tab as { tab_id?: number } | undefined)?.tab_id === popupTabId);
+    expect(popupEventsBeforeDone).toEqual([]);
 
-    // Owner finishes popup (popup safe), while primary tab STILL carries a password input:
-    // popup unlocks, primary stays blocked and waits for safe navigation!
+    // BOTH the popup handoff tab, primary password-bearing tab, AND Target.createTarget MUST stay shielded!
+    for (const req of [
+      {
+        session_id: "s-popup-handoff",
+        tab_id: popupTabId,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+      },
+      {
+        session_id: "s-popup-handoff",
+        tab_id: tabId,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+      },
+      {
+        session_id: "s-popup-handoff",
+        tab_id: null,
+        method: "Target.createTarget",
+        params: { url: "https://app.example/login" },
+      },
+    ]) {
+      const blocked = await cdp(chrome, req);
+      expect(blocked.error?.code).toBe("unauthorized_caller");
+    }
+
+    // Owner finishes popup on /dashboard (popup safe), while primary tab STILL carries a password input:
+    // popup is announced as "created" (never "updated"!), while the session-wide barrier STILL blocks
+    // BOTH popup and primary until primary is also safe!
     popupSafe = true;
+    const popupTab = chrome.tabs.get(popupTabId);
+    expect(popupTab).toBeDefined();
+    if (popupTab !== undefined) {
+      popupTab.url = "https://app.example/dashboard";
+    }
     const popupCard = chrome.scripts.find(
       (s) => s.tabId === popupTabId && s.name === "renderHandoffCard",
     )?.args[0] as HandoffCard | undefined;
     expect(popupCard?.handoffId).toBeString();
-    const popupTab = chrome.tabs.get(popupTabId);
     if (popupTab !== undefined) {
       chrome.events.message.emit(
         { type: popupCard?.doneType, handoffId: popupCard?.handoffId },
@@ -2822,12 +2908,19 @@ describe("secret-isolated authorized login barrier", () => {
     }
     await settle(40);
 
-    const popupUnlocked = await cdp(chrome, {
+    // Suppressed popup MUST be announced as "created" so cdp_relay.rs registers it!
+    const popupEventsAfterDone = chrome.port
+      .ofType("tab_event")
+      .filter((m) => (m.tab as { tab_id?: number } | undefined)?.tab_id === popupTabId);
+    expect(popupEventsAfterDone.map((m) => m.event)).toEqual(["created"]);
+
+    // Session-wide barrier STILL refuses CDP on popupTabId and tabId while primary is pending!
+    const popupStillBlockedSessionWide = await cdp(chrome, {
       session_id: "s-popup-handoff",
       tab_id: popupTabId,
       method: "Page.enable",
     });
-    expect(popupUnlocked.error).toBeUndefined();
+    expect(popupStillBlockedSessionWide.error?.code).toBe("unauthorized_caller");
     const primaryStillBlocked = await cdp(chrome, {
       session_id: "s-popup-handoff",
       tab_id: tabId,
@@ -2837,7 +2930,7 @@ describe("secret-isolated authorized login barrier", () => {
     expect(primaryStillBlocked.error?.code).toBe("unauthorized_caller");
 
     // Primary tab navigates via SPA history.pushState (tabs.onUpdated change.url ONLY, no onCompleted)
-    // to a password-free dashboard -> automatically re-checked and unlocked!
+    // to a password-free dashboard -> automatically re-checked, announced as "updated", and session unlocks!
     primaryHasPassword = false;
     const primaryTab = chrome.tabs.get(tabId);
     expect(primaryTab).toBeDefined();
@@ -2847,6 +2940,12 @@ describe("secret-isolated authorized login barrier", () => {
     }
     await settle(40);
 
+    const popupUnlocked = await cdp(chrome, {
+      session_id: "s-popup-handoff",
+      tab_id: popupTabId,
+      method: "Page.enable",
+    });
+    expect(popupUnlocked.error).toBeUndefined();
     const primaryUnlocked = await cdp(chrome, {
       session_id: "s-popup-handoff",
       tab_id: tabId,
@@ -2854,6 +2953,292 @@ describe("secret-isolated authorized login barrier", () => {
     });
     expect(primaryUnlocked.error).toBeUndefined();
   });
+
+  test("subsequent successful session_login clears resolved pending handoff barrier and resumes normal CDP", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome, "s-retry-clear");
+    let onDashboard = false;
+
+    chrome.respondToCommand = (method) => {
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: onDashboard
+              ? {
+                  readyState: "complete",
+                  anyPasswordInputCount: 0,
+                  opaqueIframeCount: 0,
+                  visiblePassword: null,
+                  visibleUsername: null,
+                  submitButton: null,
+                  mfaDetected: false,
+                  consentGate: null,
+                  loginRejected: false,
+                }
+              : {
+                  readyState: "complete",
+                  anyPasswordInputCount: 1,
+                  opaqueIframeCount: 0,
+                  visiblePassword: { autofilled: true, x: 100, y: 120 },
+                  visibleUsername: { value: "synth-alice", x: 100, y: 80 },
+                  submitButton: { x: 100, y: 180 },
+                  mfaDetected: false,
+                  consentGate: null,
+                  loginRejected: false,
+                },
+          },
+        };
+      }
+      return {};
+    };
+
+    // First login enters owner_handoff_required -> session barrier armed.
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-h1",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: tabId,
+      account_hint: "synth-bob",
+      purpose: "First login attempt",
+      timeout_ms: 5_000,
+    });
+    await settle(30);
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "s-retry-clear",
+          tab_id: null,
+          method: "Target.createTarget",
+          params: { url: "https://app.example/other" },
+        })
+      ).error?.code,
+    ).toBe("unauthorized_caller");
+
+    // User finishes login manually (without pressing Done); subsequent session_login sees already_authenticated.
+    onDashboard = true;
+    const tab = chrome.tabs.get(tabId);
+    if (tab !== undefined) {
+      tab.url = "https://app.example/dashboard";
+    }
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-h2",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: tabId,
+      purpose: "Verify authenticated state",
+      timeout_ms: 5_000,
+    });
+    await settle(30);
+
+    const retryResult = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-h2");
+    expect(retryResult?.report).toMatchObject({ outcome: "already_authenticated" });
+
+    // Normal agent CDP resumes cleanly!
+    const resumed = await cdp(chrome, {
+      session_id: "s-retry-clear",
+      tab_id: tabId,
+      method: "Page.enable",
+    });
+    expect(resumed.error).toBeUndefined();
+  });
+
+  test("waits for about:blank commit before releasing blind barrier on abort/error and shields stuck uncommitted tabs", async () => {
+    // 1. Delayed about:blank commit: barrier stays armed while tab.status === "loading" until committed.
+    {
+      const { chrome } = await start();
+      const { proof, tabId } = await openSession(chrome, "s-blank-wait");
+
+      let releaseBlankCommit!: () => void;
+      const blankCommitGate = new Promise<void>((resolve) => {
+        releaseBlankCommit = resolve;
+      });
+      let blankStarted!: () => void;
+      const blankUpdateCalled = new Promise<void>((resolve) => {
+        blankStarted = resolve;
+      });
+
+      const origUpdate = chrome.api.tabs.update;
+      chrome.api.tabs.update = async (id, opts) => {
+        if (id === tabId && opts.url === "about:blank") {
+          // Simulate Chrome returning from tabs.update BEFORE about:blank finishes committing.
+          const t = chrome.tabs.get(id);
+          if (t !== undefined) {
+            t.status = "loading";
+            t.pendingUrl = "about:blank";
+          }
+          blankStarted();
+          void blankCommitGate.then(() => {
+            const live = chrome.tabs.get(id);
+            if (live !== undefined) {
+              live.url = "about:blank";
+              delete live.pendingUrl;
+              live.status = "complete";
+            }
+          });
+          return;
+        }
+        await origUpdate(id, opts);
+      };
+
+      // Force a mid-login protected-domain abort right after the first probe runs.
+      chrome.respondToCommand = (method) => {
+        if (method === "Runtime.evaluate") {
+          const t = chrome.tabs.get(tabId);
+          if (t !== undefined) {
+            t.url = "https://bank.example/vault";
+          }
+          return {
+            result: {
+              value: {
+                readyState: "loading",
+                anyPasswordInputCount: 1,
+                opaqueIframeCount: 0,
+                visiblePassword: null,
+                visibleUsername: null,
+                submitButton: null,
+                mfaDetected: false,
+                consentGate: null,
+                loginRejected: false,
+              },
+            },
+          };
+        }
+        return {};
+      };
+
+      chrome.port.onMessage.emit({
+        type: "session_login",
+        request_id: "req-blank-wait",
+        ...proof,
+        allowed_origin: "https://app.example",
+        login_url: "https://app.example/login",
+        authenticated_url_prefix: "/dashboard",
+        tab_id: tabId,
+        purpose: "Test confirmed about:blank commit",
+        timeout_ms: 5_000,
+      });
+      await blankUpdateCalled;
+
+      // While about:blank has NOT yet committed, parallel CDP MUST remain blocked!
+      const blockedBeforeCommit = await cdp(chrome, {
+        session_id: "s-blank-wait",
+        tab_id: tabId,
+        method: "Runtime.evaluate",
+        params: { expression: "document.querySelector('input[type=password]')?.value" },
+      });
+      expect(blockedBeforeCommit.error?.code).toBe("unauthorized_caller");
+
+      // Once about:blank commits cleanly, barrier releases and CDP resumes!
+      releaseBlankCommit();
+      await settle(150);
+      const errReply = chrome.port
+        .ofType("session_login_result")
+        .find((m) => m.request_id === "req-blank-wait");
+      expect((errReply?.error as WireError | undefined)?.code).toBe("protected_domain");
+
+      const afterCommit = await cdp(chrome, {
+        session_id: "s-blank-wait",
+        tab_id: tabId,
+        method: "Page.enable",
+      });
+      expect(afterCommit.error).toBeUndefined();
+    }
+
+    // 2. Uncommitted about:blank + stuck closeTab -> tab is retained in pendingLoginHandoffTabs BEFORE releaseBarrier!
+    {
+      const { chrome } = await start();
+      const { proof, tabId } = await openSession(chrome, "s-blank-stuck");
+
+      let blankStarted!: () => void;
+      const blankUpdateCalled = new Promise<void>((resolve) => {
+        blankStarted = resolve;
+      });
+      const origUpdate = chrome.api.tabs.update;
+      chrome.api.tabs.update = async (id, opts) => {
+        if (id === tabId && opts.url === "about:blank") {
+          // Simulate beforeunload preventing about:blank from ever committing.
+          const t = chrome.tabs.get(id);
+          if (t !== undefined) {
+            t.url = "https://app.example/login";
+            t.status = "complete";
+          }
+          blankStarted();
+          return;
+        }
+        await origUpdate(id, opts);
+      };
+      chrome.stuckTabs.add(tabId);
+      chrome.respondToCommand = (method) => {
+        if (method === "Runtime.evaluate") {
+          const t = chrome.tabs.get(tabId);
+          if (t !== undefined) {
+            t.url = "https://bank.example/vault";
+          }
+          return {
+            result: {
+              value: {
+                readyState: "loading",
+                anyPasswordInputCount: 1,
+                opaqueIframeCount: 0,
+                visiblePassword: null,
+                visibleUsername: null,
+                submitButton: null,
+                mfaDetected: false,
+                consentGate: null,
+                loginRejected: false,
+              },
+            },
+          };
+        }
+        return {};
+      };
+
+      chrome.port.onMessage.emit({
+        type: "session_login",
+        request_id: "req-blank-stuck",
+        ...proof,
+        allowed_origin: "https://app.example",
+        login_url: "https://app.example/login",
+        authenticated_url_prefix: "/dashboard",
+        tab_id: tabId,
+        purpose: "Test stuck uncommitted about:blank fallback",
+        timeout_ms: 5_000,
+      });
+      await blankUpdateCalled;
+
+      // Wait past the 2,000ms blank-commit bound + closeTab retry window.
+      await settle(2_800);
+
+      const errReply = chrome.port
+        .ofType("session_login_result")
+        .find((m) => m.request_id === "req-blank-stuck");
+      expect((errReply?.error as WireError | undefined)?.code).toBe("protected_domain");
+
+      // Tab STILL survives on /login -> MUST remain shielded session-wide (zero race window)!
+      const blockedTab = await cdp(chrome, {
+        session_id: "s-blank-stuck",
+        tab_id: tabId,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+      });
+      expect(blockedTab.error?.code).toBe("unauthorized_caller");
+      const blockedCreate = await cdp(chrome, {
+        session_id: "s-blank-stuck",
+        tab_id: null,
+        method: "Target.createTarget",
+        params: { url: "https://app.example/login" },
+      });
+      expect(blockedCreate.error?.code).toBe("unauthorized_caller");
+    }
+  }, 10_000);
 
   test("keeps zero-gap blind barrier during abort cleanup, preserves shield on surviving stuck close tabs, and aborts active login on host policy disable", async () => {
     // 4a. Zero-gap barrier while abortSessionLogin cleanup (debugger.detach) is in flight on host policy disable
@@ -2884,6 +3269,7 @@ describe("secret-isolated authorized login barrier", () => {
               value: {
                 readyState: "loading",
                 anyPasswordInputCount: 1,
+                opaqueIframeCount: 0,
                 visiblePassword: null,
                 visibleUsername: null,
                 submitButton: null,
@@ -2965,6 +3351,7 @@ describe("secret-isolated authorized login barrier", () => {
               value: {
                 readyState: "loading",
                 anyPasswordInputCount: 1,
+                opaqueIframeCount: 0,
                 visiblePassword: null,
                 visibleUsername: null,
                 submitButton: null,
@@ -3014,6 +3401,7 @@ describe("secret-isolated authorized login barrier", () => {
                 value: {
                   readyState: "complete",
                   anyPasswordInputCount: 1,
+                  opaqueIframeCount: 0,
                   visiblePassword: { autofilled: true, x: 100, y: 120 },
                   visibleUsername: { value: "synth-alice", x: 100, y: 80 },
                   submitButton: { x: 100, y: 180 },
