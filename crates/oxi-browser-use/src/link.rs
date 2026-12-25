@@ -1,0 +1,345 @@
+//! Connection from the daemon to one browser profile, multiplexing all of its sessions.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use oxi_browser_use_contract::Refusal;
+use serde_json::Value;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::cleanup::{CleanupBackend, OwnedSession};
+use crate::error::{HostError, unavailable};
+use crate::wire::{
+    CloseReason, ExtensionCleanupReport, ExtensionMessage, HostMessage, OwnerHandoffState,
+    TabEventKind, TabInfo, WireError,
+};
+
+/// Messages queued towards the bridge before senders wait.
+const OUTBOUND_QUEUE: usize = 256;
+
+/// Browser input delivered to the relay of one session, in arrival order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelayInput {
+    /// CDP event.
+    Event {
+        /// Source tab.
+        tab_id: i64,
+        /// Flat child session.
+        child: Option<String>,
+        /// Event name.
+        method: String,
+        /// Event parameters.
+        params: Value,
+    },
+    /// Answer to a forwarded command.
+    Response {
+        /// Tag chosen by the relay.
+        tag: u64,
+        /// CDP outcome.
+        result: Result<Value, WireError>,
+    },
+    /// Tab lifecycle change.
+    Tab {
+        /// Kind of change.
+        event: TabEventKind,
+        /// Affected tab.
+        tab: TabInfo,
+        /// Whether the owner shared the tab.
+        shared: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WaitKind {
+    Open,
+    Cleanup,
+    OwnerHandoff,
+}
+
+type Pending = HashMap<u64, (u64, mpsc::Sender<RelayInput>)>;
+type Waiters = HashMap<(String, WaitKind), oneshot::Sender<ExtensionMessage>>;
+
+/// Shared handle of a connected profile.
+#[derive(Debug)]
+pub struct ProfileLink {
+    outbound: mpsc::Sender<Vec<u8>>,
+    next_id: AtomicU64,
+    pending: Mutex<Pending>,
+    waiters: Mutex<Waiters>,
+    closed: watch::Sender<bool>,
+    reply_timeout: Duration,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ProfileLink {
+    /// Create a link and the queue its writer has to drain.
+    #[must_use]
+    pub fn new(reply_timeout: Duration) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
+        let link = Self {
+            outbound,
+            next_id: AtomicU64::new(1),
+            pending: Mutex::default(),
+            waiters: Mutex::default(),
+            closed: watch::Sender::new(false),
+            reply_timeout,
+        };
+        (link, queue)
+    }
+
+    /// Queue one message for the extension.
+    pub async fn send(&self, message: &HostMessage) -> Result<(), Refusal> {
+        let bytes =
+            serde_json::to_vec(message).map_err(|err| HostError::from(err).into_refusal())?;
+        if *self.closed.borrow() {
+            return Err(unavailable("extension_disconnected"));
+        }
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            sent = self.outbound.send(bytes) => {
+                sent.map_err(|_| unavailable("extension_disconnected"))
+            }
+            _ = closed.changed() => Err(unavailable("extension_disconnected")),
+        }
+    }
+
+    /// Send a CDP command. With `reply`, the answer reaches that relay under the given tag.
+    pub async fn send_cdp(
+        &self,
+        session_id: &str,
+        tab_id: Option<i64>,
+        child: Option<String>,
+        method: String,
+        params: Value,
+        reply: Option<(u64, mpsc::Sender<RelayInput>)>,
+    ) -> Result<(), Refusal> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(reply) = reply {
+            lock(&self.pending).insert(id, reply);
+        }
+        let sent = self
+            .send(&HostMessage::CdpCommand {
+                id,
+                session_id: session_id.to_owned(),
+                tab_id,
+                cdp_session_id: child,
+                method,
+                params,
+            })
+            .await;
+        if sent.is_err() {
+            lock(&self.pending).remove(&id);
+        }
+        sent
+    }
+
+    async fn exchange(
+        &self,
+        session_id: &str,
+        kind: WaitKind,
+        message: &HostMessage,
+        timeout: Duration,
+    ) -> Result<ExtensionMessage, Refusal> {
+        let (tx, rx) = oneshot::channel();
+        lock(&self.waiters).insert((session_id.to_owned(), kind), tx);
+        let answer = async {
+            self.send(message).await?;
+            // The sender is dropped when the link closes.
+            rx.await.map_err(|_| unavailable("extension_disconnected"))
+        };
+        let result = tokio::time::timeout(timeout, answer)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Refusal::Timeout {
+                    timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+                })
+            });
+        if result.is_err() {
+            lock(&self.waiters).remove(&(session_id.to_owned(), kind));
+        }
+        result
+    }
+
+    /// Create the tab group of a session and return its first tabs.
+    pub async fn open_session(
+        &self,
+        session: &OwnedSession,
+        title: &str,
+    ) -> Result<Vec<TabInfo>, Refusal> {
+        let message = HostMessage::SessionOpen {
+            session_id: session.session_id.clone(),
+            generation: session.generation.secret().to_owned(),
+            reclaim_digest: session.generation.digest().to_owned(),
+            ownership_mode: "isolated_group".to_owned(),
+            group_title: title.to_owned(),
+            group_color: "blue".to_owned(),
+        };
+        let answer = self
+            .exchange(
+                &session.session_id,
+                WaitKind::Open,
+                &message,
+                self.reply_timeout,
+            )
+            .await?;
+        match answer {
+            ExtensionMessage::SessionOpened {
+                tabs, error: None, ..
+            } => Ok(tabs),
+            _ => Err(unavailable("session_open_failed")),
+        }
+    }
+
+    /// Ask the owner for a manual step and wait for the decision.
+    pub async fn owner_handoff(
+        &self,
+        session_id: &str,
+        tab_id: i64,
+        message: String,
+        timeout: Duration,
+    ) -> Result<OwnerHandoffState, Refusal> {
+        let request = HostMessage::HandoffRequest {
+            session_id: session_id.to_owned(),
+            tab_id,
+            message,
+        };
+        match self
+            .exchange(session_id, WaitKind::OwnerHandoff, &request, timeout)
+            .await?
+        {
+            ExtensionMessage::HandoffState { state, .. } => Ok(state),
+            _ => Err(unavailable("unexpected_handoff_answer")),
+        }
+    }
+
+    /// Settle waiting requests and return the message if the daemon has to act on it as well.
+    ///
+    /// Relay answers go through the same queue as events, which preserves the browser's order.
+    pub fn dispatch(&self, message: ExtensionMessage) -> Option<ExtensionMessage> {
+        let settle = |session_id: &str, kind: WaitKind, message: ExtensionMessage| {
+            if let Some(waiter) = lock(&self.waiters).remove(&(session_id.to_owned(), kind)) {
+                // A waiter that just timed out no longer needs the answer.
+                let _ = waiter.send(message);
+            }
+        };
+        match message {
+            ExtensionMessage::CdpResponse {
+                id, result, error, ..
+            } => {
+                let reply = lock(&self.pending).remove(&id);
+                if let Some((tag, relay)) = reply {
+                    let result = match error {
+                        Some(error) => Err(error),
+                        None => Ok(result.unwrap_or_default()),
+                    };
+                    // A full queue ends the relay through its missing answer deadline.
+                    let _ = relay.try_send(RelayInput::Response { tag, result });
+                }
+                None
+            }
+            ExtensionMessage::SessionOpened { ref session_id, .. } => {
+                settle(&session_id.clone(), WaitKind::Open, message);
+                None
+            }
+            ExtensionMessage::CleanupReport(ref report) => {
+                settle(&report.session_id.clone(), WaitKind::Cleanup, message);
+                None
+            }
+            ExtensionMessage::HandoffState { ref session_id, .. } => {
+                settle(&session_id.clone(), WaitKind::OwnerHandoff, message.clone());
+                Some(message)
+            }
+            other => Some(other),
+        }
+    }
+
+    /// Mark the link as gone and fail everything that waits for it.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+        lock(&self.waiters).clear();
+        lock(&self.pending).clear();
+    }
+
+    /// Resolve once the link is closed.
+    pub async fn wait_closed(&self) {
+        wait_for_flag(&mut self.closed.subscribe()).await;
+    }
+}
+
+/// Wait until a watched flag becomes true or its owner disappears.
+pub async fn wait_for_flag(flag: &mut watch::Receiver<bool>) {
+    while !*flag.borrow_and_update() {
+        if flag.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+impl CleanupBackend for ProfileLink {
+    async fn close(
+        &self,
+        session: &OwnedSession,
+        reason: CloseReason,
+        keep_tabs: bool,
+    ) -> Result<ExtensionCleanupReport, Refusal> {
+        let message = HostMessage::SessionClose {
+            session_id: session.session_id.clone(),
+            generation: session.generation.secret().to_owned(),
+            reclaim_digest: session.generation.digest().to_owned(),
+            reason,
+            keep_tabs,
+        };
+        self.cleanup_exchange(session, &message).await
+    }
+
+    async fn read_back(&self, session: &OwnedSession) -> Result<ExtensionCleanupReport, Refusal> {
+        let message = HostMessage::ReclaimVerify {
+            session_id: session.session_id.clone(),
+            generation: session.generation.secret().to_owned(),
+            reclaim_digest: session.generation.digest().to_owned(),
+        };
+        self.cleanup_exchange(session, &message).await
+    }
+}
+
+impl ProfileLink {
+    async fn cleanup_exchange(
+        &self,
+        session: &OwnedSession,
+        message: &HostMessage,
+    ) -> Result<ExtensionCleanupReport, Refusal> {
+        match self
+            .exchange(
+                &session.session_id,
+                WaitKind::Cleanup,
+                message,
+                self.reply_timeout,
+            )
+            .await?
+        {
+            ExtensionMessage::CleanupReport(report) => Ok(report),
+            _ => Err(unavailable("unexpected_cleanup_answer")),
+        }
+    }
+}
+
+/// Write one length-prefixed frame between daemon and bridge.
+///
+/// Unlike frames to the extension these are not bound to Chrome's 1 MiB limit; the bridge splits
+/// them where Chrome requires it.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::other("frame exceeds the length prefix"))?;
+    writer.write_all(&len.to_ne_bytes()).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}

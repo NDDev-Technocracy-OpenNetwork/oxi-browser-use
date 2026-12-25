@@ -1,9 +1,14 @@
 //! Atomic `off` / `standard` / `full` telemetry epoch guard ensuring that
 //! switching to `off` immediately prevents stale async records from being written.
 
+use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxi_browser_use_contract::TelemetryMode;
+use oxi_browser_use_contract::{BrowserChannel, Refusal, TelemetryMode};
+use serde::Serialize;
+
+use crate::error::refusal_code;
 
 /// Monotonic policy epoch packing mode (low 2 bits) and generation counter (high 62 bits).
 #[derive(Debug)]
@@ -70,6 +75,82 @@ impl TelemetryGate {
     pub fn allows_local_full(&self, epoch: CollectionEpoch) -> bool {
         let current = self.packed.load(Ordering::Acquire);
         current == epoch.raw && unpack_mode(current) == TelemetryMode::Full
+    }
+}
+
+/// Complete set of fields that may leave the host in `standard` and `full` mode.
+///
+/// There is deliberately no free-form field for URLs, titles, errors, or page content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetadataEvent {
+    /// Stable event name.
+    pub event_name: &'static str,
+    /// Logical device identifier.
+    pub device_id: String,
+    /// Browser channel.
+    pub browser_channel: BrowserChannel,
+    /// Opaque profile key.
+    pub profile_key: String,
+    /// `ok` or `refused`.
+    pub outcome: &'static str,
+    /// Stable refusal code.
+    pub refusal_code: Option<&'static str>,
+    /// Duration of the operation.
+    pub duration_ms: u64,
+    /// Tabs affected.
+    pub tab_count: usize,
+    /// Sessions on the daemon.
+    pub session_count: usize,
+    /// Host version.
+    pub host_version: &'static str,
+    /// Extension version.
+    pub extension_version: String,
+}
+
+impl MetadataEvent {
+    /// Set outcome and refusal code from a result.
+    #[must_use]
+    pub fn with_result<T>(mut self, result: &Result<T, Refusal>) -> Self {
+        (self.outcome, self.refusal_code) = match result {
+            Ok(_) => ("ok", None),
+            Err(refusal) => ("refused", Some(refusal_code(refusal))),
+        };
+        self
+    }
+}
+
+/// Embedder hook for operational metadata. The standalone host installs none.
+pub trait MetadataObserver: Send + Sync {
+    /// Receive one event. Must not block.
+    fn observe(&self, event: &MetadataEvent);
+}
+
+/// Optional observer guarded by the collection epoch.
+#[derive(Clone, Default)]
+pub struct MetadataSink(Option<Arc<dyn MetadataObserver>>);
+
+impl MetadataSink {
+    /// Forward events to `observer`.
+    #[must_use]
+    pub fn new(observer: Arc<dyn MetadataObserver>) -> Self {
+        Self(Some(observer))
+    }
+
+    /// Emit an event if `epoch` still permits metadata.
+    pub fn emit(&self, gate: &TelemetryGate, epoch: CollectionEpoch, event: &MetadataEvent) {
+        if let Some(observer) = &self.0
+            && gate.allows_metadata(epoch)
+        {
+            observer.observe(event);
+        }
+    }
+}
+
+impl fmt::Debug for MetadataSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MetadataSink")
+            .field(&self.0.is_some())
+            .finish()
     }
 }
 

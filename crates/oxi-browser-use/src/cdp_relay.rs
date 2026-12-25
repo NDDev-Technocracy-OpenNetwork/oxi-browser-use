@@ -1,0 +1,1766 @@
+//! Session-scoped CDP endpoint: browser-level emulation over owned tabs, fail-closed filtering,
+//! and the authenticated WebSocket that serves it.
+//!
+//! [`RelayEngine`] is a synchronous state machine without I/O. [`run_relay`] connects it to one
+//! WebSocket and one profile link.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use oxi_browser_use_contract::{MAX_TABS_PER_SESSION, Refusal};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request as UpgradeRequest, Response as UpgradeResponse,
+};
+use tokio_tungstenite::tungstenite::http::{StatusCode, header};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+use crate::cleanup::constant_time_eq;
+use crate::error::refusal_code;
+use crate::link::{ProfileLink, RelayInput, wait_for_flag};
+use crate::security::{check_cdp_command, check_navigation_url, is_protected_page};
+use crate::wire::{TabEventKind, TabInfo, WireError, object_or_empty};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CLIENT_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const NO_DIALOG_MESSAGE: &str = "no dialog is showing";
+
+/// Browser session behind an attached CDP session: a tab, or a flat child of it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Upstream {
+    tab_id: i64,
+    child: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RuntimeState {
+    enabled: BTreeSet<String>,
+    contexts: Vec<Value>,
+}
+
+#[derive(Debug)]
+struct ChildTarget {
+    tab_id: i64,
+    target_id: String,
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+struct RelayTab {
+    info: TabInfo,
+    shared: bool,
+    dialogs_seen: bool,
+}
+
+#[derive(Debug)]
+enum CommandKind {
+    /// Pass the answer through.
+    Forward,
+    /// First `Runtime.enable` of an upstream.
+    RuntimeEnable(Upstream),
+    /// Dialog answer, whose duplicate is harmless.
+    Dialog(i64),
+    /// History lookup before traversal to an entry.
+    HistoryLookup { params: Value },
+    /// Tab creation.
+    CreateTarget,
+    /// Tab close.
+    CloseTarget(i64),
+}
+
+#[derive(Debug)]
+struct PendingCommand {
+    client_id: Value,
+    session: Option<String>,
+    upstream: Option<Upstream>,
+    kind: CommandKind,
+    deadline: Instant,
+}
+
+/// Effect requested by the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelayOutput {
+    /// Send to the executor.
+    ToExecutor(Value),
+    /// Send to the browser.
+    ToBrowser {
+        /// Correlation tag, or `None` when no answer is needed.
+        tag: Option<u64>,
+        /// Target tab.
+        tab_id: Option<i64>,
+        /// Flat child session.
+        child: Option<String>,
+        /// CDP method.
+        method: String,
+        /// CDP parameters.
+        params: Value,
+    },
+    /// A tab was created for this session.
+    TabCreated(TabInfo),
+    /// Candidate for the redacted local journal.
+    Diagnostic {
+        /// Event name.
+        event: &'static str,
+        /// Page the detail belongs to.
+        page_url: Option<String>,
+        /// Unredacted detail.
+        detail: Value,
+    },
+}
+
+/// Static properties of a relay.
+#[derive(Debug, Clone)]
+pub struct RelayOptions {
+    /// Session identifier.
+    pub session_id: String,
+    /// Domains hidden from automation.
+    pub protected_domains: Vec<String>,
+    /// Deadline of a single command.
+    pub command_timeout: Duration,
+}
+
+/// CDP multiplexer of one session.
+#[derive(Debug)]
+pub struct RelayEngine {
+    options: RelayOptions,
+    tabs: BTreeMap<i64, RelayTab>,
+    sessions: BTreeMap<String, Upstream>,
+    children: HashMap<String, ChildTarget>,
+    runtime: HashMap<Upstream, RuntimeState>,
+    pending: HashMap<u64, PendingCommand>,
+    next_tag: u64,
+    next_session: u64,
+    auto_attach: bool,
+}
+
+impl RelayEngine {
+    /// Create an engine over the current tabs; the flag marks tabs shared by the owner.
+    #[must_use]
+    pub fn new(options: RelayOptions, tabs: Vec<(TabInfo, bool)>) -> Self {
+        let tabs = tabs
+            .into_iter()
+            .map(|(info, shared)| {
+                let tab = RelayTab {
+                    info,
+                    shared,
+                    dialogs_seen: false,
+                };
+                (tab.info.tab_id, tab)
+            })
+            .collect();
+        Self {
+            options,
+            tabs,
+            sessions: BTreeMap::new(),
+            children: HashMap::new(),
+            runtime: HashMap::new(),
+            pending: HashMap::new(),
+            next_tag: 1,
+            next_session: 1,
+            auto_attach: false,
+        }
+    }
+
+    /// Process one message of the executor.
+    pub fn on_executor_message(&mut self, text: &str, now: Instant) -> Vec<RelayOutput> {
+        let mut out = Vec::new();
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            out.push(reply_error(&Value::Null, None, -32700, "invalid JSON"));
+            return out;
+        };
+        let id = message.get("id").cloned().unwrap_or_default();
+        let session = message
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let Some(method) = message
+            .get("method")
+            .and_then(Value::as_str)
+            .filter(|_| id.is_number())
+        else {
+            out.push(reply_error(&id, session, -32600, "invalid CDP message"));
+            return out;
+        };
+        let params = object_or_empty(message.get("params").cloned().unwrap_or_default());
+
+        if let Err(refusal) = check_cdp_command(method, &params, &self.options.protected_domains) {
+            out.push(self.refused(&id, session, method, &refusal));
+            return out;
+        }
+        let command = Command {
+            id,
+            session,
+            params,
+            now,
+        };
+        match &command.session {
+            Some(sid) => match self.sessions.get(sid).cloned() {
+                Some(upstream) => self.session_command(command, upstream, method, &mut out),
+                None => out.push(reply_error(
+                    &command.id,
+                    command.session.clone(),
+                    -32001,
+                    "Session with given id not found.",
+                )),
+            },
+            None => self.browser_command(command, method, &mut out),
+        }
+        out
+    }
+
+    fn refused(
+        &self,
+        id: &Value,
+        session: Option<String>,
+        method: &str,
+        refusal: &Refusal,
+    ) -> RelayOutput {
+        tracing::debug!(
+            session_id = %self.options.session_id,
+            method,
+            code = refusal_code(refusal),
+            "refused CDP command"
+        );
+        let mut reply = json!({
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": refusal.to_string(),
+                "data": refusal_code(refusal),
+            }
+        });
+        if let Some(session) = session {
+            reply["sessionId"] = Value::String(session);
+        }
+        RelayOutput::ToExecutor(reply)
+    }
+
+    /// Commands without a session address the browser, which is emulated over owned tabs.
+    fn browser_command(&mut self, command: Command, method: &str, out: &mut Vec<RelayOutput>) {
+        match method {
+            "Browser.getVersion" => out.push(command.reply(browser_version())),
+            "Browser.setDownloadBehavior" => out.push(command.reply(json!({}))),
+            "Browser.getWindowForTarget" => out.push(self.window_for_target(&command, None)),
+            "Target.setAutoAttach" => {
+                self.auto_attach = command
+                    .params
+                    .get("autoAttach")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for tab_id in self.tabs.keys().copied().collect::<Vec<_>>() {
+                    self.auto_attach_tab(tab_id, out);
+                }
+                out.push(command.reply(json!({})));
+            }
+            _ if method.starts_with("Target.") => self.target_command(command, None, method, out),
+            _ => out.push(command.fail(-32601, "command requires an attached page session")),
+        }
+    }
+
+    fn session_command(
+        &mut self,
+        command: Command,
+        upstream: Upstream,
+        method: &str,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        if self.is_protected(&upstream) && !works_on_protected_page(method) {
+            out.push(self.refused(
+                &command.id,
+                command.session.clone(),
+                method,
+                &Refusal::ProtectedDomain,
+            ));
+            return;
+        }
+        let tab_id = upstream.tab_id;
+        match method {
+            "Browser.getVersion" => out.push(command.reply(browser_version())),
+            "Browser.setDownloadBehavior" => out.push(command.reply(json!({}))),
+            "Browser.getWindowForTarget" => {
+                out.push(self.window_for_target(&command, Some(tab_id)));
+            }
+            "Runtime.enable" => self.runtime_enable(command, upstream, out),
+            "Runtime.disable" => {
+                let sid = command.session.clone().unwrap_or_default();
+                self.runtime_release(&sid, &upstream, out);
+                out.push(command.reply(json!({})));
+            }
+            "Page.handleJavaScriptDialog" => {
+                self.forward(command, upstream, method, CommandKind::Dialog(tab_id), out);
+            }
+            "Page.navigateToHistoryEntry" => {
+                let kind = CommandKind::HistoryLookup {
+                    params: command.params.clone(),
+                };
+                let lookup = Command {
+                    params: json!({}),
+                    ..command
+                };
+                self.forward(lookup, upstream, "Page.getNavigationHistory", kind, out);
+            }
+            "Page.close" if self.tabs.get(&tab_id).is_some_and(|tab| tab.shared) => {
+                out.push(self.refused(
+                    &command.id,
+                    command.session.clone(),
+                    method,
+                    &Refusal::CookiePolicyBlocked {
+                        method: method.to_owned(),
+                    },
+                ));
+            }
+            "Target.setAutoAttach" => {
+                let mut command = command;
+                // Non-flat children would tunnel commands past the filter.
+                command.params["flatten"] = Value::Bool(true);
+                self.forward(command, upstream, method, CommandKind::Forward, out);
+            }
+            _ if method.starts_with("Target.") => {
+                self.target_command(command, Some(upstream), method, out);
+            }
+            _ => {
+                if method == "Page.navigate" {
+                    out.push(RelayOutput::Diagnostic {
+                        event: "navigate",
+                        page_url: command
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        detail: json!({"tab_id": tab_id}),
+                    });
+                }
+                self.forward(command, upstream, method, CommandKind::Forward, out);
+            }
+        }
+    }
+
+    fn target_command(
+        &mut self,
+        command: Command,
+        upstream: Option<Upstream>,
+        method: &str,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        let requested = command
+            .params
+            .get("targetId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let owned = requested.as_deref().and_then(|id| self.tab_by_target(id));
+        let foreign = Refusal::CookiePolicyBlocked {
+            method: method.to_owned(),
+        };
+        match method {
+            "Target.getTargetInfo" => {
+                let info = match (&requested, owned, &upstream) {
+                    (Some(_), Some(tab_id), _) => self.target_info(tab_id),
+                    (Some(id), None, _) => self
+                        .children
+                        .values()
+                        .find(|child| child.target_id == *id)
+                        .map(|child| self.child_info(child)),
+                    (None, _, Some(up)) => match &up.child {
+                        Some(sid) => self.children.get(sid).map(|child| self.child_info(child)),
+                        None => self.target_info(up.tab_id),
+                    },
+                    (None, _, None) => Some(json!({
+                        "targetId": format!("browser-{}", self.options.session_id),
+                        "type": "browser", "title": "", "url": "", "attached": true,
+                        "canAccessOpener": false,
+                    })),
+                };
+                match info {
+                    Some(info) => out.push(command.reply(json!({"targetInfo": info}))),
+                    None => {
+                        out.push(self.refused(&command.id, command.session, method, &foreign));
+                    }
+                }
+            }
+            "Target.attachToTarget" => match owned {
+                Some(tab_id) => {
+                    let sid = self.attach(tab_id, out);
+                    out.push(command.reply(json!({"sessionId": sid})));
+                }
+                None => out.push(self.refused(&command.id, command.session, method, &foreign)),
+            },
+            "Target.detachFromTarget" => {
+                let sid = command
+                    .params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .or(command.session.as_deref())
+                    .unwrap_or_default()
+                    .to_owned();
+                match self.sessions.get(&sid).cloned() {
+                    // Children belong to the browser's own flat session tree.
+                    Some(Upstream {
+                        tab_id,
+                        child: Some(_),
+                    }) => {
+                        let parent = upstream.unwrap_or(Upstream {
+                            tab_id,
+                            child: None,
+                        });
+                        self.forward(command, parent, method, CommandKind::Forward, out);
+                    }
+                    Some(_) => {
+                        self.detach(&sid, out);
+                        out.push(command.reply(json!({})));
+                    }
+                    None => out.push(self.refused(&command.id, command.session, method, &foreign)),
+                }
+            }
+            "Target.createTarget" => {
+                let creating = self
+                    .pending
+                    .values()
+                    .filter(|pending| matches!(pending.kind, CommandKind::CreateTarget))
+                    .count();
+                if self.tabs.len() + creating >= MAX_TABS_PER_SESSION {
+                    out.push(command.fail(-32000, "session tab limit reached"));
+                    return;
+                }
+                // Window placement and browser contexts are not the agent's to choose.
+                let params = json!({"url": command.params.get("url")});
+                let tag = self.track(&command, None, CommandKind::CreateTarget);
+                out.push(RelayOutput::ToBrowser {
+                    tag: Some(tag),
+                    tab_id: None,
+                    child: None,
+                    method: method.to_owned(),
+                    params,
+                });
+            }
+            "Target.closeTarget" => match owned {
+                Some(tab_id) if !self.tabs.get(&tab_id).is_some_and(|tab| tab.shared) => {
+                    let upstream = Upstream {
+                        tab_id,
+                        child: None,
+                    };
+                    let kind = CommandKind::CloseTarget(tab_id);
+                    self.forward(command, upstream, method, kind, out);
+                }
+                _ => out.push(self.refused(&command.id, command.session, method, &foreign)),
+            },
+            _ => out.push(self.refused(&command.id, command.session, method, &foreign)),
+        }
+    }
+
+    fn track(&mut self, command: &Command, upstream: Option<Upstream>, kind: CommandKind) -> u64 {
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        self.pending.insert(
+            tag,
+            PendingCommand {
+                client_id: command.id.clone(),
+                session: command.session.clone(),
+                upstream,
+                kind,
+                deadline: command.now + self.options.command_timeout,
+            },
+        );
+        tag
+    }
+
+    fn forward(
+        &mut self,
+        command: Command,
+        upstream: Upstream,
+        method: &str,
+        kind: CommandKind,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        let tag = self.track(&command, Some(upstream.clone()), kind);
+        out.push(RelayOutput::ToBrowser {
+            tag: Some(tag),
+            tab_id: Some(upstream.tab_id),
+            child: upstream.child,
+            method: method.to_owned(),
+            params: command.params,
+        });
+    }
+
+    /// `chrome.debugger` offers one CDP session per tab, so `Runtime` is shared by reference count.
+    fn runtime_enable(&mut self, command: Command, upstream: Upstream, out: &mut Vec<RelayOutput>) {
+        let sid = command.session.clone().unwrap_or_default();
+        let state = self.runtime.entry(upstream.clone()).or_default();
+        let first = state.enabled.is_empty();
+        let newly_enabled = state.enabled.insert(sid.clone());
+        if first {
+            let kind = CommandKind::RuntimeEnable(upstream.clone());
+            self.forward(command, upstream, "Runtime.enable", kind, out);
+            return;
+        }
+        if newly_enabled {
+            // The browser announces contexts once; later subscribers get them replayed.
+            for context in &state.contexts {
+                out.push(event(
+                    Some(&sid),
+                    "Runtime.executionContextCreated",
+                    &json!({"context": context}),
+                ));
+            }
+        }
+        out.push(command.reply(json!({})));
+    }
+
+    fn runtime_release(&mut self, sid: &str, upstream: &Upstream, out: &mut Vec<RelayOutput>) {
+        let Some(state) = self.runtime.get_mut(upstream) else {
+            return;
+        };
+        if state.enabled.remove(sid) && state.enabled.is_empty() {
+            self.runtime.remove(upstream);
+            if self.tabs.contains_key(&upstream.tab_id) {
+                out.push(untracked(upstream, "Runtime.disable", json!({})));
+            }
+        }
+    }
+
+    fn attach(&mut self, tab_id: i64, out: &mut Vec<RelayOutput>) -> String {
+        let sid = format!("{}-{}", self.options.session_id, self.next_session);
+        self.next_session += 1;
+        self.sessions.insert(
+            sid.clone(),
+            Upstream {
+                tab_id,
+                child: None,
+            },
+        );
+        out.push(event(
+            None,
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": sid,
+                "targetInfo": self.target_info(tab_id),
+                "waitingForDebugger": false,
+            }),
+        ));
+        sid
+    }
+
+    fn detach(&mut self, sid: &str, out: &mut Vec<RelayOutput>) {
+        let Some(upstream) = self.sessions.remove(sid) else {
+            return;
+        };
+        self.runtime_release(sid, &upstream, out);
+        let target_id = self
+            .tabs
+            .get(&upstream.tab_id)
+            .map(|tab| tab.info.target_id.clone());
+        out.push(event(
+            None,
+            "Target.detachedFromTarget",
+            &json!({"sessionId": sid, "targetId": target_id}),
+        ));
+    }
+
+    /// Process one input of the browser.
+    pub fn on_browser_input(&mut self, input: RelayInput) -> Vec<RelayOutput> {
+        let mut out = Vec::new();
+        match input {
+            RelayInput::Response { tag, result } => self.on_response(tag, result, &mut out),
+            RelayInput::Event {
+                tab_id,
+                child,
+                method,
+                params,
+            } => self.on_event(Upstream { tab_id, child }, &method, params, &mut out),
+            RelayInput::Tab { event, tab, shared } => match event {
+                TabEventKind::Created => self.add_tab(tab, shared, &mut out),
+                TabEventKind::Updated => {
+                    if self.tabs.contains_key(&tab.tab_id) {
+                        self.add_tab(tab, shared, &mut out);
+                    }
+                }
+                TabEventKind::Removed => self.remove_tab(tab.tab_id, &mut out),
+            },
+        }
+        out
+    }
+
+    fn add_tab(&mut self, info: TabInfo, shared: bool, out: &mut Vec<RelayOutput>) {
+        let tab_id = info.tab_id;
+        let tab = self.tabs.entry(tab_id).or_insert_with(|| RelayTab {
+            info: info.clone(),
+            shared,
+            dialogs_seen: false,
+        });
+        tab.shared |= shared;
+        tab.info = merge_tab(&tab.info, info);
+        self.auto_attach_tab(tab_id, out);
+    }
+
+    /// Announce a tab once, as soon as its CDP target is known.
+    fn auto_attach_tab(&mut self, tab_id: i64, out: &mut Vec<RelayOutput>) {
+        let known = self
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|tab| !tab.info.target_id.is_empty());
+        let attached = self
+            .sessions
+            .values()
+            .any(|upstream| upstream.tab_id == tab_id);
+        if self.auto_attach && known && !attached {
+            self.attach(tab_id, out);
+        }
+    }
+
+    fn remove_tab(&mut self, tab_id: i64, out: &mut Vec<RelayOutput>) {
+        let Some(tab) = self.tabs.remove(&tab_id) else {
+            return;
+        };
+        self.runtime.retain(|upstream, _| upstream.tab_id != tab_id);
+        self.children.retain(|_, child| child.tab_id != tab_id);
+        let gone: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, upstream)| upstream.tab_id == tab_id)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in gone {
+            self.sessions.remove(&sid);
+            out.push(event(
+                None,
+                "Target.detachedFromTarget",
+                &json!({"sessionId": sid, "targetId": tab.info.target_id}),
+            ));
+        }
+        // A closed tab never answers its outstanding commands.
+        let orphaned: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                !matches!(pending.kind, CommandKind::CloseTarget(_))
+                    && pending
+                        .upstream
+                        .as_ref()
+                        .is_some_and(|up| up.tab_id == tab_id)
+            })
+            .map(|(tag, _)| *tag)
+            .collect();
+        for tag in orphaned {
+            self.on_response(
+                tag,
+                Err(WireError::new("target_closed", "Target closed")),
+                out,
+            );
+        }
+    }
+
+    fn on_response(
+        &mut self,
+        tag: u64,
+        result: Result<Value, WireError>,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        let Some(pending) = self.pending.remove(&tag) else {
+            return;
+        };
+        let command = Command {
+            id: pending.client_id,
+            session: pending.session,
+            params: Value::Null,
+            now: pending.deadline,
+        };
+        match pending.kind {
+            CommandKind::Forward => {
+                // The page may have moved to a protected domain while the command ran.
+                let hidden = result.is_ok()
+                    && pending
+                        .upstream
+                        .as_ref()
+                        .is_some_and(|upstream| self.is_protected(upstream));
+                if hidden {
+                    out.push(self.refused(
+                        &command.id,
+                        command.session,
+                        "response",
+                        &Refusal::ProtectedDomain,
+                    ));
+                } else {
+                    out.push(command.finish(result));
+                }
+            }
+            CommandKind::RuntimeEnable(upstream) => {
+                if result.is_err() {
+                    self.runtime.remove(&upstream);
+                }
+                out.push(command.finish(result));
+            }
+            CommandKind::Dialog(tab_id) => {
+                let duplicate = result.as_ref().is_err_and(|error| {
+                    error
+                        .message
+                        .to_ascii_lowercase()
+                        .contains(NO_DIALOG_MESSAGE)
+                }) && self.tabs.get(&tab_id).is_some_and(|tab| tab.dialogs_seen);
+                out.push(command.finish(if duplicate { Ok(json!({})) } else { result }));
+            }
+            CommandKind::HistoryLookup { params } => {
+                let history = match result {
+                    Ok(history) => history,
+                    Err(error) => {
+                        out.push(command.finish(Err(error)));
+                        return;
+                    }
+                };
+                let method = "Page.navigateToHistoryEntry";
+                let url = history
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|entry| {
+                        entry.get("id").is_some() && entry.get("id") == params.get("entryId")
+                    })
+                    .and_then(|entry| entry.get("url"))
+                    .and_then(Value::as_str);
+                let checked = url
+                    .ok_or_else(|| Refusal::InvalidConfiguration {
+                        detail: "unknown history entry".to_owned(),
+                    })
+                    .and_then(|url| check_navigation_url(url, &self.options.protected_domains));
+                match (checked, pending.upstream) {
+                    (Ok(()), Some(upstream)) => {
+                        let traverse = Command { params, ..command };
+                        self.forward(traverse, upstream, method, CommandKind::Forward, out);
+                    }
+                    (Err(refusal), _) => {
+                        out.push(self.refused(&command.id, command.session, method, &refusal));
+                    }
+                    (Ok(()), None) => out.push(command.fail(-32000, "Target closed")),
+                }
+            }
+            CommandKind::CreateTarget => {
+                let created = result.and_then(|value| {
+                    serde_json::from_value::<TabInfo>(value.get("tab").cloned().unwrap_or_default())
+                        .map_err(|_| WireError::new("invalid_tab", "browser returned no tab"))
+                });
+                match created {
+                    Ok(tab) => {
+                        out.push(RelayOutput::TabCreated(tab.clone()));
+                        let target_id = tab.target_id.clone();
+                        self.add_tab(tab, false, out);
+                        out.push(command.reply(json!({"targetId": target_id})));
+                    }
+                    Err(error) => out.push(command.finish(Err(error))),
+                }
+            }
+            CommandKind::CloseTarget(tab_id) => {
+                let closed = result.is_ok();
+                out.push(command.finish(result.map(|_| json!({"success": true}))));
+                if closed {
+                    self.remove_tab(tab_id, out);
+                }
+            }
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        source: Upstream,
+        method: &str,
+        params: Value,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        if !self.tabs.contains_key(&source.tab_id) {
+            return;
+        }
+        self.track_page_state(&source, method, &params);
+        // Context events race with `Page.frameNavigated`, so a new context is judged by its own
+        // origin and the end of a context is always reported.
+        let hidden = match method {
+            "Target.detachedFromTarget"
+            | "Runtime.executionContextDestroyed"
+            | "Runtime.executionContextsCleared" => false,
+            "Runtime.executionContextCreated" => params
+                .pointer("/context/origin")
+                .and_then(Value::as_str)
+                .is_some_and(|origin| is_protected_page(origin, &self.options.protected_domains)),
+            _ => self.is_protected(&source),
+        };
+        if hidden {
+            return;
+        }
+        match method {
+            "Target.attachedToTarget" => {
+                let text = |pointer: &str| {
+                    params
+                        .pointer(pointer)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let sid = text("/sessionId");
+                let child = ChildTarget {
+                    tab_id: source.tab_id,
+                    target_id: text("/targetInfo/targetId"),
+                    url: text("/targetInfo/url"),
+                };
+                let upstream = Upstream {
+                    tab_id: source.tab_id,
+                    child: Some(sid.clone()),
+                };
+                if is_protected_page(&child.url, &self.options.protected_domains) {
+                    // Hidden from the executor, but it must not stay paused.
+                    out.push(untracked(
+                        &upstream,
+                        "Runtime.runIfWaitingForDebugger",
+                        json!({}),
+                    ));
+                    return;
+                }
+                self.children.insert(sid.clone(), child);
+                self.sessions.insert(sid, upstream);
+                self.broadcast(&source, method, &params, out);
+            }
+            "Target.detachedFromTarget" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if self.children.remove(sid).is_some() {
+                    if let Some(upstream) = self.sessions.remove(sid) {
+                        self.runtime.remove(&upstream);
+                    }
+                    self.broadcast(&source, method, &params, out);
+                }
+            }
+            // The remaining discovery events may describe tabs of the user.
+            _ if method.starts_with("Target.") => {}
+            _ if method.starts_with("Runtime.") => {
+                self.on_runtime_event(&source, method, &params, out)
+            }
+            _ => {
+                self.broadcast(&source, method, &params, out);
+                if method == "Page.frameNavigated" {
+                    self.synthesize_bfcache_load(&source, &params, out);
+                }
+                if method == "Network.responseReceived" {
+                    out.push(RelayOutput::Diagnostic {
+                        event: "network_response",
+                        page_url: params
+                            .pointer("/response/url")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        detail: json!({
+                            "status": params.pointer("/response/status"),
+                            "type": params.get("type"),
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    fn track_page_state(&mut self, source: &Upstream, method: &str, params: &Value) {
+        match method {
+            "Page.javascriptDialogOpening" => {
+                if let Some(tab) = self.tabs.get_mut(&source.tab_id) {
+                    tab.dialogs_seen = true;
+                }
+            }
+            "Page.frameNavigated" => {
+                let Some(url) = params.pointer("/frame/url").and_then(Value::as_str) else {
+                    return;
+                };
+                let frame_id = params.pointer("/frame/id").and_then(Value::as_str);
+                let is_main = params.pointer("/frame/parentId").is_none_or(Value::is_null);
+                if let Some(child) = source
+                    .child
+                    .as_ref()
+                    .and_then(|sid| self.children.get_mut(sid))
+                {
+                    if is_main || frame_id == Some(child.target_id.as_str()) {
+                        url.clone_into(&mut child.url);
+                    }
+                } else if is_main && let Some(tab) = self.tabs.get_mut(&source.tab_id) {
+                    url.clone_into(&mut tab.info.url);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_runtime_event(
+        &mut self,
+        source: &Upstream,
+        method: &str,
+        params: &Value,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        let page_url = self
+            .tabs
+            .get(&source.tab_id)
+            .map(|tab| tab.info.url.clone());
+        let Some(state) = self.runtime.get_mut(source) else {
+            return;
+        };
+        match method {
+            "Runtime.executionContextCreated" => {
+                if let Some(context) = params.get("context") {
+                    state.contexts.push(context.clone());
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                let id = params.get("executionContextId");
+                state.contexts.retain(|context| context.get("id") != id);
+            }
+            "Runtime.executionContextsCleared" => state.contexts.clear(),
+            "Runtime.consoleAPICalled" => {
+                let text: Vec<&Value> = params
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|arg| arg.get("value"))
+                    .collect();
+                out.push(RelayOutput::Diagnostic {
+                    event: "console",
+                    page_url,
+                    detail: json!({"level": params.get("type"), "args": text}),
+                });
+            }
+            _ => {}
+        }
+        for sid in &state.enabled {
+            out.push(event(Some(sid), method, params));
+        }
+    }
+
+    /// A page restored from the back/forward cache is already loaded and emits no load events,
+    /// which would leave clients waiting forever.
+    fn synthesize_bfcache_load(
+        &self,
+        source: &Upstream,
+        params: &Value,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        if params.get("type").and_then(Value::as_str) != Some("BackForwardCacheRestore") {
+            return;
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let is_main = params.pointer("/frame/parentId").is_none_or(Value::is_null);
+        for (name, page_event) in [
+            ("DOMContentLoaded", "Page.domContentEventFired"),
+            ("load", "Page.loadEventFired"),
+        ] {
+            self.broadcast(
+                source,
+                "Page.lifecycleEvent",
+                &json!({
+                    "frameId": params.pointer("/frame/id"),
+                    "loaderId": params.pointer("/frame/loaderId"),
+                    "name": name,
+                    "timestamp": timestamp,
+                }),
+                out,
+            );
+            if is_main {
+                self.broadcast(source, page_event, &json!({"timestamp": timestamp}), out);
+            }
+        }
+    }
+
+    fn broadcast(
+        &self,
+        source: &Upstream,
+        method: &str,
+        params: &Value,
+        out: &mut Vec<RelayOutput>,
+    ) {
+        out.extend(
+            self.sessions
+                .iter()
+                .filter(|(_, upstream)| *upstream == source)
+                .map(|(sid, _)| event(Some(sid), method, params)),
+        );
+    }
+
+    /// Fail commands whose deadline passed.
+    pub fn expire(&mut self, now: Instant) -> Vec<RelayOutput> {
+        let expired: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.deadline <= now)
+            .map(|(tag, _)| *tag)
+            .collect();
+        let mut out = Vec::new();
+        for tag in expired {
+            let error = WireError::new("timeout", "CDP command timed out");
+            self.on_response(tag, Err(error), &mut out);
+        }
+        out
+    }
+
+    /// Undo tab-wide state so the next executor starts from a clean browser session.
+    #[must_use]
+    pub fn reset_browser_state(&self) -> Vec<RelayOutput> {
+        let attached: BTreeSet<i64> = self
+            .sessions
+            .values()
+            .map(|upstream| upstream.tab_id)
+            .collect();
+        attached
+            .into_iter()
+            .flat_map(|tab_id| {
+                let upstream = Upstream {
+                    tab_id,
+                    child: None,
+                };
+                [
+                    // A forgotten interception would leave the page's requests hanging.
+                    ("Fetch.disable", json!({})),
+                    (
+                        "Target.setAutoAttach",
+                        json!({"autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true}),
+                    ),
+                    ("Runtime.disable", json!({})),
+                    ("Network.disable", json!({})),
+                    ("Page.disable", json!({})),
+                ]
+                .map(|(method, params)| untracked(&upstream, method, params))
+            })
+            .collect()
+    }
+
+    fn is_protected(&self, upstream: &Upstream) -> bool {
+        let hidden = |url: &str| is_protected_page(url, &self.options.protected_domains);
+        let tab_hidden = self
+            .tabs
+            .get(&upstream.tab_id)
+            .is_some_and(|tab| hidden(&tab.info.url));
+        let child_hidden = upstream
+            .child
+            .as_ref()
+            .and_then(|sid| self.children.get(sid))
+            .is_some_and(|child| hidden(&child.url));
+        tab_hidden || child_hidden
+    }
+
+    fn tab_by_target(&self, target_id: &str) -> Option<i64> {
+        self.tabs
+            .values()
+            .find(|tab| !target_id.is_empty() && tab.info.target_id == target_id)
+            .map(|tab| tab.info.tab_id)
+    }
+
+    fn target_info(&self, tab_id: i64) -> Option<Value> {
+        let tab = self.tabs.get(&tab_id)?;
+        let hidden = is_protected_page(&tab.info.url, &self.options.protected_domains);
+        let (url, title) = if hidden {
+            ("about:blank", "")
+        } else {
+            (tab.info.url.as_str(), tab.info.title.as_str())
+        };
+        Some(json!({
+            "targetId": tab.info.target_id, "type": "page", "title": title, "url": url,
+            "attached": true, "canAccessOpener": false,
+            "browserContextId": format!("context-{}", self.options.session_id),
+        }))
+    }
+
+    fn child_info(&self, child: &ChildTarget) -> Value {
+        json!({
+            "targetId": child.target_id, "type": "iframe", "title": "", "url": child.url,
+            "attached": true, "canAccessOpener": false,
+            "browserContextId": format!("context-{}", self.options.session_id),
+        })
+    }
+
+    fn window_for_target(&self, command: &Command, tab_id: Option<i64>) -> RelayOutput {
+        let requested = command.params.get("targetId").and_then(Value::as_str);
+        let owned = match requested {
+            Some(target_id) => self.tab_by_target(target_id),
+            None => tab_id,
+        };
+        if owned.is_some() {
+            // The real geometry belongs to the user's window and cannot be changed anyway.
+            command.reply(json!({"windowId": 1, "bounds": {"windowState": "normal"}}))
+        } else {
+            command.fail(-32000, "No target with given id found")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Command {
+    id: Value,
+    session: Option<String>,
+    params: Value,
+    now: Instant,
+}
+
+impl Command {
+    fn reply(&self, result: Value) -> RelayOutput {
+        let mut reply = json!({"id": self.id, "result": result});
+        if let Some(session) = &self.session {
+            reply["sessionId"] = Value::String(session.clone());
+        }
+        RelayOutput::ToExecutor(reply)
+    }
+
+    fn fail(&self, code: i64, message: &str) -> RelayOutput {
+        reply_error(&self.id, self.session.clone(), code, message)
+    }
+
+    fn finish(&self, result: Result<Value, WireError>) -> RelayOutput {
+        match result {
+            Ok(value) => self.reply(object_or_empty(value)),
+            Err(error) => self.fail(error.code.as_i64().unwrap_or(-32000), &error.message),
+        }
+    }
+}
+
+fn works_on_protected_page(method: &str) -> bool {
+    matches!(
+        method,
+        // Leaving or closing the page, and housekeeping that reveals nothing about it.
+        "Page.navigate"
+            | "Page.close"
+            | "Page.enable"
+            | "Runtime.enable"
+            | "Runtime.disable"
+            | "Runtime.runIfWaitingForDebugger"
+            | "Fetch.disable"
+            | "Network.disable"
+            | "Target.setAutoAttach"
+            | "Target.getTargetInfo"
+            | "Target.closeTarget"
+            | "Target.detachFromTarget"
+    )
+}
+
+fn browser_version() -> Value {
+    // CDP clients parse a Chrome product string; 125 is the extension's minimum version.
+    json!({
+        "protocolVersion": "1.3",
+        "product": "Chrome/125.0.0.0",
+        "revision": "",
+        "userAgent": concat!("oxi-browser-use/", env!("CARGO_PKG_VERSION"), " Chrome/125.0.0.0"),
+        "jsVersion": "",
+    })
+}
+
+fn merge_tab(known: &TabInfo, update: TabInfo) -> TabInfo {
+    TabInfo {
+        // A lifecycle update may arrive without the debugger's target identifier.
+        target_id: if update.target_id.is_empty() {
+            known.target_id.clone()
+        } else {
+            update.target_id
+        },
+        url: if update.url.is_empty() {
+            known.url.clone()
+        } else {
+            update.url
+        },
+        ..update
+    }
+}
+
+fn event(session: Option<&str>, method: &str, params: &Value) -> RelayOutput {
+    let mut message = Map::new();
+    message.insert("method".to_owned(), Value::String(method.to_owned()));
+    message.insert("params".to_owned(), object_or_empty(params.clone()));
+    if let Some(session) = session {
+        message.insert("sessionId".to_owned(), Value::String(session.to_owned()));
+    }
+    RelayOutput::ToExecutor(Value::Object(message))
+}
+
+fn reply_error(id: &Value, session: Option<String>, code: i64, message: &str) -> RelayOutput {
+    let mut reply = json!({"id": id, "error": {"code": code, "message": message}});
+    if let Some(session) = session {
+        reply["sessionId"] = Value::String(session);
+    }
+    RelayOutput::ToExecutor(reply)
+}
+
+fn untracked(upstream: &Upstream, method: &str, params: Value) -> RelayOutput {
+    RelayOutput::ToBrowser {
+        tag: None,
+        tab_id: Some(upstream.tab_id),
+        child: upstream.child.clone(),
+        method: method.to_owned(),
+        params,
+    }
+}
+
+/// Secret endpoint of one session, claimable by one executor at a time.
+#[derive(Debug)]
+pub struct CdpEndpoint {
+    path: String,
+    bound: AtomicBool,
+}
+
+impl CdpEndpoint {
+    /// Create an endpoint for a 128-bit hex token.
+    #[must_use]
+    pub fn new(token: &str) -> Self {
+        Self {
+            path: format!("/session/{token}"),
+            bound: AtomicBool::new(false),
+        }
+    }
+
+    /// Secret HTTP path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether an executor is connected.
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        self.bound.load(Ordering::Acquire)
+    }
+}
+
+/// Exclusive use of an endpoint by one executor.
+#[derive(Debug)]
+struct ExecutorClaim(Arc<CdpEndpoint>);
+
+impl Drop for ExecutorClaim {
+    fn drop(&mut self) {
+        self.0.bound.store(false, Ordering::Release);
+    }
+}
+
+struct UpgradeCheck<'a> {
+    endpoint: &'a Arc<CdpEndpoint>,
+    claim: &'a mut Option<ExecutorClaim>,
+}
+
+impl Callback for UpgradeCheck<'_> {
+    fn on_request(
+        self,
+        request: &UpgradeRequest,
+        response: UpgradeResponse,
+    ) -> Result<UpgradeResponse, ErrorResponse> {
+        // Web pages always send `Origin`; the executor never does.
+        if request.headers().contains_key(header::ORIGIN) {
+            return Err(rejection(StatusCode::FORBIDDEN, "origin not allowed"));
+        }
+        let presented = request
+            .uri()
+            .path_and_query()
+            .map_or("", |path| path.as_str());
+        if !constant_time_eq(presented.as_bytes(), self.endpoint.path.as_bytes()) {
+            return Err(rejection(StatusCode::NOT_FOUND, "unknown session"));
+        }
+        if self.endpoint.bound.swap(true, Ordering::AcqRel) {
+            return Err(rejection(StatusCode::CONFLICT, "executor already bound"));
+        }
+        *self.claim = Some(ExecutorClaim(Arc::clone(self.endpoint)));
+        Ok(response)
+    }
+}
+
+fn rejection(status: StatusCode, body: &str) -> ErrorResponse {
+    let mut response = ErrorResponse::new(Some(body.to_owned()));
+    *response.status_mut() = status;
+    response
+}
+
+/// Authenticated executor connection.
+#[derive(Debug)]
+pub struct ExecutorSocket<S> {
+    socket: WebSocketStream<S>,
+    _claim: ExecutorClaim,
+}
+
+/// Authenticate a WebSocket upgrade and claim the endpoint.
+pub async fn accept_executor<S>(
+    stream: S,
+    endpoint: &Arc<CdpEndpoint>,
+) -> Result<ExecutorSocket<S>, WsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut claim = None;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));
+    let check = UpgradeCheck {
+        endpoint,
+        claim: &mut claim,
+    };
+    // A failed handshake drops the claim and frees the endpoint again.
+    let handshake = tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config));
+    let socket = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .map_err(|_| WsError::Io(std::io::ErrorKind::TimedOut.into()))??;
+    match claim {
+        Some(claim) => Ok(ExecutorSocket {
+            socket,
+            _claim: claim,
+        }),
+        None => Err(WsError::ConnectionClosed),
+    }
+}
+
+/// How an executor connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayEnd {
+    /// The executor closed normally; the session stays available.
+    Graceful,
+    /// The executor closed with an explicit abort code.
+    Cancelled,
+    /// The executor vanished or broke the protocol.
+    Crashed,
+    /// The session or its browser connection ended first.
+    SessionEnded,
+}
+
+/// Hooks of the owning daemon.
+pub trait RelayObserver: Send + Sync {
+    /// The executor sent a message.
+    fn on_activity(&self);
+    /// A tab was created for the session.
+    fn on_tab_created(&self, tab: TabInfo);
+    /// Offer a detail for the redacted local journal.
+    fn on_diagnostic(&self, event: &'static str, page_url: Option<&str>, detail: &Value);
+}
+
+/// Serve one executor until either side ends.
+pub async fn run_relay<S, O>(
+    executor: ExecutorSocket<S>,
+    mut engine: RelayEngine,
+    link: &ProfileLink,
+    channel: (mpsc::Sender<RelayInput>, mpsc::Receiver<RelayInput>),
+    mut stop: watch::Receiver<bool>,
+    observer: &O,
+) -> RelayEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    O: RelayObserver,
+{
+    let (replies, mut inputs) = channel;
+    let ExecutorSocket { mut socket, _claim } = executor;
+    let mut ticks = tokio::time::interval(Duration::from_millis(250));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let end = loop {
+        let outputs = tokio::select! {
+            message = socket.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    observer.on_activity();
+                    engine.on_executor_message(text.as_str(), Instant::now())
+                }
+                Some(Ok(Message::Binary(_))) => break RelayEnd::Crashed,
+                Some(Ok(Message::Close(frame))) => {
+                    // A close without a code is what plain `WebSocket.close()` sends.
+                    break match frame.map(|frame| frame.code) {
+                        None | Some(CloseCode::Normal | CloseCode::Away | CloseCode::Status) => {
+                            RelayEnd::Graceful
+                        }
+                        Some(_) => RelayEnd::Cancelled,
+                    };
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(_)) | None => break RelayEnd::Crashed,
+            },
+            Some(input) = inputs.recv() => engine.on_browser_input(input),
+            _ = ticks.tick() => engine.expire(Instant::now()),
+            () = wait_for_flag(&mut stop) => break RelayEnd::SessionEnded,
+            () = link.wait_closed() => break RelayEnd::SessionEnded,
+        };
+        if apply(&mut engine, outputs, &mut socket, link, &replies, observer)
+            .await
+            .is_err()
+        {
+            break RelayEnd::Crashed;
+        }
+    };
+    if end == RelayEnd::Graceful {
+        for output in engine.reset_browser_state() {
+            // Best effort; the session may be closing at the same time.
+            let _ = forward_to_browser(&engine, output, link, &replies).await;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+    end
+}
+
+struct ExecutorGone;
+
+async fn apply<S, O>(
+    engine: &mut RelayEngine,
+    outputs: Vec<RelayOutput>,
+    socket: &mut WebSocketStream<S>,
+    link: &ProfileLink,
+    replies: &mpsc::Sender<RelayInput>,
+    observer: &O,
+) -> Result<(), ExecutorGone>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    O: RelayObserver,
+{
+    let mut queue = std::collections::VecDeque::from(outputs);
+    while let Some(output) = queue.pop_front() {
+        match output {
+            RelayOutput::ToExecutor(message) => {
+                let send = socket.send(Message::text(message.to_string()));
+                match tokio::time::timeout(WRITE_TIMEOUT, send).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => return Err(ExecutorGone),
+                }
+            }
+            RelayOutput::TabCreated(tab) => observer.on_tab_created(tab),
+            RelayOutput::Diagnostic {
+                event,
+                page_url,
+                detail,
+            } => observer.on_diagnostic(event, page_url.as_deref(), &detail),
+            to_browser @ RelayOutput::ToBrowser { tag, .. } => {
+                let sent = forward_to_browser(engine, to_browser, link, replies).await;
+                if let (Err(refusal), Some(tag)) = (sent, tag) {
+                    let error = WireError::new(refusal_code(&refusal), &refusal.to_string());
+                    queue.extend(engine.on_browser_input(RelayInput::Response {
+                        tag,
+                        result: Err(error),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn forward_to_browser(
+    engine: &RelayEngine,
+    output: RelayOutput,
+    link: &ProfileLink,
+    replies: &mpsc::Sender<RelayInput>,
+) -> Result<(), Refusal> {
+    let RelayOutput::ToBrowser {
+        tag,
+        tab_id,
+        child,
+        method,
+        params,
+    } = output
+    else {
+        return Ok(());
+    };
+    link.send_cdp(
+        &engine.options.session_id,
+        tab_id,
+        child,
+        method,
+        params,
+        tag.map(|tag| (tag, replies.clone())),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(tab_id: i64) -> TabInfo {
+        TabInfo {
+            tab_id,
+            target_id: format!("T{tab_id}"),
+            url: "https://a.example/".into(),
+            title: "A".into(),
+        }
+    }
+
+    fn engine() -> RelayEngine {
+        let options = RelayOptions {
+            session_id: "s".into(),
+            protected_domains: vec!["bank.example".into()],
+            command_timeout: Duration::from_secs(1),
+        };
+        RelayEngine::new(options, vec![(tab(1), false), (tab(2), true)])
+    }
+
+    fn send(engine: &mut RelayEngine, message: Value) -> Vec<RelayOutput> {
+        engine.on_executor_message(&message.to_string(), Instant::now())
+    }
+
+    fn browser_event(engine: &mut RelayEngine, method: &str, params: Value) -> Vec<RelayOutput> {
+        engine.on_browser_input(RelayInput::Event {
+            tab_id: 1,
+            child: None,
+            method: method.into(),
+            params,
+        })
+    }
+
+    fn executor_messages(outputs: &[RelayOutput]) -> Vec<Value> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                RelayOutput::ToExecutor(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn browser_commands(outputs: &[RelayOutput]) -> Vec<(Option<u64>, String)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                RelayOutput::ToBrowser { tag, method, .. } => Some((*tag, method.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn attach(engine: &mut RelayEngine, target: &str) -> String {
+        let outputs = send(
+            engine,
+            json!({"id": 1, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}),
+        );
+        executor_messages(&outputs)
+            .last()
+            .and_then(|reply| reply.pointer("/result/sessionId"))
+            .and_then(Value::as_str)
+            .expect("attached")
+            .to_owned()
+    }
+
+    fn error_data(outputs: &[RelayOutput]) -> Option<String> {
+        executor_messages(outputs)
+            .last()?
+            .pointer("/error/data")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn auto_attach_announces_only_session_tabs() {
+        let mut engine = engine();
+        let outputs = send(
+            &mut engine,
+            json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}}),
+        );
+        let messages = executor_messages(&outputs);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["params"]["targetInfo"]["targetId"], "T1");
+        assert_eq!(messages[2], json!({"id": 1, "result": {}}));
+        let created = engine.on_browser_input(RelayInput::Tab {
+            event: TabEventKind::Created,
+            tab: tab(3),
+            shared: false,
+        });
+        assert_eq!(
+            executor_messages(&created)[0]["method"],
+            "Target.attachedToTarget"
+        );
+    }
+
+    #[test]
+    fn foreign_targets_and_blocked_methods_never_reach_the_browser() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        for (method, params) in [
+            ("Target.attachToTarget", json!({"targetId": "USER"})),
+            ("Target.closeTarget", json!({"targetId": "USER"})),
+            // Shared by the owner: usable, but not closable.
+            ("Target.closeTarget", json!({"targetId": "T2"})),
+            ("Target.getTargetInfo", json!({"targetId": "USER"})),
+            ("Target.getTargets", json!({})),
+            ("Network.getAllCookies", json!({})),
+            ("Storage.getCookies", json!({})),
+            ("Browser.close", json!({})),
+        ] {
+            for session in [None, Some(&sid)] {
+                let mut message = json!({"id": 5, "method": method, "params": params});
+                if let Some(session) = session {
+                    message["sessionId"] = json!(session);
+                }
+                let outputs = send(&mut engine, message);
+                assert!(browser_commands(&outputs).is_empty(), "{method}");
+                assert_eq!(
+                    error_data(&outputs).as_deref(),
+                    Some("cookie_policy_blocked"),
+                    "{method}"
+                );
+            }
+        }
+        // Page commands without a session are refused as well.
+        let outputs = send(&mut engine, json!({"id": 6, "method": "Runtime.evaluate"}));
+        assert!(browser_commands(&outputs).is_empty());
+    }
+
+    #[test]
+    fn runtime_is_reference_counted_and_contexts_are_replayed() {
+        let mut engine = engine();
+        let first = attach(&mut engine, "T1");
+        let second = attach(&mut engine, "T1");
+        let enable = |sid: &str| json!({"id": 2, "sessionId": sid, "method": "Runtime.enable"});
+        let disable = |sid: &str| json!({"id": 3, "sessionId": sid, "method": "Runtime.disable"});
+
+        let outputs = send(&mut engine, enable(&first));
+        assert_eq!(browser_commands(&outputs).len(), 1);
+        let context = json!({"context": {"id": 7}});
+        let outputs = browser_event(&mut engine, "Runtime.executionContextCreated", context);
+        assert_eq!(executor_messages(&outputs).len(), 1);
+
+        let outputs = send(&mut engine, enable(&second));
+        assert!(browser_commands(&outputs).is_empty());
+        let messages = executor_messages(&outputs);
+        assert_eq!(messages[0]["params"]["context"]["id"], 7);
+        assert_eq!(messages[0]["sessionId"], json!(second));
+
+        assert!(browser_commands(&send(&mut engine, disable(&first))).is_empty());
+        // Disabling twice must not release the other session's reference.
+        assert!(browser_commands(&send(&mut engine, disable(&first))).is_empty());
+        let outputs = send(&mut engine, disable(&second));
+        assert_eq!(browser_commands(&outputs)[0].1, "Runtime.disable");
+    }
+
+    #[test]
+    fn duplicate_dialog_error_is_absorbed_only_after_a_dialog() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        let handle = json!({"id": 4, "sessionId": sid, "method": "Page.handleJavaScriptDialog", "params": {"accept": true}});
+        let failure = || Err(WireError::new("cdp", "No dialog is showing"));
+
+        let outputs = send(&mut engine, handle.clone());
+        let tag = browser_commands(&outputs)[0].0.expect("tag");
+        let outputs = engine.on_browser_input(RelayInput::Response {
+            tag,
+            result: failure(),
+        });
+        assert!(executor_messages(&outputs)[0].get("error").is_some());
+
+        browser_event(&mut engine, "Page.javascriptDialogOpening", json!({}));
+        let outputs = send(&mut engine, handle);
+        let tag = browser_commands(&outputs)[0].0.expect("tag");
+        let outputs = engine.on_browser_input(RelayInput::Response {
+            tag,
+            result: failure(),
+        });
+        assert_eq!(executor_messages(&outputs)[0]["result"], json!({}));
+    }
+
+    #[test]
+    fn bfcache_restore_synthesizes_load_events_once() {
+        let mut engine = engine();
+        attach(&mut engine, "T1");
+        let frame = json!({"id": "F", "loaderId": "L", "url": "https://a.example/back"});
+        let names = |outputs: &[RelayOutput]| -> Vec<String> {
+            executor_messages(outputs)
+                .iter()
+                .filter_map(|message| message["method"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let outputs = browser_event(
+            &mut engine,
+            "Page.frameNavigated",
+            json!({"frame": frame, "type": "Navigation"}),
+        );
+        assert_eq!(names(&outputs), ["Page.frameNavigated"]);
+        let outputs = browser_event(
+            &mut engine,
+            "Page.frameNavigated",
+            json!({"frame": frame, "type": "BackForwardCacheRestore"}),
+        );
+        assert_eq!(
+            names(&outputs),
+            [
+                "Page.frameNavigated",
+                "Page.lifecycleEvent",
+                "Page.domContentEventFired",
+                "Page.lifecycleEvent",
+                "Page.loadEventFired",
+            ]
+        );
+    }
+
+    #[test]
+    fn protected_page_is_neither_observable_nor_drivable() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        let evaluate = json!({"id": 5, "sessionId": sid, "method": "Runtime.evaluate", "params": {"expression": "1"}});
+        let outputs = send(&mut engine, evaluate.clone());
+        let tag = browser_commands(&outputs)[0].0.expect("tag");
+
+        let navigated = json!({"frame": {"id": "F", "url": "https://www.bank.example/"}});
+        assert!(browser_event(&mut engine, "Page.frameNavigated", navigated).is_empty());
+        // An answer that was already on its way is withheld too.
+        let outputs = engine.on_browser_input(RelayInput::Response {
+            tag,
+            result: Ok(json!({"result": {"value": "secret"}})),
+        });
+        assert_eq!(error_data(&outputs).as_deref(), Some("protected_domain"));
+        let outputs = send(&mut engine, evaluate);
+        assert_eq!(error_data(&outputs).as_deref(), Some("protected_domain"));
+        assert!(browser_event(&mut engine, "Network.responseReceived", json!({})).is_empty());
+
+        let leave = json!({"id": 6, "sessionId": sid, "method": "Page.navigate", "params": {"url": "https://a.example/"}});
+        assert_eq!(browser_commands(&send(&mut engine, leave)).len(), 1);
+    }
+
+    #[test]
+    fn history_traversal_checks_the_destination() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        let history = json!({"entries": [
+            {"id": 1, "url": "chrome-extension://abc/page.html"},
+            {"id": 2, "url": "https://a.example/ok"},
+        ]});
+        for (entry, allowed) in [(1, false), (2, true), (3, false)] {
+            let outputs = send(
+                &mut engine,
+                json!({"id": 7, "sessionId": sid, "method": "Page.navigateToHistoryEntry", "params": {"entryId": entry}}),
+            );
+            let (tag, method) = browser_commands(&outputs).remove(0);
+            assert_eq!(method, "Page.getNavigationHistory");
+            let outputs = engine.on_browser_input(RelayInput::Response {
+                tag: tag.expect("tag"),
+                result: Ok(history.clone()),
+            });
+            assert_eq!(!browser_commands(&outputs).is_empty(), allowed, "{entry}");
+        }
+    }
+
+    #[test]
+    fn removed_tab_detaches_and_fails_outstanding_commands() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        send(
+            &mut engine,
+            json!({"id": 8, "sessionId": sid, "method": "Page.reload"}),
+        );
+        let outputs = engine.on_browser_input(RelayInput::Tab {
+            event: TabEventKind::Removed,
+            tab: tab(1),
+            shared: false,
+        });
+        let messages = executor_messages(&outputs);
+        assert_eq!(messages[0]["method"], "Target.detachedFromTarget");
+        assert_eq!(messages[1]["error"]["message"], "Target closed");
+    }
+
+    #[test]
+    fn overdue_commands_time_out() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        send(
+            &mut engine,
+            json!({"id": 9, "sessionId": sid, "method": "Page.reload"}),
+        );
+        assert!(engine.expire(Instant::now()).is_empty());
+        let outputs = engine.expire(Instant::now() + Duration::from_secs(2));
+        assert_eq!(executor_messages(&outputs)[0]["id"], 9);
+    }
+}
