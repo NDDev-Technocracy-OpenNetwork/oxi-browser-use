@@ -291,6 +291,57 @@ fn daemon_answers_every_query_command() {
     }
     let ownership = home.json(&["--json", "session", "ownership", "abc"]);
     assert_eq!(ownership["error"]["code"], "browser_unavailable");
+    let attach_missing = home.json(&[
+        "--json",
+        "session",
+        "attach-owner-tab",
+        "--origin",
+        "https://app.example",
+        "--purpose",
+        "check",
+        "--browser",
+        "chrome",
+        "--profile",
+        "Default",
+    ]);
+    assert_eq!(attach_missing["error"]["code"], "browser_unavailable");
+    let attach_restricted = home.json(&[
+        "--json",
+        "session",
+        "attach-owner-tab",
+        "--origin",
+        "chrome://settings",
+        "--purpose",
+        "check",
+        "--browser",
+        "chrome",
+        "--profile",
+        "Default",
+    ]);
+    assert_eq!(attach_restricted["error"]["code"], "protected_domain");
+    let detach_missing = home.json(&[
+        "--json",
+        "session",
+        "detach",
+        "lease-1",
+        "--digest",
+        &digest,
+        "--browser",
+        "chrome",
+        "--profile",
+        "Default",
+    ]);
+    assert_eq!(detach_missing["error"]["code"], "browser_unavailable");
+    let audit_missing = home.json(&[
+        "--json",
+        "session",
+        "audit",
+        "--browser",
+        "chrome",
+        "--profile",
+        "Default",
+    ]);
+    assert_eq!(audit_missing["error"]["code"], "browser_unavailable");
     let revoke: Vec<&str> = ["--json", "revoke"].into_iter().chain(profile).collect();
     assert_eq!(home.json(&revoke)["drained_sessions"], 0);
 }

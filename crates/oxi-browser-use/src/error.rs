@@ -82,6 +82,7 @@ pub fn refusal_code(refusal: &Refusal) -> &'static str {
         Refusal::HandoffInProgress => "handoff_in_progress",
         Refusal::InvalidConfiguration { .. } => "invalid_configuration",
         Refusal::Timeout { .. } => "timeout",
+        Refusal::TargetNotFound { .. } => "target_not_found",
     }
 }
 

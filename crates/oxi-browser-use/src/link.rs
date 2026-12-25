@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use oxi_browser_use_contract::Refusal;
+use oxi_browser_use_contract::{OwnerTabAuditEntry, Refusal};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -16,6 +16,55 @@ use crate::wire::{
     CloseReason, ExtensionCleanupReport, ExtensionMessage, HostMessage, OwnerHandoffState,
     TabEventKind, TabInfo, WireError,
 };
+
+/// Parameters forwarded to the extension to match and borrow a single owner tab.
+#[derive(Debug, Clone)]
+pub struct OwnerTabAttachParams {
+    /// Unique lease identifier.
+    pub lease_id: String,
+    /// Task identifier.
+    pub task_id: String,
+    /// Agent identifier.
+    pub agent_id: String,
+    /// Canonical allowed web origin (`scheme://host[:port]`).
+    pub allowed_origin: String,
+    /// Optional URL prefix constraint within `allowed_origin`.
+    pub url_prefix: Option<String>,
+    /// Optional explicit tab identifier within `allowed_origin`.
+    pub tab_id: Option<i64>,
+    /// Bounded non-secret purpose string.
+    pub purpose: String,
+    /// Bounded lease duration in seconds (<= 900).
+    pub lease_ttl_secs: u32,
+}
+
+/// Extension confirmation of an attached `owner_borrowed` tab.
+#[derive(Debug, Clone)]
+pub struct OwnerTabAttachReply {
+    /// Single matched tab (`owner_borrowed`).
+    pub tab: TabInfo,
+    /// Canonical allowed web origin enforced by the extension.
+    pub allowed_origin: String,
+    /// Grant timestamp in Unix ms.
+    pub granted_at_unix_ms: u64,
+    /// Expiry timestamp in Unix ms.
+    pub expires_at_unix_ms: u64,
+}
+
+/// Extension confirmation of a detach-only owner-tab release.
+#[derive(Debug, Clone)]
+pub struct OwnerTabDetachReply {
+    /// Detached lease identifier.
+    pub lease_id: String,
+    /// Detached session identifier.
+    pub session_id: String,
+    /// Tab identifier whose debugger was detached.
+    pub tab_id: i64,
+    /// Whether the owner's tab remained open.
+    pub tab_preserved: bool,
+    /// Safe detach reason.
+    pub reason: String,
+}
 
 /// Messages queued towards the bridge before senders wait.
 const OUTBOUND_QUEUE: usize = 256;
@@ -57,6 +106,9 @@ enum WaitKind {
     Open,
     Cleanup,
     OwnerHandoff,
+    OwnerTabAttach,
+    OwnerTabDetach,
+    OwnerTabAudit,
 }
 
 type Pending = HashMap<u64, (u64, mpsc::Sender<RelayInput>)>;
@@ -218,6 +270,122 @@ impl ProfileLink {
         }
     }
 
+    /// Ask the extension to locally match and attach a single existing owner tab (`owner_borrowed`).
+    pub async fn attach_owner_tab(
+        &self,
+        session: &OwnedSession,
+        params: OwnerTabAttachParams,
+    ) -> Result<OwnerTabAttachReply, Refusal> {
+        let message = HostMessage::OwnerTabAttach {
+            lease_id: params.lease_id,
+            session_id: session.session_id.clone(),
+            generation: session.generation.secret().to_owned(),
+            reclaim_digest: session.generation.digest().to_owned(),
+            task_id: params.task_id,
+            agent_id: params.agent_id,
+            allowed_origin: params.allowed_origin,
+            url_prefix: params.url_prefix,
+            tab_id: params.tab_id,
+            purpose: params.purpose,
+            lease_ttl_secs: params.lease_ttl_secs,
+        };
+        let answer = self
+            .exchange(
+                &session.session_id,
+                WaitKind::OwnerTabAttach,
+                &message,
+                self.reply_timeout,
+            )
+            .await?;
+        match answer {
+            ExtensionMessage::OwnerTabAttached {
+                tab: Some(tab),
+                allowed_origin,
+                granted_at_unix_ms,
+                expires_at_unix_ms,
+                error: None,
+                ..
+            } => Ok(OwnerTabAttachReply {
+                tab,
+                allowed_origin,
+                granted_at_unix_ms,
+                expires_at_unix_ms,
+            }),
+            ExtensionMessage::OwnerTabAttached {
+                error: Some(error), ..
+            } => Err(wire_error_to_refusal(&error)),
+            _ => Err(unavailable("owner_tab_attach_failed")),
+        }
+    }
+
+    /// Ask the extension to strictly detach `chrome.debugger` from a borrowed owner tab (never close).
+    pub async fn detach_owner_tab(
+        &self,
+        lease_id: &str,
+        session: &OwnedSession,
+        reason: &str,
+    ) -> Result<OwnerTabDetachReply, Refusal> {
+        let message = HostMessage::OwnerTabDetach {
+            lease_id: lease_id.to_owned(),
+            session_id: session.session_id.clone(),
+            generation: session.generation.secret().to_owned(),
+            reclaim_digest: session.generation.digest().to_owned(),
+            reason: reason.to_owned(),
+        };
+        let answer = self
+            .exchange(
+                &session.session_id,
+                WaitKind::OwnerTabDetach,
+                &message,
+                self.reply_timeout,
+            )
+            .await?;
+        match answer {
+            ExtensionMessage::OwnerTabDetached {
+                lease_id,
+                session_id,
+                tab_id,
+                tab_preserved,
+                reason,
+                error: None,
+            } => Ok(OwnerTabDetachReply {
+                lease_id,
+                session_id,
+                tab_id,
+                tab_preserved,
+                reason,
+            }),
+            ExtensionMessage::OwnerTabDetached {
+                error: Some(error), ..
+            } => Err(wire_error_to_refusal(&error)),
+            _ => Err(unavailable("owner_tab_detach_failed")),
+        }
+    }
+
+    /// Query bounded metadata-only owner-tab audit entries stored in the extension.
+    pub async fn owner_tab_audit(
+        &self,
+        request_id: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<OwnerTabAuditEntry>, Refusal> {
+        let message = HostMessage::OwnerTabAuditQuery {
+            request_id: request_id.to_owned(),
+            limit,
+        };
+        let answer = self
+            .exchange(
+                request_id,
+                WaitKind::OwnerTabAudit,
+                &message,
+                self.reply_timeout,
+            )
+            .await?;
+        match answer {
+            ExtensionMessage::OwnerTabAuditResult { entries, .. } => Ok(entries),
+            _ => Err(unavailable("owner_tab_audit_failed")),
+        }
+    }
+
     /// Settle waiting requests and return the message if the daemon has to act on it as well.
     ///
     /// Relay answers go through the same queue as events, which preserves the browser's order.
@@ -254,6 +422,22 @@ impl ProfileLink {
             ExtensionMessage::HandoffState { ref session_id, .. } => {
                 settle(&session_id.clone(), WaitKind::OwnerHandoff, message.clone());
                 Some(message)
+            }
+            ExtensionMessage::OwnerTabAttached { ref session_id, .. } => {
+                settle(&session_id.clone(), WaitKind::OwnerTabAttach, message);
+                None
+            }
+            ExtensionMessage::OwnerTabDetached { ref session_id, .. } => {
+                settle(
+                    &session_id.clone(),
+                    WaitKind::OwnerTabDetach,
+                    message.clone(),
+                );
+                Some(message)
+            }
+            ExtensionMessage::OwnerTabAuditResult { ref request_id, .. } => {
+                settle(&request_id.clone(), WaitKind::OwnerTabAudit, message);
+                None
             }
             other => Some(other),
         }
@@ -342,4 +526,25 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer.write_all(&len.to_ne_bytes()).await?;
     writer.write_all(payload).await?;
     writer.flush().await
+}
+
+fn wire_error_to_refusal(error: &WireError) -> Refusal {
+    let code = error.code.as_str().unwrap_or("browser_unavailable");
+    let message = if error.message.is_empty() {
+        code.to_owned()
+    } else {
+        error.message.clone()
+    };
+    match code {
+        "target_not_found" => Refusal::TargetNotFound { reason: message },
+        "protected_domain" => Refusal::ProtectedDomain,
+        "unauthorized_caller" => Refusal::UnauthorizedCaller { reason: message },
+        "invalid_configuration" | "invalid_message" => {
+            Refusal::InvalidConfiguration { detail: message }
+        }
+        "handoff_in_progress" => Refusal::HandoffInProgress,
+        "timeout" => Refusal::Timeout { timeout_ms: 5_000 },
+        "cookie_policy_blocked" => Refusal::CookiePolicyBlocked { method: message },
+        _ => Refusal::BrowserUnavailable { reason: message },
+    }
 }

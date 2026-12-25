@@ -18,8 +18,8 @@ use oxi_browser_use::paths::HostPaths;
 use oxi_browser_use::telemetry::{MetadataEvent, MetadataObserver, MetadataSink};
 use oxi_browser_use::wire::{HandoffKind, HostReply, HostRequest};
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity,
-    TelemetryMode, recovery_digest_hex,
+    BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabRequest, Refusal, Reply, Request,
+    TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
 };
 use oxi_browser_use_transport::{read_native_frame, write_native_frame};
 use serde_json::{Value, json};
@@ -41,10 +41,15 @@ const SECOND: Duration = Duration::from_secs(1);
 struct BrowserState {
     /// Live tabs and the session that created them, or `None` for tabs of the user.
     tabs: BTreeMap<i64, Option<String>>,
+    /// URLs of live user tabs for least-data owner-tab matching in tests.
+    tab_urls: BTreeMap<i64, String>,
     /// Tabs that refuse to close.
     stubborn: BTreeSet<i64>,
     review_groups: Vec<Value>,
     commands: Vec<String>,
+    owner_tab_detaches: Vec<(String, String)>,
+    owner_tab_audit: Vec<OwnerTabAuditEntry>,
+    allow_owner_tabs: bool,
     hello_acks: usize,
     policy_modes: Vec<String>,
 }
@@ -185,6 +190,97 @@ impl FakeBrowser {
                     "type": "cdp_response", "id": message["id"], "session_id": session, "result": result,
                 }))
             }
+            "owner_tab_attach" => {
+                let lease_id = text("lease_id");
+                if !state.allow_owner_tabs {
+                    return Some(json!({
+                        "type": "owner_tab_attached",
+                        "lease_id": lease_id,
+                        "session_id": session,
+                        "error": {"code": "unauthorized_caller", "message": "owner tabs disabled"},
+                    }));
+                }
+                let origin = text("allowed_origin");
+                let prefix = message.get("url_prefix").and_then(Value::as_str);
+                let requested_tab = message.get("tab_id").and_then(Value::as_i64);
+                let matched = state.tabs.iter().find_map(|(&id, owner)| {
+                    if owner.is_some() {
+                        return None;
+                    }
+                    if requested_tab.is_some_and(|want| want != id) {
+                        return None;
+                    }
+                    let url = state.tab_urls.get(&id)?;
+                    let origin_match = url.starts_with(&origin)
+                        && matches!(url.as_bytes().get(origin.len()), None | Some(b'/'));
+                    let prefix_match = prefix.is_none_or(|p| url.starts_with(p));
+                    (origin_match && prefix_match).then(|| (id, url.clone()))
+                });
+                let Some((tab_id, url)) = matched else {
+                    return Some(json!({
+                        "type": "owner_tab_attached",
+                        "lease_id": lease_id,
+                        "session_id": session,
+                        "error": {"code": "target_not_found", "message": "no matching owner tab"},
+                    }));
+                };
+                let ttl = message["lease_ttl_secs"].as_u64().unwrap_or(300);
+                state.owner_tab_audit.insert(
+                    0,
+                    OwnerTabAuditEntry {
+                        lease_id: lease_id.clone(),
+                        task_id: text("task_id"),
+                        agent_id: text("agent_id"),
+                        origin: origin.clone(),
+                        purpose: text("purpose"),
+                        granted_at: 10_000,
+                        detached_at: None,
+                        reason: "active".to_owned(),
+                    },
+                );
+                Some(json!({
+                    "type": "owner_tab_attached",
+                    "lease_id": lease_id,
+                    "session_id": session,
+                    "tab": {"tab_id": tab_id, "target_id": format!("T{tab_id}"), "url": url, "title": "Owner"},
+                    "allowed_origin": origin,
+                    "granted_at_unix_ms": 10_000,
+                    "expires_at_unix_ms": 10_000 + ttl * 1_000,
+                }))
+            }
+            "owner_tab_detach" => {
+                let lease_id = text("lease_id");
+                let reason = text("reason");
+                state
+                    .owner_tab_detaches
+                    .push((lease_id.clone(), reason.clone()));
+                if let Some(entry) = state
+                    .owner_tab_audit
+                    .iter_mut()
+                    .find(|e| e.lease_id == lease_id)
+                {
+                    entry.detached_at = Some(20_000);
+                    entry.reason.clone_from(&reason);
+                }
+                let tab_id = state
+                    .tabs
+                    .iter()
+                    .find_map(|(&id, owner)| owner.is_none().then_some(id))
+                    .unwrap_or(1);
+                Some(json!({
+                    "type": "owner_tab_detached",
+                    "lease_id": lease_id,
+                    "session_id": session,
+                    "tab_id": tab_id,
+                    "tab_preserved": state.tabs.contains_key(&tab_id),
+                    "reason": reason,
+                }))
+            }
+            "owner_tab_audit_query" => Some(json!({
+                "type": "owner_tab_audit_result",
+                "request_id": text("request_id"),
+                "entries": state.owner_tab_audit,
+            })),
             _ => None,
         }
     }
@@ -1044,5 +1140,188 @@ async fn requests_without_task_identity_or_known_type_are_refused() {
     let read = stream.read(&mut answer).await.expect("answer");
     let answer: Value = serde_json::from_slice(&answer[..read]).expect("JSON");
     assert_eq!(answer["code"], "invalid_configuration");
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn owner_tab_borrow_enforces_least_data_never_close_and_audit() {
+    let host = Host::start("owntab", |options| {
+        options.config.settings.protected_domains = vec!["bank.example".into()];
+    });
+    let browser = FakeBrowser::default();
+    {
+        let mut st = browser.state();
+        st.tabs.insert(1, None);
+        st.tab_urls
+            .insert(1, "https://private.example/notes".into());
+        st.tabs.insert(2, None);
+        st.tab_urls
+            .insert(2, "https://app.example/orders/42".into());
+    }
+    let _connection = browser.connect(&host, "chrome", "Default", "i").await;
+
+    let req_for = |origin: &str, prefix: Option<&str>, ttl: u32| Request::AttachOwnerTab {
+        request: OwnerTabRequest {
+            target: chrome(),
+            task_id: "task-18".into(),
+            agent_id: "agent".into(),
+            allowed_origin: origin.into(),
+            url_prefix: prefix.map(str::to_owned),
+            tab_id: None,
+            purpose: "Inspect orders".into(),
+            lease_ttl_secs: ttl,
+        },
+        caller: caller("task-18"),
+    };
+
+    // 1. Restricted scheme & protected domain are refused fail-closed before contacting extension.
+    assert_eq!(
+        host.send(req_for("chrome://settings", None, 60)).await,
+        Err(Refusal::ProtectedDomain)
+    );
+    assert_eq!(
+        host.send(req_for("https://bank.example", None, 60)).await,
+        Err(Refusal::ProtectedDomain)
+    );
+
+    // 2. Disabled by default in extension -> unauthorized_caller.
+    assert!(matches!(
+        host.send(req_for("https://app.example", None, 60)).await,
+        Err(Refusal::UnauthorizedCaller { .. })
+    ));
+
+    // 3. Enable owner tabs; unmatched origin returns TargetNotFound without leaking other tabs.
+    browser.state().allow_owner_tabs = true;
+    let miss = host
+        .send(req_for("https://missing.example", None, 60))
+        .await;
+    assert!(matches!(miss, Err(Refusal::TargetNotFound { .. })));
+
+    // 4. Matching origin attaches ONLY tab 2; Target.closeTarget strictly detaches without closing.
+    let Reply::OwnerTabAttached(lease) = host
+        .send(req_for("https://app.example", Some("/orders"), 3600))
+        .await
+        .expect("attach owner tab")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    assert_eq!(lease.tab_id, 2);
+    assert_eq!(lease.expires_at_unix_ms - lease.granted_at_unix_ms, 900_000);
+    let opened = Opened {
+        id: lease.session_id.clone(),
+        digest: lease.recovery_digest.clone(),
+    };
+    let mut executor = host.executor(&opened).await;
+    let page = executor.attach("T2").await;
+    // Target.createTarget and off-origin Page.navigate are refused.
+    let create = executor
+        .call(
+            None,
+            "Target.createTarget",
+            json!({"url": "https://app.example/"}),
+        )
+        .await;
+    assert_eq!(create["error"]["data"], "cookie_policy_blocked");
+    let off = executor
+        .call(
+            Some(&page),
+            "Page.navigate",
+            json!({"url": "https://other.example/"}),
+        )
+        .await;
+    assert_eq!(off["error"]["data"], "unauthorized_caller");
+
+    // Target.closeTarget strictly detaches and preserves BOTH owner tabs!
+    let close = executor
+        .call(None, "Target.closeTarget", json!({"targetId": "T2"}))
+        .await;
+    assert_eq!(close["result"]["success"], true);
+    host.wait_until_closed(&opened).await;
+    assert_eq!(browser.tab_ids(), [1, 2]);
+    assert!(
+        !browser
+            .state()
+            .commands
+            .iter()
+            .any(|m| m == "Target.closeTarget"),
+        "Target.closeTarget must never be forwarded to Chrome for owner_borrowed tabs"
+    );
+
+    // 5. Executor crash (dropped WebSocket) detaches without closing tab 2.
+    let Reply::OwnerTabAttached(lease2) = host
+        .send(req_for("https://app.example", Some("/orders"), 60))
+        .await
+        .expect("re-attach")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    let opened2 = Opened {
+        id: lease2.session_id.clone(),
+        digest: lease2.recovery_digest.clone(),
+    };
+    drop(host.executor(&opened2).await);
+    host.wait_until_closed(&opened2).await;
+    assert_eq!(browser.tab_ids(), [1, 2]);
+
+    // 6. Revoke detaches without closing tab 2.
+    let Reply::OwnerTabAttached(lease3) = host
+        .send(req_for("https://app.example", None, 60))
+        .await
+        .expect("re-attach for revoke")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    let revoked = host
+        .send(Request::Revoke {
+            target: chrome(),
+            reason: "owner revoke".into(),
+        })
+        .await
+        .expect("revoke");
+    assert_eq!(
+        revoked,
+        Reply::Revoked {
+            drained_sessions: 1
+        }
+    );
+    assert_eq!(browser.tab_ids(), [1, 2]);
+    assert!(
+        browser
+            .state()
+            .owner_tab_detaches
+            .iter()
+            .any(|(id, reason)| id == &lease3.lease_id && reason == "revoke")
+    );
+
+    // 7. Lease TTL expiry (1s) detaches automatically without closing tab 2.
+    let Reply::OwnerTabAttached(lease4) = host
+        .send(req_for("https://app.example", None, 1))
+        .await
+        .expect("re-attach for ttl")
+    else {
+        panic!("expected owner_tab_attached");
+    };
+    let opened4 = Opened {
+        id: lease4.session_id.clone(),
+        digest: lease4.recovery_digest.clone(),
+    };
+    host.wait_until_closed(&opened4).await;
+    assert_eq!(browser.tab_ids(), [1, 2]);
+
+    // 8. Audit query returns bounded metadata-only entries for all borrows.
+    let Reply::OwnerTabAudit { entries } = host
+        .send(Request::OwnerTabAudit {
+            target: chrome(),
+            caller: caller("task-18"),
+            limit: Some(10),
+        })
+        .await
+        .expect("owner tab audit")
+    else {
+        panic!("expected owner_tab_audit");
+    };
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|e| e.origin == "https://app.example"));
+    assert!(entries.iter().all(|e| e.detached_at.is_some()));
     host.stop().await;
 }

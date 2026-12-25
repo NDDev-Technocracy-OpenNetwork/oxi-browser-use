@@ -1,7 +1,9 @@
 //! Native Messaging envelope shared with the extension, and host-local control messages
 //! that extend the public contract on the same private daemon socket.
 
-use oxi_browser_use_contract::{BrowserChannel, Refusal, TargetRef, TelemetryMode};
+use oxi_browser_use_contract::{
+    BrowserChannel, OwnerTabAuditEntry, Refusal, TargetRef, TelemetryMode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -238,6 +240,54 @@ pub enum ExtensionMessage {
         #[serde(default)]
         ts_ms: u64,
     },
+    /// Answer to `owner_tab_attach`.
+    OwnerTabAttached {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Single matched owner tab (`owner_borrowed`), never any unrelated tabs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<TabInfo>,
+        /// Canonical allowed web origin enforced for the lease.
+        #[serde(default)]
+        allowed_origin: String,
+        /// Grant timestamp in Unix ms.
+        #[serde(default)]
+        granted_at_unix_ms: u64,
+        /// Expiry timestamp in Unix ms.
+        #[serde(default)]
+        expires_at_unix_ms: u64,
+        /// Failure, if policy refused or zero tabs matched.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<WireError>,
+    },
+    /// Answer to `owner_tab_detach` or unsolicited detach event (expiry, origin change, kill switch).
+    OwnerTabDetached {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Borrowed tab identifier whose debugger was detached.
+        tab_id: i64,
+        /// Whether the owner's tab remained open.
+        #[serde(default)]
+        tab_preserved: bool,
+        /// Safe machine-readable detach reason.
+        #[serde(default)]
+        reason: String,
+        /// Failure, if proof failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<WireError>,
+    },
+    /// Answer to `owner_tab_audit_query`.
+    OwnerTabAuditResult {
+        /// Correlation identifier.
+        request_id: String,
+        /// Bounded metadata-only audit entries, newest first.
+        #[serde(default)]
+        entries: Vec<OwnerTabAuditEntry>,
+    },
     /// Any message type this host does not know.
     #[serde(other)]
     Unknown,
@@ -382,6 +432,54 @@ pub enum HostMessage {
         reason: String,
         /// Observed frame size.
         bytes: usize,
+    },
+    /// Borrow one existing owner tab matching a narrow origin/prefix selector (`owner_borrowed`).
+    OwnerTabAttach {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation kept only in `storage.session`.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Authorized task identifier.
+        task_id: String,
+        /// Authorized agent identifier.
+        agent_id: String,
+        /// Canonical allowed web origin (`scheme://host[:port]`).
+        allowed_origin: String,
+        /// Optional URL prefix constraint within `allowed_origin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_prefix: Option<String>,
+        /// Optional specific browser tab identifier within `allowed_origin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<i64>,
+        /// Bounded non-secret purpose shown in audit metadata and popup UI.
+        purpose: String,
+        /// Lease duration in seconds (bounded <= 900).
+        lease_ttl_secs: u32,
+    },
+    /// Detach `chrome.debugger` from a borrowed owner tab without closing the tab.
+    OwnerTabDetach {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Safe non-secret detach reason.
+        reason: String,
+    },
+    /// Read bounded metadata-only owner-tab audit entries stored locally in the extension.
+    OwnerTabAuditQuery {
+        /// Correlation identifier.
+        request_id: String,
+        /// Optional maximum number of entries to return.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
 }
 

@@ -25,6 +25,10 @@
       "items": {
         "type": "string"
       }
+    },
+    "allowTaskScopedOwnerTabs": {
+      "title": "Allow task-scoped borrowing of existing owner tabs",
+      "type": "boolean"
     }
   }
 }

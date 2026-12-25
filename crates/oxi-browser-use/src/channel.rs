@@ -26,7 +26,9 @@ struct Process {
 }
 
 impl Process {
-    /// The executable decides, because a profile directory can be named freely.
+    /// Prefer the executable path first, falling back to `--user-data-dir` only when the
+    /// executable path does not identify a channel (matching standard browser installation or
+    /// channel profile directory names).
     fn channel(&self) -> Option<BrowserChannel> {
         channel_of_path(&self.executable)
             .or_else(|| self.user_data_dir.as_deref().and_then(channel_of_path))

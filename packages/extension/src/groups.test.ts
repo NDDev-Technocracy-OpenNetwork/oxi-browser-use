@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { GroupRegistry, sha256Hex, TOMBSTONE_TTL_MS } from "./groups.ts";
+import {
+  GroupRegistry,
+  OWNER_LEASE_ALARM,
+  OwnerBorrowedRegistry,
+  sha256Hex,
+  TOMBSTONE_TTL_MS,
+} from "./groups.ts";
 import type { OwnershipProof } from "./protocol.ts";
 import { FakeChrome, settle } from "./testing/fake-chrome.ts";
 
@@ -354,5 +360,109 @@ describe("tab ownership", () => {
     expect(chrome.liveTabIds()).toEqual([]);
     expect(registry.activeCount).toBe(0);
     expect(chrome.ghosts).toEqual([]);
+  });
+});
+
+describe("task-scoped owner-borrowed tabs", () => {
+  test("performs least-data matching, never groups or removes tabs, and expires leases", async () => {
+    let now = 10_000;
+    const chrome = new FakeChrome();
+    const detached: { leaseId: string; reason: string; tabPreserved: boolean }[] = [];
+    const borrowed = new OwnerBorrowedRegistry(
+      chrome.api,
+      {
+        onDetached: async (lease, reason, tabPreserved) => {
+          detached.push({ leaseId: lease.leaseId, reason, tabPreserved });
+        },
+      },
+      () => now,
+    );
+    await borrowed.load();
+
+    const privateTab = chrome.openUserTab("https://private.example/secret");
+    const bankTab = chrome.openUserTab("https://bank.example/account");
+    const agentTab = chrome.openUserTab("https://app.example/orders");
+    const ownerTab = chrome.openUserTab("https://app.example/orders/123");
+
+    // Zero matches returns target_not_found without disclosing any open tabs.
+    const missProof = await proofFor("miss");
+    await expect(
+      borrowed.attach(
+        {
+          leaseId: "lease-miss",
+          proof: missProof,
+          taskId: "t1",
+          agentId: "a1",
+          allowedOrigin: "https://missing.example",
+          urlPrefix: undefined,
+          tabId: undefined,
+          purpose: "Check page",
+          leaseTtlSecs: 60,
+        },
+        {
+          protectedDomains: ["bank.example"],
+          isExcludedTab: (id) => id === agentTab,
+          totalActiveSessions: 1,
+        },
+      ),
+    ).rejects.toThrow("no matching owner tab found");
+
+    // Matches only the non-excluded owner tab matching origin + prefix.
+    const proof = await proofFor("borrow-1");
+    const { lease, tab } = await borrowed.attach(
+      {
+        leaseId: "lease-1",
+        proof,
+        taskId: "t1",
+        agentId: "a1",
+        allowedOrigin: "https://app.example",
+        urlPrefix: "/orders",
+        tabId: undefined,
+        purpose: "Check order state",
+        leaseTtlSecs: 3600, // capped to 900s
+      },
+      {
+        protectedDomains: ["bank.example"],
+        isExcludedTab: (id) => id === agentTab,
+        totalActiveSessions: 1,
+      },
+    );
+    expect(tab.id).toBe(ownerTab);
+    expect(lease.expiresAt - lease.grantedAt).toBe(900_000);
+    expect(chrome.groups.size).toBe(0);
+    expect(chrome.alarms.has(OWNER_LEASE_ALARM)).toBe(true);
+    expect(chrome.badges.get(ownerTab)).toBe("ON");
+
+    // Audit records metadata only (no full path or unrelated tab info).
+    expect(borrowed.auditEntries()).toEqual([
+      {
+        lease_id: "lease-1",
+        task_id: "t1",
+        agent_id: "a1",
+        origin: "https://app.example",
+        purpose: "Check order state",
+        granted_at: 10_000,
+        detached_at: null,
+        reason: "active",
+      },
+    ]);
+
+    // Wrong digest cannot detach.
+    await expect(
+      borrowed.detach("lease-1", "normal", await proofFor("borrow-1", "wrong-gen")),
+    ).rejects.toThrow("recovery digest mismatch");
+
+    // Lease expiry detaches without EVER calling chrome.tabs.remove.
+    now = lease.expiresAt + 1;
+    await borrowed.sweepExpired();
+    expect(detached).toEqual([{ leaseId: "lease-1", reason: "lease_expired", tabPreserved: true }]);
+    expect(borrowed.activeCount).toBe(0);
+    expect(chrome.liveTabIds()).toEqual([privateTab, bankTab, agentTab, ownerTab]);
+    expect(chrome.log.filter((entry) => entry.startsWith("remove:"))).toEqual([]);
+    expect(borrowed.auditEntries()[0]).toMatchObject({
+      lease_id: "lease-1",
+      detached_at: lease.expiresAt + 1,
+      reason: "lease_expired",
+    });
   });
 });

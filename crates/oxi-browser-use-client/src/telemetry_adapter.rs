@@ -60,7 +60,7 @@ const FORBIDDEN_PREFIXES: [&str; 11] = [
 
 /// Contract refusal codes. They are exported as they are, including the one that names
 /// the cookie policy.
-const REFUSAL_CODES: [&str; 11] = [
+const REFUSAL_CODES: [&str; 12] = [
     "device_sleeping",
     "unauthorized_caller",
     "browser_unavailable",
@@ -72,6 +72,7 @@ const REFUSAL_CODES: [&str; 11] = [
     "handoff_in_progress",
     "invalid_configuration",
     "timeout",
+    "target_not_found",
 ];
 
 /// Return `raw` if it is a harmless operational label, and [`REDACTED_LABEL`] otherwise.
@@ -476,6 +477,15 @@ mod tests {
             .with_refusal_code(Some(refusal_code(&refusal)));
         let record = OtlpMetadataRecord::from_event(&event, 0);
         assert_eq!(record.event(), &event);
+        let missing = Refusal::TargetNotFound {
+            reason: "no_matching_tab".to_owned(),
+        };
+        let missing_event = TelemetryEvent::new("attach_owner_tab", TelemetryOutcome::Refused, 1)
+            .with_refusal_code(Some(refusal_code(&missing)));
+        assert_eq!(
+            OtlpMetadataRecord::from_event(&missing_event, 0).event(),
+            &missing_event
+        );
         assert_eq!(sanitize_bounded_label("cookie_jar"), REDACTED_LABEL);
         assert_eq!(sanitize_refusal_code("cookie_jar"), REDACTED_LABEL);
     }

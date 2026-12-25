@@ -4,8 +4,8 @@
 import type { ChromeApi, ChromePort, ChromeTab, Debuggee, MessageSender } from "./chrome.ts";
 import { extensionApi } from "./chrome.ts";
 import { NATIVE_HOST_NAME, PROTOCOL_VERSION } from "./contract.generated.ts";
-import type { SessionTitle } from "./groups.ts";
-import { GroupRegistry, sha256Hex } from "./groups.ts";
+import type { BorrowedOwnerTab, SessionTitle } from "./groups.ts";
+import { GroupRegistry, OWNER_LEASE_ALARM, OwnerBorrowedRegistry, sha256Hex } from "./groups.ts";
 import { HANDOFF_DONE, HandoffRequests, notifyOwner, PersonalTab } from "./handoff.ts";
 import type { EffectiveSettings, ManagedSettings, OwnerSettings } from "./policy.ts";
 import {
@@ -16,6 +16,7 @@ import {
   isRestrictedUrl,
   isSameSite,
   isUrlProtected,
+  matchesOwnerTabUrl,
   overlaySettings,
   parseManagedSettings,
   parseOwnerSettings,
@@ -30,6 +31,8 @@ import type {
   HostPolicy,
   JsonObject,
   OwnershipProof,
+  OwnerTabAttachRequest,
+  OwnerTabDetachRequest,
   TabInfo,
 } from "./protocol.ts";
 import {
@@ -62,7 +65,7 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RELOAD_DELAY_MS = 250;
 const SHARE_MENU = "share-tab";
 const REVOKE_MENU = "revoke-tab";
-const CAPABILITIES = ["cdp", "tab_groups", "handoff"];
+const CAPABILITIES = ["cdp", "tab_groups", "handoff", "owner_tabs"];
 
 export type ConnectionState =
   | "starting"
@@ -141,6 +144,7 @@ export class ExtensionController {
   private readonly api: ChromeApi;
   private readonly groups: GroupRegistry;
   private readonly personal: PersonalTab;
+  private readonly borrowed: OwnerBorrowedRegistry;
   private readonly handoffs: HandoffRequests;
   private readonly supervisor: DebuggerSupervisor;
   private readonly assembler = new PartAssembler();
@@ -212,9 +216,28 @@ export class ExtensionController {
         state: "user_done",
       });
     });
+    this.borrowed = new OwnerBorrowedRegistry(api, {
+      onDetached: async (lease, reason, tabPreserved) => {
+        await Promise.allSettled([
+          this.supervisor.isolate(lease.tabId),
+          this.handoffs.clear(lease.tabId),
+        ]);
+        this.forgetTab(lease.tabId);
+        this.send({
+          type: "owner_tab_detached",
+          lease_id: lease.leaseId,
+          session_id: lease.sessionId,
+          tab_id: lease.tabId,
+          tab_preserved: tabPreserved,
+          reason,
+        });
+        this.finishUpdateWhenIdle();
+        this.broadcast();
+      },
+    });
     this.supervisor = new DebuggerSupervisor(api, {
       isAgentTab: (tabId) => this.groups.sessionOf(tabId) !== undefined,
-      mayReattach: (tabId) => this.enabled && this.sessionOf(tabId) !== undefined,
+      mayReattach: (tabId) => this.mayReattachTab(tabId),
       onLost: (tabId, reason) => {
         this.debuggerLost(tabId, reason);
       },
@@ -255,6 +278,7 @@ export class ExtensionController {
         await this.handoffs.clear(tabId);
         await this.groups.tabRemoved(tabId);
         await this.personal.tabRemoved(tabId);
+        await this.borrowed.detachByTab(tabId, "tab_closed");
         this.finishUpdateWhenIdle();
         this.broadcast();
       });
@@ -312,6 +336,8 @@ export class ExtensionController {
     api.alarms.onAlarm.addListener(({ name }) => {
       if (name === RECONNECT_ALARM) {
         later(() => (this.state === "policy_unreadable" ? this.reloadSettings() : this.connect()));
+      } else if (name === OWNER_LEASE_ALARM) {
+        later(() => this.borrowed.sweepExpired());
       }
     });
     api.notifications.onClicked.addListener((id) => {
@@ -392,6 +418,7 @@ export class ExtensionController {
       if (!this.loaded) {
         await this.groups.load();
         await this.personal.load();
+        await this.borrowed.load();
         await this.handoffs.load();
         this.loaded = true;
       }
@@ -418,6 +445,9 @@ export class ExtensionController {
     if (this.settings.telemetryMode !== before) {
       this.sendTelemetryMode();
     }
+    if (!this.settings.allowTaskScopedOwnerTabs) {
+      await this.borrowed.detachAll("policy_disabled");
+    }
     await this.revokeIfProtected();
     await this.scheduleAlarm();
     if (this.port === undefined) {
@@ -434,6 +464,7 @@ export class ExtensionController {
   /** End all agent access now. Owned tabs stay open and can be cleaned up after a reconnect. */
   private async stop(state: ConnectionState): Promise<void> {
     this.setState(state);
+    await this.borrowed.detachAll("kill_switch");
     const { port } = this;
     this.closePort();
     port?.disconnect();
@@ -497,6 +528,7 @@ export class ExtensionController {
     if (this.state !== "version_mismatch") {
       this.setState("host_unavailable");
     }
+    this.borrowed.detachAll("host_disconnected").catch(logFailure);
     this.supervisor.detachAll().catch(logFailure);
     this.failures += 1;
     const delay = Math.min(1_000 * 2 ** (this.failures - 1), MAX_BACKOFF_MS);
@@ -586,6 +618,34 @@ export class ExtensionController {
             });
           },
         );
+        return;
+      case "owner_tab_attach":
+        this.attachOwnerTab(message.request).catch((error: unknown) => {
+          this.send({
+            type: "owner_tab_attached",
+            lease_id: message.request.leaseId,
+            session_id: message.request.proof.sessionId,
+            error: ExtensionError.from(error).toWire(),
+          });
+        });
+        return;
+      case "owner_tab_detach":
+        this.detachOwnerTab(message.request).catch((error: unknown) => {
+          this.send({
+            type: "owner_tab_detached",
+            lease_id: message.request.leaseId,
+            session_id: message.request.proof.sessionId,
+            tab_id: 0,
+            error: ExtensionError.from(error).toWire(),
+          });
+        });
+        return;
+      case "owner_tab_audit_query":
+        this.send({
+          type: "owner_tab_audit_result",
+          request_id: message.requestId,
+          entries: this.borrowed.auditEntries(message.limit),
+        });
     }
   }
 
@@ -617,6 +677,7 @@ export class ExtensionController {
     this.protectPages();
     this.setState(policy.enabled ? "ready" : "host_disabled");
     if (!policy.enabled) {
+      this.borrowed.detachAll("host_disabled").catch(logFailure);
       this.supervisor.detachAll().catch(logFailure);
     }
     this.revokeIfProtected()
@@ -652,7 +713,7 @@ export class ExtensionController {
         await notifyOwner(this.api, "share-request", this.api.i18n.getMessage("shareRequest"));
       }
     } else {
-      if (this.personal.hasSession(proof.sessionId)) {
+      if (this.personal.hasSession(proof.sessionId) || this.borrowed.hasSession(proof.sessionId)) {
         throw new ExtensionError("invalid_configuration", "session is already open");
       }
       const { groupId } = await this.groups.open(proof, message.groupTitle, message.groupColor);
@@ -703,6 +764,12 @@ export class ExtensionController {
     proof: OwnershipProof,
     keepTabs: boolean,
   ): Promise<CleanupReportMessage> {
+    const borrowed = this.borrowed.bySession(proof.sessionId);
+    if (borrowed !== undefined) {
+      // Never-close invariant: borrowed owner tabs strictly detach chrome.debugger ONLY.
+      await this.borrowed.detach(borrowed.leaseId, "normal", proof);
+      return this.groups.verify(proof);
+    }
     if (await this.personal.close(proof)) {
       return this.groups.verify(proof);
     }
@@ -719,6 +786,57 @@ export class ExtensionController {
       }
     }
     return report;
+  }
+
+  private async attachOwnerTab(request: OwnerTabAttachRequest): Promise<void> {
+    this.requireEnabled();
+    if (this.pendingUpdate !== undefined) {
+      throw new ExtensionError("handoff_in_progress", "an extension update is waiting");
+    }
+    if (!this.settings.allowTaskScopedOwnerTabs) {
+      throw new ExtensionError("unauthorized_caller", "task-scoped owner-tab access is disabled");
+    }
+    if (
+      this.groups.tabIds(request.proof.sessionId).length > 0 ||
+      this.personal.hasSession(request.proof.sessionId)
+    ) {
+      throw new ExtensionError("invalid_configuration", "session is already open");
+    }
+    const totalActiveSessions =
+      this.groups.activeCount + this.personal.titles.length + this.borrowed.activeCount;
+    const { lease, tab } = await this.borrowed.attach(request, {
+      protectedDomains: this.settings.protectedDomains,
+      isExcludedTab: (tabId) =>
+        this.groups.sessionOf(tabId) !== undefined || this.personal.sharedTabId === tabId,
+      totalActiveSessions,
+    });
+    const info = await this.describeTab(lease.tabId, tab);
+    this.stopped.delete(lease.tabId);
+    this.send({
+      type: "owner_tab_attached",
+      lease_id: lease.leaseId,
+      session_id: lease.sessionId,
+      tab: info,
+      allowed_origin: lease.allowedOrigin,
+      granted_at_unix_ms: lease.grantedAt,
+      expires_at_unix_ms: lease.expiresAt,
+    });
+    this.broadcast();
+  }
+
+  private async detachOwnerTab(request: OwnerTabDetachRequest): Promise<void> {
+    const detached = await this.borrowed.detach(request.leaseId, request.reason, request.proof);
+    if (detached === undefined) {
+      // Already detached (e.g. by owner or expiry): confirm detach-only without failing.
+      this.send({
+        type: "owner_tab_detached",
+        lease_id: request.leaseId,
+        session_id: request.proof.sessionId,
+        tab_id: 0,
+        tab_preserved: true,
+        reason: request.reason,
+      });
+    }
   }
 
   private granted(sessionId: string, tabId: number): void {
@@ -763,7 +881,7 @@ export class ExtensionController {
     this.requireEnabled();
     const { sessionId, tabId, cdpSessionId, method, params } = command;
     if (tabId === null) {
-      if (method !== "Target.createTarget") {
+      if (method !== "Target.createTarget" || this.borrowed.hasSession(sessionId)) {
         throw new ExtensionError("cookie_policy_blocked", `${method} needs a tab`);
       }
       const url = typeof params.url === "string" ? params.url : "about:blank";
@@ -772,8 +890,12 @@ export class ExtensionController {
       return { tab: await this.describeTab(tab.id ?? -1, tab) };
     }
     this.requireAccess(sessionId, tabId);
-    // `Page.close` would skip ungrouping, and could close the tab the owner shared.
+    // Borrowed owner tabs are strictly detach-only: never call `chrome.tabs.remove`.
     if (method === "Target.closeTarget" || method === "Page.close") {
+      if (this.borrowed.allows(sessionId, tabId)) {
+        await this.borrowed.detachByTab(tabId, "close_requested");
+        return { success: true };
+      }
       await this.supervisor.detach(tabId);
       await this.handoffs.clear(tabId);
       return { success: await this.groups.closeTab(sessionId, tabId) };
@@ -789,6 +911,20 @@ export class ExtensionController {
       protectedDomains: this.settings.protectedDomains,
       isOwnTarget: (id) => this.isOwnTarget(tabId, id),
     });
+    const borrowedLease = this.borrowed.byTab(tabId);
+    if (borrowedLease !== undefined && method === "Page.navigate") {
+      const destination = typeof params.url === "string" ? params.url : "";
+      if (
+        !matchesOwnerTabUrl(
+          destination,
+          borrowedLease.allowedOrigin,
+          undefined,
+          this.settings.protectedDomains,
+        )
+      ) {
+        throw new ExtensionError("unauthorized_caller", "navigation outside allowed origin");
+      }
+    }
     if (cdpSessionId !== undefined) {
       const child = this.children.get(cdpSessionId);
       if (child?.tabId !== tabId || child.blocked) {
@@ -804,9 +940,35 @@ export class ExtensionController {
   }
 
   private requireAccess(sessionId: string, tabId: number): void {
-    if (!this.groups.owns(sessionId, tabId) && !this.personal.allows(sessionId, tabId)) {
+    if (
+      !this.groups.owns(sessionId, tabId) &&
+      !this.personal.allows(sessionId, tabId) &&
+      !this.borrowed.allows(sessionId, tabId)
+    ) {
       throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
     }
+  }
+
+  private mayReattachTab(tabId: number): boolean {
+    if (!this.enabled || this.sessionOf(tabId) === undefined) {
+      return false;
+    }
+    const lease = this.borrowed.byTab(tabId);
+    if (lease !== undefined) {
+      const currentUrl = this.pageUrls.get(tabId) ?? "";
+      if (
+        currentUrl !== "" &&
+        !matchesOwnerTabUrl(
+          currentUrl,
+          lease.allowedOrigin,
+          undefined,
+          this.settings.protectedDomains,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Sending a command attaches the debugger again, so this also guards isolated tabs. */
@@ -827,6 +989,13 @@ export class ExtensionController {
       throw new ExtensionError("cdp_error", "no such history entry");
     }
     assertUrlAllowed(url, this.settings.protectedDomains);
+    const lease = this.borrowed.byTab(tabId);
+    if (
+      lease !== undefined &&
+      !matchesOwnerTabUrl(url, lease.allowedOrigin, undefined, this.settings.protectedDomains)
+    ) {
+      throw new ExtensionError("unauthorized_caller", "navigation outside allowed origin");
+    }
   }
 
   private isOwnTarget(tabId: number, id: string): boolean {
@@ -950,6 +1119,21 @@ export class ExtensionController {
 
   /** `webNavigation` reports the start of every navigation, before a document exists. */
   private frameNavigates(tabId: number, frameId: number, url: string): void {
+    if (frameId === 0) {
+      const lease = this.borrowed.byTab(tabId);
+      if (lease !== undefined) {
+        if (this.isHidden(url)) {
+          this.detachBorrowedSync(lease, "protected_domain");
+          return;
+        }
+        if (
+          !matchesOwnerTabUrl(url, lease.allowedOrigin, undefined, this.settings.protectedDomains)
+        ) {
+          this.detachBorrowedSync(lease, "origin_changed");
+          return;
+        }
+      }
+    }
     if (!this.isHidden(url)) {
       return;
     }
@@ -998,6 +1182,22 @@ export class ExtensionController {
         this.pageUrls.set(tabId, url);
       } else {
         child.host = urlHost(url);
+      }
+    }
+    if (isRoot && child === undefined) {
+      const lease = this.borrowed.byTab(tabId);
+      if (lease !== undefined) {
+        if (this.isHidden(url)) {
+          this.detachBorrowedSync(lease, "protected_domain");
+          return true;
+        }
+        if (
+          url !== "" &&
+          !matchesOwnerTabUrl(url, lease.allowedOrigin, undefined, this.settings.protectedDomains)
+        ) {
+          this.detachBorrowedSync(lease, "origin_changed");
+          return true;
+        }
       }
     }
     if (!this.isHidden(url)) {
@@ -1084,6 +1284,11 @@ export class ExtensionController {
   private isolate(tabId: number): void {
     const sessionId = this.groups.sessionOf(tabId);
     if (sessionId === undefined) {
+      const lease = this.borrowed.byTab(tabId);
+      if (lease !== undefined) {
+        this.detachBorrowedSync(lease, "protected_domain");
+        return;
+      }
       if (this.personal.sharedTabId === tabId) {
         this.supervisor.isolate(tabId).catch(logFailure);
         this.personal
@@ -1127,6 +1332,15 @@ export class ExtensionController {
     }
   }
 
+  /**
+   * Immediately sever debugger access to a borrowed owner tab in the current tick without ever
+   * navigating or closing the user's tab.
+   */
+  private detachBorrowedSync(lease: BorrowedOwnerTab, reason: string): void {
+    this.supervisor.isolate(lease.tabId).catch(logFailure);
+    this.borrowed.detach(lease.leaseId, reason).catch(logFailure);
+  }
+
   private debuggerLost(tabId: number, reason: string): void {
     const sessionId = this.sessionOf(tabId);
     if (sessionId === undefined) {
@@ -1140,6 +1354,10 @@ export class ExtensionController {
       method: "Inspector.detached",
       params: { reason },
     });
+    if (this.borrowed.hasTab(tabId)) {
+      this.borrowed.detachByTab(tabId, reason).catch(logFailure);
+      return;
+    }
     if (this.personal.sharedTabId === tabId) {
       this.personal
         .revoke()
@@ -1153,7 +1371,11 @@ export class ExtensionController {
   // Tabs
 
   private sessionOf(tabId: number): string | undefined {
-    return this.groups.sessionOf(tabId) ?? this.personal.sessionOf(tabId);
+    return (
+      this.groups.sessionOf(tabId) ??
+      this.personal.sessionOf(tabId) ??
+      this.borrowed.sessionOf(tabId)
+    );
   }
 
   private async describeTab(tabId: number, known?: ChromeTab): Promise<TabInfo> {
@@ -1234,6 +1456,26 @@ export class ExtensionController {
     if (change.groupId !== undefined) {
       await this.groups.regrouped(tabId);
     }
+    if (change.url !== undefined) {
+      const lease = this.borrowed.byTab(tabId);
+      if (lease !== undefined) {
+        if (this.isHidden(change.url)) {
+          await this.borrowed.detach(lease.leaseId, "protected_domain");
+          return;
+        }
+        if (
+          !matchesOwnerTabUrl(
+            change.url,
+            lease.allowedOrigin,
+            undefined,
+            this.settings.protectedDomains,
+          )
+        ) {
+          await this.borrowed.detach(lease.leaseId, "origin_changed");
+          return;
+        }
+      }
+    }
     this.isolateIfHidden(tabId, change.url);
     const sessionId = this.sessionOf(tabId);
     if (sessionId !== undefined && (change.url !== undefined || change.title !== undefined)) {
@@ -1241,6 +1483,9 @@ export class ExtensionController {
     }
     if (this.personal.sharedTabId === tabId && change.status !== undefined) {
       await this.personal.showIndicator(tabId);
+    }
+    if (this.borrowed.hasTab(tabId) && change.status !== undefined) {
+      await this.borrowed.showIndicator(tabId);
     }
   }
 
@@ -1250,6 +1495,23 @@ export class ExtensionController {
       const tab = await this.call(this.api.tabs.get(tabId));
       if (this.isHidden(tab.url ?? "")) {
         await this.personal.revoke();
+      }
+    }
+    for (const lease of this.borrowed.activeLeases()) {
+      const tab = await this.call(this.api.tabs.get(lease.tabId)).catch(() => undefined);
+      if (tab === undefined) {
+        await this.borrowed.detach(lease.leaseId, "tab_closed");
+      } else if (this.isHidden(tab.url ?? "")) {
+        await this.borrowed.detach(lease.leaseId, "protected_domain");
+      } else if (
+        !matchesOwnerTabUrl(
+          tab.url ?? "",
+          lease.allowedOrigin,
+          undefined,
+          this.settings.protectedDomains,
+        )
+      ) {
+        await this.borrowed.detach(lease.leaseId, "origin_changed");
       }
     }
   }
@@ -1271,7 +1533,11 @@ export class ExtensionController {
     if (requested !== undefined && !sessions.some(({ id }) => id === requested)) {
       throw new ExtensionError("invalid_configuration", "that session has ended");
     }
-    if (tab.id === undefined || this.groups.sessionOf(tab.id) !== undefined) {
+    if (
+      tab.id === undefined ||
+      this.groups.sessionOf(tab.id) !== undefined ||
+      this.borrowed.hasTab(tab.id)
+    ) {
       throw new ExtensionError("invalid_configuration", "this tab cannot be shared");
     }
     assertUrlAllowed(tab.url ?? "", this.settings.protectedDomains);
@@ -1295,6 +1561,7 @@ export class ExtensionController {
       this.groups.activeCount > 0 ||
       this.personal.titles.length > 0 ||
       this.personal.sharedTabId !== undefined ||
+      this.borrowed.activeCount > 0 ||
       this.handoffs.count > 0;
     if (this.pendingUpdate === undefined || busy || this.reloading) {
       return;
@@ -1322,6 +1589,26 @@ export class ExtensionController {
         break;
       case "popup.enabled":
         await this.saveOwner({ enabled: value === true });
+        break;
+      case "popup.allowOwnerTabs":
+        if (this.settings.ownerTabsLocked) {
+          throw new ExtensionError(
+            "invalid_configuration",
+            "owner tab access policy is managed by your organization",
+          );
+        }
+        await this.saveOwner({ allowTaskScopedOwnerTabs: value === true });
+        break;
+      case "popup.detachBorrowed":
+        if (typeof value !== "string" || value.length === 0) {
+          throw new ExtensionError("invalid_message", "missing lease identifier");
+        }
+        await this.borrowed.detach(value, "owner_detach");
+        this.finishUpdateWhenIdle();
+        break;
+      case "popup.detachAllBorrowed":
+        await this.borrowed.detachAll("owner_detach");
+        this.finishUpdateWhenIdle();
         break;
       case "popup.telemetry":
         if (!isTelemetryMode(value) || this.settings.telemetryLocked) {
@@ -1366,8 +1653,10 @@ export class ExtensionController {
     // Stop first: a pause must work even when storage does not answer.
     if (!next.enabled) {
       this.owner = next;
-      this.settings = { ...this.settings, allowed: false };
+      this.settings = { ...this.settings, allowed: false, allowTaskScopedOwnerTabs: false };
       await this.stop("paused");
+    } else if (!next.allowTaskScopedOwnerTabs) {
+      await this.borrowed.detachAll("policy_disabled");
     }
     await this.call(this.api.storage.local.set({ [SETTINGS_KEY]: next }));
     await this.reloadSettings();
@@ -1390,6 +1679,10 @@ export class ExtensionController {
       enforcedDomains: settings.protectedDomains.filter(
         (domain) => !this.owner.protectedDomains.includes(domain),
       ),
+      allowTaskScopedOwnerTabs: settings.allowTaskScopedOwnerTabs,
+      ownerTabsLocked: settings.ownerTabsLocked,
+      borrowedTabs: this.borrowed.summaries(),
+      ownerTabAudit: this.borrowed.auditEntries(10),
     };
   }
 

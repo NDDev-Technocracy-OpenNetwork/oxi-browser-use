@@ -1,6 +1,6 @@
 //! Per-user daemon: multi-profile registry, session lifecycle, and the private control socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use oxi_browser_use_contract::{
-    CleanupReport, MAX_SESSIONS_PER_PROFILE, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef,
+    CleanupReport, MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry,
+    OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef,
     TargetStatus, TaskIdentity, TelemetryMode,
 };
 use oxi_browser_use_transport::{
@@ -23,6 +24,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use url::Url;
 
 use crate::cdp_relay::{
     CdpEndpoint, RelayEnd, RelayEngine, RelayObserver, RelayOptions, accept_executor, run_relay,
@@ -31,14 +33,16 @@ use crate::cleanup::{
     CleanupPolicy, CleanupVerdict, Generation, OwnedSession, SessionPhase, verified_cleanup,
 };
 use crate::config::{HostConfig, LOCAL_DEVICE};
-use crate::diagnostics::DiagnosticJournal;
+use crate::diagnostics::{DiagnosticJournal, unix_ms};
 use crate::error::{HostError, unavailable};
 use crate::handoff::{
     AdmissionPermit, BinaryWatch, HandoffGate, HandoffGuard, HandoffScope, RegistrationKey,
 };
-use crate::link::{ProfileLink, RelayInput, wait_for_flag, write_frame};
+use crate::link::{
+    OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput, wait_for_flag, write_frame,
+};
 use crate::paths::{HostPaths, bind_private_socket, ensure_private_dir, random_hex};
-use crate::security::generate_session_token;
+use crate::security::{check_navigation_url, generate_session_token};
 use crate::telemetry::{MetadataEvent, MetadataSink, TelemetryGate};
 use crate::wire::{
     CloseReason, ExtensionMessage, HandoffKind, Hello, HostMessage, HostReply, HostRequest,
@@ -264,6 +268,17 @@ struct Profile {
     owner_review: Vec<OwnerReviewGroup>,
     /// Keeps admission closed until an updated extension is back.
     update: Option<HandoffGuard>,
+    /// Bounded metadata-only audit log of task-scoped owner-tab borrows.
+    owner_tab_audit: VecDeque<OwnerTabAuditEntry>,
+}
+
+/// Active lease metadata for a task-scoped borrowed owner tab (`owner_borrowed`).
+#[derive(Debug, Clone)]
+struct BorrowedLease {
+    lease_id: String,
+    tab_id: i64,
+    allowed_origin: String,
+    expires_at: Instant,
 }
 
 #[derive(Debug)]
@@ -281,6 +296,10 @@ struct SessionEntry {
     stop: watch::Sender<bool>,
     /// Serializes cleanups and keeps the confirmed result for concurrent callers.
     cleanup: tokio::sync::Mutex<Option<CleanupReport>>,
+    /// Present strictly for `owner_borrowed` leases (detach-only, never closed).
+    borrowed: Mutex<Option<BorrowedLease>>,
+    /// Cached detach confirmation for idempotent concurrent detaches.
+    detached: Mutex<Option<OwnerTabDetachReply>>,
 }
 
 impl SessionEntry {
@@ -290,6 +309,10 @@ impl SessionEntry {
 
     fn idle(&self) -> Duration {
         lock(&self.last_activity).elapsed()
+    }
+
+    fn is_borrowed(&self) -> bool {
+        lock(&self.borrowed).is_some()
     }
 }
 
@@ -360,6 +383,7 @@ impl Inner {
             };
             if let Ok(request) = serde_json::from_value::<Request>(request.clone()) {
                 let opened = matches!(request, Request::OpenSession { .. });
+                let attached = matches!(request, Request::AttachOwnerTab { .. });
                 let reply = self.contract_request(request).await;
                 let sent = write_json_line(&mut write, &reply, CONTROL_PAYLOAD_LIMIT).await;
                 if let (true, Err(_), Reply::SessionOpened { session_id, .. }) =
@@ -368,6 +392,12 @@ impl Inner {
                     // The caller gave up before it learned about its session.
                     if let Some(entry) = self.session(session_id) {
                         let _ = self.close_session(&entry, CloseReason::Cancel, false).await;
+                    }
+                }
+                if let (true, Err(_), Reply::OwnerTabAttached(lease)) = (attached, &sent, &reply) {
+                    // Detach-only if the caller vanished before receiving the lease.
+                    if let Some(entry) = self.session(&lease.session_id) {
+                        let _ = self.detach_borrowed_session(&entry, "cancel").await;
                     }
                 }
                 sent?;
@@ -417,6 +447,24 @@ impl Inner {
                     .await
             }
             Request::Revoke { target, reason: _ } => self.revoke(&target).await,
+            Request::AttachOwnerTab { request, caller } => {
+                self.attach_owner_tab(request, caller).await
+            }
+            Request::DetachOwnerTab {
+                target,
+                caller,
+                lease_id,
+                recovery_digest,
+                reason,
+            } => {
+                self.detach_owner_tab(&target, &caller, &lease_id, &recovery_digest, &reason)
+                    .await
+            }
+            Request::OwnerTabAudit {
+                target,
+                caller,
+                limit,
+            } => self.owner_tab_audit(&target, &caller, limit).await,
         };
         result.unwrap_or_else(Reply::Refused)
     }
@@ -611,6 +659,7 @@ impl Inner {
                 extension_version: String::new(),
                 owner_review: Vec::new(),
                 update: None,
+                owner_tab_audit: VecDeque::new(),
             });
             profile
                 .extension_version
@@ -648,9 +697,19 @@ impl Inner {
         }
     }
 
-    /// Stop sessions whose browser connection is gone. Their tabs are verified on reconnect.
+    /// Stop sessions whose browser connection is gone. Agent tabs are verified on reconnect;
+    /// borrowed owner tabs are strictly detached and never scheduled for tab deletion.
     fn suspend_sessions(&self, key: &RegistrationKey) {
+        let now = unix_ms(SystemTime::now());
         for entry in self.sessions_of(key) {
+            if let Some(lease) = lock(&entry.borrowed).clone() {
+                self.record_audit_detach(key, &lease.lease_id, now, "host_disconnected");
+                entry.stop.send_replace(true);
+                lock(&self.sessions).remove(&entry.id);
+                lock(&entry.permit).take();
+                remove_session_dir(&entry.socket);
+                continue;
+            }
             lock(&entry.ledger).phase = SessionPhase::CleanupPending;
             entry.stop.send_replace(true);
             // An unreachable browser must not block updates of the host forever.
@@ -795,6 +854,29 @@ impl Inner {
             ExtensionMessage::SettingsUpdate { telemetry_mode } => {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move { inner.set_telemetry_mode(telemetry_mode).await });
+            }
+            ExtensionMessage::OwnerTabDetached {
+                lease_id,
+                session_id,
+                tab_id,
+                tab_preserved,
+                reason,
+                error: None,
+            } => {
+                let inner = Arc::clone(self);
+                let key = key.clone();
+                tokio::spawn(async move {
+                    inner.handle_unsolicited_owner_tab_detach(
+                        &key,
+                        OwnerTabDetachReply {
+                            lease_id,
+                            session_id,
+                            tab_id,
+                            tab_preserved,
+                            reason,
+                        },
+                    );
+                });
             }
             _ => {}
         }
@@ -1029,7 +1111,7 @@ impl Inner {
             .take(MAX_LABEL_CHARS)
             .collect();
         let (entry, listener) = self
-            .create_entry(&key, caller, label, permit)
+            .create_entry(&key, caller, label, permit, None)
             .map_err(HostError::into_refusal)?;
         let snapshot = lock(&entry.ledger).clone();
         let opened = link.open_session(&snapshot, &entry.label).await;
@@ -1064,6 +1146,7 @@ impl Inner {
         caller: TaskIdentity,
         label: String,
         permit: AdmissionPermit,
+        borrowed: Option<BorrowedLease>,
     ) -> Result<(Arc<SessionEntry>, UnixListener), HostError> {
         let id = random_hex(8)?;
         let dir = self.options.paths.session_dir(&id);
@@ -1086,6 +1169,8 @@ impl Inner {
             permit: Mutex::new(Some(permit)),
             stop: watch::Sender::new(false),
             cleanup: tokio::sync::Mutex::default(),
+            borrowed: Mutex::new(borrowed),
+            detached: Mutex::default(),
         });
         let mut sessions = lock(&self.sessions);
         // Counted under the same lock as the insert, so parallel opens cannot exceed the limit.
@@ -1097,6 +1182,405 @@ impl Inner {
         }
         sessions.insert(id, Arc::clone(&entry));
         Ok((entry, listener))
+    }
+
+    async fn attach_owner_tab(
+        self: &Arc<Self>,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> Result<Reply, Refusal> {
+        if caller.caller_device.trim().is_empty()
+            || caller.agent_id.trim().is_empty()
+            || caller.task_id.trim().is_empty()
+            || caller.caller_device.bytes().any(|b| b.is_ascii_control())
+            || caller.agent_id.bytes().any(|b| b.is_ascii_control())
+            || caller.task_id.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "missing_task_identity".to_owned(),
+            });
+        }
+        request.validate()?;
+        if request.task_id != caller.task_id || request.agent_id != caller.agent_id {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "owner_tab_caller_mismatch".to_owned(),
+            });
+        }
+        let (canonical_origin, canonical_prefix) = canonicalize_owner_tab_scope(
+            &request.allowed_origin,
+            request.url_prefix.as_deref(),
+            &self.options.config.settings.protected_domains,
+        )?;
+        let started = Instant::now();
+        let key = self.resolve(&request.target)?;
+        let link = self
+            .link(&key)
+            .ok_or_else(|| unavailable("extension_disconnected"))?;
+        let permit = self.handoff.admit(&key)?;
+        let ttl_secs = request.effective_lease_ttl_secs();
+        let lease_id = format!("lease-{}", random_hex(8).map_err(HostError::into_refusal)?);
+        let purpose = request.purpose.trim().to_owned();
+        let label: String = purpose
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_LABEL_CHARS)
+            .collect();
+        let initial_lease = BorrowedLease {
+            lease_id: lease_id.clone(),
+            tab_id: 0,
+            allowed_origin: canonical_origin.clone(),
+            expires_at: Instant::now() + Duration::from_secs(u64::from(ttl_secs)),
+        };
+        let (entry, listener) = self
+            .create_entry(&key, caller.clone(), label, permit, Some(initial_lease))
+            .map_err(HostError::into_refusal)?;
+        let snapshot = lock(&entry.ledger).clone();
+        let attach_params = OwnerTabAttachParams {
+            lease_id: lease_id.clone(),
+            task_id: request.task_id.clone(),
+            agent_id: request.agent_id.clone(),
+            allowed_origin: canonical_origin.clone(),
+            url_prefix: canonical_prefix.clone(),
+            tab_id: request.tab_id,
+            purpose: purpose.clone(),
+            lease_ttl_secs: ttl_secs,
+        };
+        let attached = link.attach_owner_tab(&snapshot, attach_params).await;
+        let tab_count = usize::from(attached.is_ok());
+        self.metadata(&key, "attach_owner_tab", started, tab_count, &attached);
+        let attached = match attached {
+            Ok(attached) => attached,
+            Err(refusal) => {
+                // Attach failed: drop the unused session slot without ever closing any tab.
+                lock(&self.sessions).remove(&entry.id);
+                lock(&entry.permit).take();
+                remove_session_dir(&entry.socket);
+                return Err(refusal);
+            }
+        };
+        let granted_at_unix_ms = if attached.granted_at_unix_ms > 0 {
+            attached.granted_at_unix_ms
+        } else {
+            unix_ms(SystemTime::now())
+        };
+        let expires_at_unix_ms = if attached.expires_at_unix_ms > granted_at_unix_ms {
+            attached.expires_at_unix_ms
+        } else {
+            granted_at_unix_ms.saturating_add(u64::from(ttl_secs).saturating_mul(1_000))
+        };
+        let effective_origin = if attached.allowed_origin.is_empty() {
+            canonical_origin
+        } else {
+            attached.allowed_origin
+        };
+        let tab_id = attached.tab.tab_id;
+        let still_active = {
+            let mut ledger = lock(&entry.ledger);
+            if ledger.phase == SessionPhase::Active {
+                // Strictly recorded as shared (never agent-owned, never closed).
+                ledger.record_shared(attached.tab);
+                true
+            } else {
+                false
+            }
+        };
+        if !still_active {
+            let _ = self.detach_borrowed_session(&entry, "cancel").await;
+            return Err(unavailable("extension_disconnected"));
+        }
+        if let Some(lease) = lock(&entry.borrowed).as_mut() {
+            lease.tab_id = tab_id;
+            lease.allowed_origin.clone_from(&effective_origin);
+            lease.expires_at = Instant::now() + Duration::from_secs(u64::from(ttl_secs));
+        }
+        self.record_audit_grant(
+            &key,
+            OwnerTabAuditEntry {
+                lease_id: lease_id.clone(),
+                task_id: request.task_id.clone(),
+                agent_id: request.agent_id.clone(),
+                origin: effective_origin.clone(),
+                purpose: purpose.clone(),
+                granted_at: granted_at_unix_ms,
+                detached_at: None,
+                reason: "active".to_owned(),
+            },
+        );
+        entry.touch();
+        self.detail(
+            &entry,
+            "attach_owner_tab",
+            &json!({"lease_id": lease_id, "origin": effective_origin, "ttl_secs": ttl_secs}),
+        );
+        tokio::spawn(Arc::clone(self).serve_executors(Arc::clone(&entry), listener));
+        Ok(Reply::OwnerTabAttached(OwnerTabLease {
+            lease_id,
+            session_id: entry.id.clone(),
+            recovery_digest: snapshot.generation.digest().to_owned(),
+            tab_id,
+            allowed_origin: effective_origin,
+            url_prefix: canonical_prefix,
+            purpose,
+            task_id: request.task_id,
+            agent_id: request.agent_id,
+            granted_at_unix_ms,
+            expires_at_unix_ms,
+        }))
+    }
+
+    async fn detach_owner_tab(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        caller: &TaskIdentity,
+        lease_or_session_id: &str,
+        digest: &str,
+        reason: &str,
+    ) -> Result<Reply, Refusal> {
+        if caller.caller_device.trim().is_empty()
+            || caller.agent_id.trim().is_empty()
+            || caller.task_id.trim().is_empty()
+        {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "missing_task_identity".to_owned(),
+            });
+        }
+        let entry = self
+            .find_borrowed_entry(lease_or_session_id)
+            .ok_or_else(|| unavailable("lease_not_found"))?;
+        if !lock(&entry.ledger).generation.proves(digest) {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "recovery_digest_mismatch".to_owned(),
+            });
+        }
+        if !self.matches(&entry.key, target) {
+            return Err(unavailable("session_belongs_to_another_target"));
+        }
+        let clean_reason = sanitize_detach_reason(reason);
+        let reply = self.detach_borrowed_session(&entry, &clean_reason).await?;
+        Ok(Reply::OwnerTabDetached {
+            lease_id: reply.lease_id,
+            session_id: reply.session_id,
+            tab_id: reply.tab_id,
+            tab_preserved: reply.tab_preserved,
+            reason: reply.reason,
+        })
+    }
+
+    async fn owner_tab_audit(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        caller: &TaskIdentity,
+        limit: Option<u32>,
+    ) -> Result<Reply, Refusal> {
+        if caller.caller_device.trim().is_empty()
+            || caller.agent_id.trim().is_empty()
+            || caller.task_id.trim().is_empty()
+        {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "missing_task_identity".to_owned(),
+            });
+        }
+        let started = Instant::now();
+        let max_entries = limit
+            .map_or(MAX_OWNER_TAB_AUDIT_ENTRIES, |n| {
+                usize::try_from(n).unwrap_or(MAX_OWNER_TAB_AUDIT_ENTRIES)
+            })
+            .min(MAX_OWNER_TAB_AUDIT_ENTRIES);
+        let key = self.resolve_profile_key(target)?;
+        let entries = if let Some(link) = self.link(&key) {
+            let req_id = format!("audit-{}", random_hex(6).map_err(HostError::into_refusal)?);
+            match link.owner_tab_audit(&req_id, limit).await {
+                Ok(mut ext_entries) => {
+                    ext_entries.truncate(max_entries);
+                    ext_entries
+                }
+                Err(_) => self.cached_audit(&key, max_entries),
+            }
+        } else {
+            self.cached_audit(&key, max_entries)
+        };
+        let ok: Result<(), Refusal> = Ok(());
+        self.metadata(&key, "owner_tab_audit", started, 0, &ok);
+        Ok(Reply::OwnerTabAudit { entries })
+    }
+
+    fn resolve_profile_key(&self, target: &TargetRef) -> Result<RegistrationKey, Refusal> {
+        match self.resolve(target) {
+            Ok(key) => Ok(key),
+            Err(_) => {
+                if target.device != LOCAL_DEVICE && target.device != self.options.config.device {
+                    return Err(unavailable("unknown_device"));
+                }
+                let (name, install_id) = split_selector(&target.profile);
+                let profiles = lock(&self.profiles);
+                let mut matches = profiles.keys().filter(|key| {
+                    key.browser == target.browser
+                        && key.profile == name
+                        && install_id.is_none_or(|id| id == key.install_id)
+                });
+                match (matches.next(), matches.next()) {
+                    (Some(key), None) => Ok(key.clone()),
+                    (Some(_), Some(_)) => {
+                        Err(unavailable("ambiguous_profile_use_profile#install_id"))
+                    }
+                    (None, _) => Err(unavailable("profile_not_connected")),
+                }
+            }
+        }
+    }
+
+    fn cached_audit(&self, key: &RegistrationKey, max_entries: usize) -> Vec<OwnerTabAuditEntry> {
+        lock(&self.profiles)
+            .get(key)
+            .map(|profile| {
+                profile
+                    .owner_tab_audit
+                    .iter()
+                    .take(max_entries)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn record_audit_grant(&self, key: &RegistrationKey, entry: OwnerTabAuditEntry) {
+        if let Some(profile) = lock(&self.profiles).get_mut(key) {
+            profile.owner_tab_audit.push_front(entry);
+            while profile.owner_tab_audit.len() > MAX_OWNER_TAB_AUDIT_ENTRIES {
+                profile.owner_tab_audit.pop_back();
+            }
+        }
+    }
+
+    fn record_audit_detach(
+        &self,
+        key: &RegistrationKey,
+        lease_id: &str,
+        detached_at: u64,
+        reason: &str,
+    ) {
+        if let Some(profile) = lock(&self.profiles).get_mut(key)
+            && let Some(entry) = profile
+                .owner_tab_audit
+                .iter_mut()
+                .find(|item| item.lease_id == lease_id)
+            && entry.detached_at.is_none()
+        {
+            entry.detached_at = Some(detached_at);
+            entry.reason = reason.to_owned();
+        }
+    }
+
+    fn find_borrowed_entry(&self, lease_or_session_id: &str) -> Option<Arc<SessionEntry>> {
+        let sessions = lock(&self.sessions);
+        if let Some(entry) = sessions.get(lease_or_session_id)
+            && entry.is_borrowed()
+        {
+            return Some(Arc::clone(entry));
+        }
+        sessions
+            .values()
+            .find(|entry| {
+                lock(&entry.borrowed)
+                    .as_ref()
+                    .is_some_and(|lease| lease.lease_id == lease_or_session_id)
+            })
+            .cloned()
+    }
+
+    fn handle_unsolicited_owner_tab_detach(
+        &self,
+        key: &RegistrationKey,
+        reply: OwnerTabDetachReply,
+    ) {
+        let now = unix_ms(SystemTime::now());
+        self.record_audit_detach(key, &reply.lease_id, now, &reply.reason);
+        let entry = self
+            .session(&reply.session_id)
+            .filter(|entry| entry.key == *key && entry.is_borrowed());
+        if let Some(entry) = entry {
+            lock(&entry.ledger).phase = SessionPhase::Closing;
+            entry.stop.send_replace(true);
+            *lock(&entry.detached) = Some(reply.clone());
+            lock(&self.sessions).remove(&entry.id);
+            lock(&entry.permit).take();
+            remove_session_dir(&entry.socket);
+        }
+    }
+
+    /// Strictly detach `chrome.debugger` from an `owner_borrowed` tab without EVER closing it.
+    async fn detach_borrowed_session(
+        self: &Arc<Self>,
+        entry: &Arc<SessionEntry>,
+        reason: &str,
+    ) -> Result<OwnerTabDetachReply, Refusal> {
+        let mut confirmed = entry.cleanup.lock().await;
+        if let Some(existing) = lock(&entry.detached).clone() {
+            return Ok(existing);
+        }
+        let started = Instant::now();
+        let Some(lease) = lock(&entry.borrowed).clone() else {
+            return Err(unavailable("session_not_borrowed"));
+        };
+        let snapshot = {
+            let mut ledger = lock(&entry.ledger);
+            ledger.phase = SessionPhase::Closing;
+            ledger.clone()
+        };
+        entry.stop.send_replace(true);
+        let reply = match self.link(&entry.key) {
+            Some(link) => match link
+                .detach_owner_tab(&lease.lease_id, &snapshot, reason)
+                .await
+            {
+                Ok(reply) => reply,
+                Err(Refusal::UnauthorizedCaller { reason }) => {
+                    return Err(Refusal::UnauthorizedCaller { reason });
+                }
+                Err(_) => OwnerTabDetachReply {
+                    lease_id: lease.lease_id.clone(),
+                    session_id: entry.id.clone(),
+                    tab_id: lease.tab_id,
+                    tab_preserved: true,
+                    reason: reason.to_owned(),
+                },
+            },
+            None => OwnerTabDetachReply {
+                lease_id: lease.lease_id.clone(),
+                session_id: entry.id.clone(),
+                tab_id: lease.tab_id,
+                tab_preserved: true,
+                reason: reason.to_owned(),
+            },
+        };
+        let now = unix_ms(SystemTime::now());
+        self.record_audit_detach(&entry.key, &reply.lease_id, now, &reply.reason);
+        let ok: Result<(), Refusal> = Ok(());
+        self.metadata(&entry.key, "detach_owner_tab", started, 1, &ok);
+        self.detail(
+            entry,
+            "detach_owner_tab",
+            &json!({"lease_id": reply.lease_id, "reason": reply.reason, "tab_preserved": reply.tab_preserved}),
+        );
+        *lock(&entry.detached) = Some(reply.clone());
+        *confirmed = Some(CleanupReport {
+            session_id: entry.id.clone(),
+            closed_tabs: 0,
+            surviving_tabs: 0,
+            preserved_tabs: usize::from(reply.tab_preserved),
+        });
+        lock(&self.sessions).remove(&entry.id);
+        lock(&entry.permit).take();
+        remove_session_dir(&entry.socket);
+        Ok(reply)
+    }
+
+    fn spawn_detach_borrowed(self: &Arc<Self>, entry: &Arc<SessionEntry>, reason: &'static str) {
+        let inner = Arc::clone(self);
+        let entry = Arc::clone(entry);
+        tokio::spawn(async move {
+            let _ = inner.detach_borrowed_session(&entry, reason).await;
+        });
     }
 
     async fn close_owned(
@@ -1169,12 +1653,24 @@ impl Inner {
     }
 
     /// Close a session with verified cleanup. Every way a session can end leads here.
+    ///
+    /// Borrowed owner-tab sessions (`owner_borrowed`) strictly detach `chrome.debugger` ONLY
+    /// and never close the owner's tab.
     async fn close_session(
         self: &Arc<Self>,
         entry: &Arc<SessionEntry>,
         reason: CloseReason,
         keep_tabs: bool,
     ) -> Result<CleanupReport, Refusal> {
+        if entry.is_borrowed() {
+            let detached = self.detach_borrowed_session(entry, reason.as_str()).await?;
+            return Ok(CleanupReport {
+                session_id: entry.id.clone(),
+                closed_tabs: 0,
+                surviving_tabs: 0,
+                preserved_tabs: usize::from(detached.tab_preserved),
+            });
+        }
         let mut confirmed = entry.cleanup.lock().await;
         if let Some(report) = confirmed.as_ref() {
             return Ok(report.clone());
@@ -1295,10 +1791,14 @@ impl Inner {
         };
         entry.touch();
         let settings = &self.options.config.settings;
+        let borrowed_origin = lock(&entry.borrowed)
+            .as_ref()
+            .map(|lease| lease.allowed_origin.clone());
         let options = RelayOptions {
             session_id: entry.id.clone(),
             protected_domains: settings.protected_domains.clone(),
             command_timeout: Duration::from_millis(u64::from(settings.command_timeout_ms)),
+            borrowed_origin,
         };
         let (tx, rx) = mpsc::channel(RELAY_QUEUE);
         let engine = {
@@ -1334,7 +1834,14 @@ impl Inner {
         loop {
             interval.tick().await;
             let entries: Vec<_> = lock(&self.sessions).values().cloned().collect();
+            let now = Instant::now();
             for entry in entries {
+                if let Some(lease) = lock(&entry.borrowed).clone()
+                    && now >= lease.expires_at
+                {
+                    self.spawn_detach_borrowed(&entry, "lease_expired");
+                    continue;
+                }
                 let phase = lock(&entry.ledger).phase;
                 match phase {
                     SessionPhase::Active if entry.idle() >= idle_limit => {
@@ -1442,7 +1949,96 @@ impl RelayObserver for SessionObserver<'_> {
         lock(&self.entry.ledger).record_owned(tab);
     }
 
+    fn on_detach_borrowed(&self, _tab_id: i64, reason: &'static str) {
+        self.inner.spawn_detach_borrowed(self.entry, reason);
+    }
+
     fn on_diagnostic(&self, event: &'static str, page_url: Option<&str>, detail: &Value) {
         self.inner.page_detail(self.entry, event, page_url, detail);
+    }
+}
+
+fn canonicalize_owner_tab_scope(
+    raw_origin: &str,
+    raw_prefix: Option<&str>,
+    protected_domains: &[String],
+) -> Result<(String, Option<String>), Refusal> {
+    let trimmed = raw_origin.trim();
+    check_navigation_url(trimmed, protected_domains)?;
+    let parsed = Url::parse(trimmed).map_err(|_| Refusal::InvalidConfiguration {
+        detail: "allowed_origin must be a valid http(s) origin".to_owned(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Refusal::ProtectedDomain);
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "allowed_origin must contain only scheme, host, and optional port".to_owned(),
+        });
+    }
+    let canonical_origin = parsed.origin().ascii_serialization();
+    let canonical_prefix = match raw_prefix {
+        None => None,
+        Some(prefix) => {
+            if prefix.starts_with("//") {
+                return Err(Refusal::InvalidConfiguration {
+                    detail: "url_prefix must not be protocol-relative".to_owned(),
+                });
+            }
+            if prefix.starts_with('/') {
+                let candidate = format!("{canonical_origin}{prefix}");
+                check_navigation_url(&candidate, protected_domains)?;
+                let parsed_candidate =
+                    Url::parse(&candidate).map_err(|_| Refusal::InvalidConfiguration {
+                        detail: "invalid owner tab url_prefix".to_owned(),
+                    })?;
+                if parsed_candidate.origin().ascii_serialization() != canonical_origin {
+                    return Err(Refusal::InvalidConfiguration {
+                        detail: "url_prefix must remain inside allowed_origin".to_owned(),
+                    });
+                }
+                Some(candidate)
+            } else {
+                check_navigation_url(prefix, protected_domains)?;
+                let parsed_prefix =
+                    Url::parse(prefix).map_err(|_| Refusal::InvalidConfiguration {
+                        detail: "invalid owner tab url_prefix".to_owned(),
+                    })?;
+                if !matches!(parsed_prefix.scheme(), "http" | "https") {
+                    return Err(Refusal::ProtectedDomain);
+                }
+                if !parsed_prefix.username().is_empty() || parsed_prefix.password().is_some() {
+                    return Err(Refusal::InvalidConfiguration {
+                        detail: "url_prefix must not contain credentials".to_owned(),
+                    });
+                }
+                if parsed_prefix.origin().ascii_serialization() != canonical_origin {
+                    return Err(Refusal::InvalidConfiguration {
+                        detail: "url_prefix origin must match allowed_origin".to_owned(),
+                    });
+                }
+                Some(parsed_prefix.as_str().to_owned())
+            }
+        }
+    };
+    Ok((canonical_origin, canonical_prefix))
+}
+
+fn sanitize_detach_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ' '))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "normal".to_owned()
+    } else {
+        cleaned
     }
 }

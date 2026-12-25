@@ -19,8 +19,8 @@ use oxi_browser_use_client::{
     sanitize_bounded_label,
 };
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef,
-    TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
+    BrowserChannel, CleanupReport, OwnerTabLease, PROTOCOL_VERSION, Refusal, Reply, Request,
+    TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, DeviceTransportConfig, FleetConfig,
@@ -165,6 +165,60 @@ impl FakeSpoke {
                 let _held = self.after_revoke.acquire().await.expect("after_revoke");
                 Reply::Revoked { drained_sessions }
             }
+            Request::AttachOwnerTab { request, .. } => {
+                let _held = self.before_open.acquire().await.expect("before_open");
+                let number = self.next_session.fetch_add(1, Ordering::SeqCst);
+                let session_id = format!("owner-sess-{number}");
+                let lease_id = format!("lease-{number}");
+                self.sessions
+                    .lock()
+                    .expect("lock sessions")
+                    .insert(session_id.clone(), request.target);
+                let _held = self.after_open.acquire().await.expect("after_open");
+                Reply::OwnerTabAttached(OwnerTabLease {
+                    lease_id,
+                    recovery_digest: recovery_digest_hex(session_id.as_bytes()),
+                    session_id,
+                    tab_id: request.tab_id.unwrap_or(55),
+                    allowed_origin: request.allowed_origin,
+                    url_prefix: request.url_prefix,
+                    purpose: request.purpose,
+                    task_id: request.task_id,
+                    agent_id: request.agent_id,
+                    granted_at_unix_ms: 1_000,
+                    expires_at_unix_ms: 301_000,
+                })
+            }
+            Request::DetachOwnerTab {
+                lease_id,
+                recovery_digest,
+                reason,
+                ..
+            } => {
+                let mut sessions = self.sessions.lock().expect("lock sessions");
+                let key = sessions
+                    .keys()
+                    .find(|id| recovery_digest_hex(id.as_bytes()) == recovery_digest)
+                    .cloned();
+                match key {
+                    Some(session_id) => {
+                        sessions.remove(&session_id);
+                        Reply::OwnerTabDetached {
+                            lease_id,
+                            session_id,
+                            tab_id: 55,
+                            tab_preserved: true,
+                            reason,
+                        }
+                    }
+                    None => Reply::Refused(Refusal::BrowserUnavailable {
+                        reason: "lease_not_found".to_owned(),
+                    }),
+                }
+            }
+            Request::OwnerTabAudit { .. } => Reply::OwnerTabAudit {
+                entries: Vec::new(),
+            },
         }
     }
 }

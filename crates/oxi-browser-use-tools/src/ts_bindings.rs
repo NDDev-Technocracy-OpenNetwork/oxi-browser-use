@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, DiagnosticFinding, DoctorReport, MAX_SESSIONS_PER_PROFILE,
-    MAX_TABS_PER_SESSION, NATIVE_HOST_NAME, PROTOCOL_VERSION, Refusal, Reply, Request,
+    BrowserChannel, CleanupReport, DEFAULT_OWNER_TAB_LEASE_TTL_SECS, DiagnosticFinding,
+    DoctorReport, MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_OWNER_TAB_LEASE_TTL_SECS,
+    MAX_OWNER_TAB_PURPOSE_CHARS, MAX_SESSIONS_PER_PROFILE, MAX_TABS_PER_SESSION, NATIVE_HOST_NAME,
+    OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request,
     RetentionPolicy, Settings, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
 };
 use ts_rs::{Config, TS};
@@ -34,6 +36,9 @@ pub fn render_ts_bindings() -> String {
         RetentionPolicy::decl(&cfg),
         Settings::decl(&cfg),
         Refusal::decl(&cfg),
+        OwnerTabRequest::decl(&cfg),
+        OwnerTabLease::decl(&cfg),
+        OwnerTabAuditEntry::decl(&cfg),
         Request::decl(&cfg),
         TargetStatus::decl(&cfg),
         CleanupReport::decl(&cfg),
@@ -46,6 +51,10 @@ pub fn render_ts_bindings() -> String {
         "\nexport const PROTOCOL_VERSION = {PROTOCOL_VERSION};\n\
          export const MAX_SESSIONS_PER_PROFILE = {MAX_SESSIONS_PER_PROFILE};\n\
          export const MAX_TABS_PER_SESSION = {MAX_TABS_PER_SESSION};\n\
+         export const MAX_OWNER_TAB_PURPOSE_CHARS = {MAX_OWNER_TAB_PURPOSE_CHARS};\n\
+         export const DEFAULT_OWNER_TAB_LEASE_TTL_SECS = {DEFAULT_OWNER_TAB_LEASE_TTL_SECS};\n\
+         export const MAX_OWNER_TAB_LEASE_TTL_SECS = {MAX_OWNER_TAB_LEASE_TTL_SECS};\n\
+         export const MAX_OWNER_TAB_AUDIT_ENTRIES = {MAX_OWNER_TAB_AUDIT_ENTRIES};\n\
          export const NATIVE_HOST_NAME = \"{NATIVE_HOST_NAME}\";\n"
     ));
     for declaration in declarations {

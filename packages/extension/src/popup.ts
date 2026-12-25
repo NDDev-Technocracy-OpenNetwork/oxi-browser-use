@@ -3,8 +3,8 @@
 import type { ConnectionState } from "./background.ts";
 import type { ChromeApi } from "./chrome.ts";
 import { extensionApi } from "./chrome.ts";
-import type { TelemetryMode } from "./contract.generated.ts";
-import type { SessionTitle } from "./groups.ts";
+import type { OwnerTabAuditEntry, TelemetryMode } from "./contract.generated.ts";
+import type { BorrowedTabSummary, SessionTitle } from "./groups.ts";
 import { isObject } from "./protocol.ts";
 
 const SCROLL_STEP = 40;
@@ -25,6 +25,10 @@ export interface PopupState {
   readonly ownerDomains: readonly string[];
   /** Domains set by the organization or the host. */
   readonly enforcedDomains: readonly string[];
+  readonly allowTaskScopedOwnerTabs: boolean;
+  readonly ownerTabsLocked: boolean;
+  readonly borrowedTabs: readonly BorrowedTabSummary[];
+  readonly ownerTabAudit: readonly OwnerTabAuditEntry[];
 }
 
 export interface PopupView {
@@ -36,6 +40,8 @@ export interface PopupView {
   /** With several sessions the owner has to pick the one that gets the tab. */
   readonly showSessionChoice: boolean;
   readonly showReview: boolean;
+  readonly showBorrowed: boolean;
+  readonly showAudit: boolean;
   readonly domains: readonly { name: string; removable: boolean }[];
 }
 
@@ -60,6 +66,8 @@ export function popupView(state: PopupState): PopupView {
     shareDisabled: !state.tabShared && state.connection !== "ready",
     showSessionChoice: !state.tabShared && state.sessions.length > 1,
     showReview: state.ownerReviewGroups > 0,
+    showBorrowed: state.borrowedTabs.length > 0,
+    showAudit: state.ownerTabAudit.length > 0,
     domains: [
       ...state.enforcedDomains.map((name) => ({ name, removable: false })),
       ...state.ownerDomains.map((name) => ({ name, removable: true })),
@@ -100,6 +108,12 @@ function startPopup(api: ChromeApi): void {
   const consentText = byId("consent-text", HTMLDivElement);
   const controls = byId("controls", HTMLElement);
   const enabled = byId("enabled", HTMLInputElement);
+  const allowOwnerTabs = byId("allow-owner-tabs", HTMLInputElement);
+  const borrowed = byId("borrowed", HTMLElement);
+  const borrowedList = byId("borrowed-list", HTMLUListElement);
+  const detachAllBorrowed = byId("detach-all-borrowed", HTMLButtonElement);
+  const audit = byId("audit", HTMLElement);
+  const auditList = byId("audit-list", HTMLUListElement);
   const share = byId("share", HTMLButtonElement);
   const shareChoice = byId("share-choice", HTMLLabelElement);
   const shareSession = byId("share-session", HTMLSelectElement);
@@ -122,6 +136,12 @@ function startPopup(api: ChromeApi): void {
     controls.hidden = !view.showControls;
     enabled.checked = state.enabled;
     enabled.disabled = state.enabledLocked;
+    allowOwnerTabs.checked = state.allowTaskScopedOwnerTabs;
+    allowOwnerTabs.disabled = state.ownerTabsLocked || !state.enabled;
+    borrowed.hidden = !view.showBorrowed;
+    borrowedList.replaceChildren(...state.borrowedTabs.map(borrowedItem));
+    audit.hidden = !view.showAudit;
+    auditList.replaceChildren(...state.ownerTabAudit.map(auditItem));
     share.textContent = translate(view.shareKey);
     share.disabled = view.shareDisabled;
     share.dataset.shared = String(state.tabShared);
@@ -143,6 +163,46 @@ function startPopup(api: ChromeApi): void {
     if (choices.some(({ id }) => id === chosen)) {
       shareSession.value = chosen;
     }
+  }
+
+  function borrowedItem(entry: BorrowedTabSummary): HTMLLIElement {
+    const item = document.createElement("li");
+    const meta = document.createElement("div");
+    meta.className = "borrowed-meta";
+    const origin = document.createElement("strong");
+    origin.textContent = entry.origin;
+    const purpose = document.createElement("span");
+    purpose.textContent = entry.purpose;
+    const scope = document.createElement("small");
+    scope.textContent = `${entry.taskId} · ${entry.agentId}`;
+    meta.append(origin, purpose, scope);
+    const detach = document.createElement("button");
+    detach.type = "button";
+    detach.className = "danger";
+    detach.textContent = translate("detachTab");
+    detach.dataset.leaseId = entry.leaseId;
+    detach.addEventListener("click", () => {
+      void request("popup.detachBorrowed", entry.leaseId);
+    });
+    item.append(meta, detach);
+    return item;
+  }
+
+  function auditItem(entry: OwnerTabAuditEntry): HTMLLIElement {
+    const item = document.createElement("li");
+    const meta = document.createElement("div");
+    meta.className = "audit-meta";
+    const origin = document.createElement("span");
+    origin.textContent = `${entry.origin} — ${entry.purpose}`;
+    const detail = document.createElement("small");
+    const stateText =
+      entry.detached_at === null
+        ? translate("auditActive")
+        : translate("auditDetached", entry.reason);
+    detail.textContent = `${entry.task_id} · ${stateText}`;
+    meta.append(origin, detail);
+    item.append(meta);
+    return item;
   }
 
   function domainItem(domain: { name: string; removable: boolean }): HTMLLIElement {
@@ -200,6 +260,12 @@ function startPopup(api: ChromeApi): void {
   });
   enabled.addEventListener("change", () => {
     void request("popup.enabled", enabled.checked);
+  });
+  allowOwnerTabs.addEventListener("change", () => {
+    void request("popup.allowOwnerTabs", allowOwnerTabs.checked);
+  });
+  detachAllBorrowed.addEventListener("click", () => {
+    void request("popup.detachAllBorrowed");
   });
   share.addEventListener("click", () => {
     if (current?.tabShared === true) {

@@ -19,8 +19,9 @@ use oxi_browser_use_client::{
     TelemetryOutcome,
 };
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef,
-    TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
+    BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest,
+    PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity,
+    TelemetryMode, recovery_digest_hex,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, DeclaredTarget, DeviceTransportConfig,
@@ -242,6 +243,73 @@ fn handle_mock_spoke_request(state: &Arc<Mutex<MockSpokeState>>, req: Request) -
                 drained_sessions: drained,
             }
         }
+        Request::AttachOwnerTab { request, caller } => {
+            let num = guard.next_session_num;
+            guard.next_session_num += 1;
+            let session_id = format!("{}-owner-{num}", guard.device_id);
+            let lease_id = format!("lease-{num}");
+            let digest = recovery_digest_hex(format!("gen-{session_id}").as_bytes());
+            let ttl_secs = request.effective_lease_ttl_secs();
+            guard.sessions.insert(
+                session_id.clone(),
+                StoredSession {
+                    target: request.target,
+                    recovery_digest: digest.clone(),
+                    caller,
+                    label: request.purpose.clone(),
+                },
+            );
+            Reply::OwnerTabAttached(OwnerTabLease {
+                lease_id,
+                session_id,
+                recovery_digest: digest,
+                tab_id: request.tab_id.unwrap_or(99),
+                allowed_origin: request.allowed_origin,
+                url_prefix: request.url_prefix,
+                purpose: request.purpose,
+                task_id: request.task_id,
+                agent_id: request.agent_id,
+                granted_at_unix_ms: 1_000,
+                expires_at_unix_ms: 1_000 + u64::from(ttl_secs) * 1_000,
+            })
+        }
+        Request::DetachOwnerTab {
+            lease_id,
+            recovery_digest,
+            reason,
+            ..
+        } => {
+            let found = guard
+                .sessions
+                .iter()
+                .find(|(_, s)| s.recovery_digest == recovery_digest)
+                .map(|(id, _)| id.clone());
+            let Some(session_id) = found else {
+                return Reply::Refused(Refusal::BrowserUnavailable {
+                    reason: "lease_not_found".to_owned(),
+                });
+            };
+            guard.sessions.remove(&session_id);
+            Reply::OwnerTabDetached {
+                lease_id,
+                session_id,
+                tab_id: 99,
+                tab_preserved: true,
+                reason,
+            }
+        }
+        Request::OwnerTabAudit { .. } => Reply::OwnerTabAudit {
+            entries: vec![OwnerTabAuditEntry {
+                lease_id: "lease-1".to_owned(),
+                task_id: "t".to_owned(),
+                agent_id: "a".to_owned(),
+                origin: "https://app.example".to_owned(),
+                purpose: "check".to_owned(),
+                granted_at: 1_000,
+                detached_at: Some(2_000),
+                reason: "normal".to_owned(),
+            }],
+        },
     }
 }
 
@@ -1138,7 +1206,10 @@ async fn mcp_stdio_jsonrpc_full_roundtrip_over_duplex_streams() {
             "status",
             "session_new",
             "session_close",
-            "revoke"
+            "revoke",
+            "owner_tab_attach",
+            "owner_tab_detach",
+            "owner_tab_audit"
         ]
     );
 
@@ -1566,5 +1637,138 @@ async fn hub_router_server_enforces_peer_binding_non_ci_token_stripping_and_revo
     ci_server.shutdown().await;
     owner_server.shutdown().await;
     unbound_server.shutdown().await;
+    spoke.shutdown().await;
+}
+
+#[tokio::test]
+async fn router_gates_task_scoped_owner_tabs_and_keeps_telemetry_metadata_only() {
+    let dir = TempSocketDir::new("otab");
+    let spoke_sock = dir.sock("spoke.sock");
+    let spoke = spawn_mock_spoke(
+        spoke_sock.clone(),
+        "spoke-a",
+        vec![(BrowserChannel::ChromeBeta, "Default".to_owned())],
+    );
+
+    let fleet = FleetConfig {
+        local_device: Some("hub".to_owned()),
+        default_allowed_callers: vec!["hub".to_owned(), "ci-burst-1".to_owned()],
+        devices: vec![FleetDeviceConfig {
+            device_id: "spoke-a".to_owned(),
+            transport: DeviceTransportConfig::LocalUnix {
+                socket_path: spoke_sock,
+            },
+            allowed_callers: Vec::new(),
+            intermittent: false,
+            sleeping: false,
+            timeout_ms: 5_000,
+            declared_targets: Vec::new(),
+        }],
+    };
+    let policy = CallerPolicy::new()
+        .with_owned_hosts(vec!["hub".to_owned()])
+        .with_owner_tab_allowed_hosts(vec!["hub".to_owned()])
+        .with_scoped_ci_grant(
+            ScopedCiGrant::new("ci-burst-1", "ci-isolated-only")
+                .with_allowed_targets(vec!["spoke-a".to_owned()]),
+        )
+        .with_scoped_ci_grant(
+            ScopedCiGrant::new("ci-burst-1", "ci-owner-granted")
+                .with_token_secret(b"synth-ci-owner-grant")
+                .with_allowed_targets(vec!["spoke-a".to_owned()])
+                .with_allow_task_scoped_owner_tabs(true),
+        );
+
+    let observer = Arc::new(RecordingObserver::default());
+    let router = HubRouter::from_fleet(fleet, policy)
+        .expect("build owner-tab router")
+        .with_telemetry_observer(observer.clone());
+
+    let target = TargetRef {
+        device: "spoke-a".to_owned(),
+        browser: BrowserChannel::ChromeBeta,
+        profile: "Default".to_owned(),
+    };
+    let make_req = |task_id: &str, agent_id: &str| OwnerTabRequest {
+        target: target.clone(),
+        task_id: task_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        allowed_origin: "https://app.example".to_owned(),
+        url_prefix: Some("/orders".to_owned()),
+        tab_id: None,
+        purpose: "Verify order badge".to_owned(),
+        lease_ttl_secs: 120,
+    };
+
+    // 1. CI grant without allow_task_scoped_owner_tabs is refused fail-closed.
+    let ci_denied = TaskIdentity {
+        caller_device: "ci-burst-1".to_owned(),
+        agent_id: "ci-runner".to_owned(),
+        task_id: "ci-isolated-only".to_owned(),
+        scoped_ci_task: true,
+    };
+    let denied = router
+        .attach_owner_tab(make_req("ci-isolated-only", "ci-runner"), ci_denied)
+        .await
+        .expect_err("ci grant without owner-tab flag must be denied");
+    assert!(matches!(
+        denied,
+        ClientError::Refused(Refusal::UnauthorizedCaller { reason })
+        if reason == "ci_task_owner_tab_access_not_granted"
+    ));
+    assert!(spoke.snapshot_requests().is_empty());
+
+    // 2. Authorized CI grant with allow_task_scoped_owner_tabs succeeds and strips :token.
+    let ci_allowed = TaskIdentity {
+        caller_device: "ci-burst-1".to_owned(),
+        agent_id: "ci-runner".to_owned(),
+        task_id: "ci-owner-granted:synth-ci-owner-grant".to_owned(),
+        scoped_ci_task: true,
+    };
+    let lease = router
+        .attach_owner_tab(
+            make_req("ci-owner-granted", "ci-runner"),
+            ci_allowed.clone(),
+        )
+        .await
+        .expect("explicitly granted CI task attaches owner tab");
+    assert_eq!(lease.allowed_origin, "https://app.example");
+    let forwarded = spoke.last_caller().expect("caller recorded");
+    assert_eq!(forwarded.task_id, "ci-owner-granted");
+
+    let detached = router
+        .detach_owner_tab(
+            target.clone(),
+            ci_allowed.clone(),
+            lease.lease_id.clone(),
+            lease.recovery_digest.clone(),
+            "normal".to_owned(),
+        )
+        .await
+        .expect("detach owner tab");
+    assert!(detached.tab_preserved);
+    assert_eq!(spoke.active_session_count(), 0);
+
+    // 3. Audit query works for authorized callers.
+    let hub_caller = TaskIdentity {
+        caller_device: "hub".to_owned(),
+        agent_id: "lead".to_owned(),
+        task_id: "audit-1".to_owned(),
+        scoped_ci_task: false,
+    };
+    let entries = router
+        .owner_tab_audit(target, hub_caller, Some(5))
+        .await
+        .expect("audit entries");
+    assert_eq!(entries.len(), 1);
+
+    // 4. TelemetryObserver records bounded metadata only (never origin, purpose, or tokens).
+    for event in observer.snapshot() {
+        let raw = serde_json::to_string(&event).expect("serialize event");
+        assert!(!raw.contains("app.example"), "origin leaked: {raw}");
+        assert!(!raw.contains("Verify order badge"), "purpose leaked: {raw}");
+        assert!(!raw.contains("synth-ci-owner-grant"), "token leaked: {raw}");
+    }
+
     spoke.shutdown().await;
 }

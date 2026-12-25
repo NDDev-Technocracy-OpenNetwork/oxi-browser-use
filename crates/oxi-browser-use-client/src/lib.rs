@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, Refusal, Reply, Request, TargetRef,
-    TargetStatus, TaskIdentity, TelemetryMode,
+    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease,
+    OwnerTabRequest, Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, RemoteTransport, TransportError,
@@ -40,7 +40,7 @@ pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum byte length permitted for bounded string fields inside [`TelemetryEvent`].
 pub const MAX_TELEMETRY_LABEL_BYTES: usize = 64;
 
-const CONTRACT_REFUSAL_CODES: [&str; 11] = [
+const CONTRACT_REFUSAL_CODES: [&str; 12] = [
     "device_sleeping",
     "unauthorized_caller",
     "browser_unavailable",
@@ -52,6 +52,7 @@ const CONTRACT_REFUSAL_CODES: [&str; 11] = [
     "handoff_in_progress",
     "invalid_configuration",
     "timeout",
+    "target_not_found",
 ];
 
 /// Boxed future returned by dyn-compatible [`OxiBrowserUse`] async methods.
@@ -103,6 +104,22 @@ pub struct OpenedSession {
 pub struct RevokeReport {
     /// Number of active sessions drained by the revocation.
     pub drained_sessions: usize,
+}
+
+/// Summary returned when a borrowed owner tab is detached (never closed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerTabDetachedReport {
+    /// Lease identifier that was detached.
+    pub lease_id: String,
+    /// Session identifier that ended.
+    pub session_id: String,
+    /// Borrowed tab identifier whose debugger was detached.
+    pub tab_id: i64,
+    /// Whether the owner's tab remained open.
+    pub tab_preserved: bool,
+    /// Safe detach reason recorded in the audit trail.
+    pub reason: String,
 }
 
 /// Outcome classification carried by [`TelemetryEvent`].
@@ -263,6 +280,7 @@ pub const fn refusal_code(refusal: &Refusal) -> &'static str {
         Refusal::HandoffInProgress => "handoff_in_progress",
         Refusal::InvalidConfiguration { .. } => "invalid_configuration",
         Refusal::Timeout { .. } => "timeout",
+        Refusal::TargetNotFound { .. } => "target_not_found",
     }
 }
 
@@ -301,6 +319,31 @@ pub trait OxiBrowserUse: Send + Sync {
         target: TargetRef,
         reason: String,
     ) -> ClientFuture<'a, Result<RevokeReport, ClientError>>;
+
+    /// Borrow an existing owner tab matching a narrow origin/prefix selector (`owner_borrowed`).
+    fn attach_owner_tab<'a>(
+        &'a self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>>;
+
+    /// Detach `chrome.debugger` from a borrowed owner tab without closing the tab.
+    fn detach_owner_tab<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+    ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>>;
+
+    /// Query bounded metadata-only owner-tab audit entries for a target.
+    fn owner_tab_audit<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+    ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>>;
 }
 
 impl<T> OxiBrowserUse for Arc<T>
@@ -344,6 +387,34 @@ where
     ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
         (**self).revoke(target, reason)
     }
+
+    fn attach_owner_tab<'a>(
+        &'a self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+        (**self).attach_owner_tab(request, caller)
+    }
+
+    fn detach_owner_tab<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+    ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+        (**self).detach_owner_tab(target, caller, lease_id, recovery_digest, reason)
+    }
+
+    fn owner_tab_audit<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+    ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+        (**self).owner_tab_audit(target, caller, limit)
+    }
 }
 
 impl<T> OxiBrowserUse for Box<T>
@@ -386,6 +457,34 @@ where
         reason: String,
     ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
         (**self).revoke(target, reason)
+    }
+
+    fn attach_owner_tab<'a>(
+        &'a self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+        (**self).attach_owner_tab(request, caller)
+    }
+
+    fn detach_owner_tab<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+    ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+        (**self).detach_owner_tab(target, caller, lease_id, recovery_digest, reason)
+    }
+
+    fn owner_tab_audit<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+    ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+        (**self).owner_tab_audit(target, caller, limit)
     }
 }
 
@@ -663,6 +762,94 @@ impl OxiBrowserUse for LocalClient {
             res
         })
     }
+
+    fn attach_owner_tab<'a>(
+        &'a self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = request.target.device.clone();
+            let channel = request.target.browser;
+            let req = Request::AttachOwnerTab { request, caller };
+            let res = decode_attach_owner_tab_reply(self.send_platform(&req).await);
+            let tab_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "attach_owner_tab",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                tab_count,
+            ));
+            res
+        })
+    }
+
+    fn detach_owner_tab<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+    ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::DetachOwnerTab {
+                target,
+                caller,
+                lease_id,
+                recovery_digest,
+                reason,
+            };
+            let res = decode_detach_owner_tab_reply(self.send_platform(&req).await);
+            let tab_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "detach_owner_tab",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                None,
+            ));
+            res
+        })
+    }
+
+    fn owner_tab_audit<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+    ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::OwnerTabAudit {
+                target,
+                caller,
+                limit,
+            };
+            let res = decode_owner_tab_audit_reply(self.send_platform(&req).await);
+            self.emit_telemetry(build_outcome_event(
+                "owner_tab_audit",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                None,
+            ));
+            res
+        })
+    }
 }
 
 /// Pure async client backed by any pluggable [`RemoteTransport`] (local Unix,
@@ -908,6 +1095,94 @@ impl OxiBrowserUse for RemoteClient {
             res
         })
     }
+
+    fn attach_owner_tab<'a>(
+        &'a self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = request.target.device.clone();
+            let channel = request.target.browser;
+            let req = Request::AttachOwnerTab { request, caller };
+            let res = decode_attach_owner_tab_reply(self.send(&req).await);
+            let tab_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "attach_owner_tab",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                tab_count,
+            ));
+            res
+        })
+    }
+
+    fn detach_owner_tab<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+    ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::DetachOwnerTab {
+                target,
+                caller,
+                lease_id,
+                recovery_digest,
+                reason,
+            };
+            let res = decode_detach_owner_tab_reply(self.send(&req).await);
+            let tab_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "detach_owner_tab",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                None,
+            ));
+            res
+        })
+    }
+
+    fn owner_tab_audit<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+    ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+            let req = Request::OwnerTabAudit {
+                target,
+                caller,
+                limit,
+            };
+            let res = decode_owner_tab_audit_reply(self.send(&req).await);
+            self.emit_telemetry(build_outcome_event(
+                "owner_tab_audit",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                None,
+            ));
+            res
+        })
+    }
 }
 
 pub(crate) fn encode_telemetry_mode(mode: TelemetryMode) -> u8 {
@@ -974,9 +1249,7 @@ pub(crate) fn decode_status_reply(
             targets,
         }),
         Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
-        Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
-        Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
-        Reply::Revoked { .. } => Err(ClientError::UnexpectedReply("revoked")),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
     }
 }
 
@@ -992,9 +1265,7 @@ pub(crate) fn decode_open_reply(
             recovery_digest,
         }),
         Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
-        Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
-        Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
-        Reply::Revoked { .. } => Err(ClientError::UnexpectedReply("revoked")),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
     }
 }
 
@@ -1004,9 +1275,7 @@ pub(crate) fn decode_close_reply(
     match reply? {
         Reply::SessionClosed(report) => Ok(report),
         Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
-        Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
-        Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
-        Reply::Revoked { .. } => Err(ClientError::UnexpectedReply("revoked")),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
     }
 }
 
@@ -1016,9 +1285,62 @@ pub(crate) fn decode_revoke_reply(
     match reply? {
         Reply::Revoked { drained_sessions } => Ok(RevokeReport { drained_sessions }),
         Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
-        Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
-        Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
-        Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
+    }
+}
+
+pub(crate) fn decode_attach_owner_tab_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<OwnerTabLease, ClientError> {
+    match reply? {
+        Reply::OwnerTabAttached(lease) => Ok(lease),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
+    }
+}
+
+pub(crate) fn decode_detach_owner_tab_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<OwnerTabDetachedReport, ClientError> {
+    match reply? {
+        Reply::OwnerTabDetached {
+            lease_id,
+            session_id,
+            tab_id,
+            tab_preserved,
+            reason,
+        } => Ok(OwnerTabDetachedReport {
+            lease_id,
+            session_id,
+            tab_id,
+            tab_preserved,
+            reason,
+        }),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
+    }
+}
+
+pub(crate) fn decode_owner_tab_audit_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<Vec<OwnerTabAuditEntry>, ClientError> {
+    match reply? {
+        Reply::OwnerTabAudit { entries } => Ok(entries),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
+    }
+}
+
+const fn reply_kind(reply: &Reply) -> &'static str {
+    match reply {
+        Reply::Status { .. } => "status",
+        Reply::SessionOpened { .. } => "session_opened",
+        Reply::SessionClosed(_) => "session_closed",
+        Reply::Revoked { .. } => "revoked",
+        Reply::OwnerTabAttached(_) => "owner_tab_attached",
+        Reply::OwnerTabDetached { .. } => "owner_tab_detached",
+        Reply::OwnerTabAudit { .. } => "owner_tab_audit",
+        Reply::Refused(_) => "refused",
     }
 }
 

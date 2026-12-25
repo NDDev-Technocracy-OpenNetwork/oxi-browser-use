@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, PROTOCOL_VERSION, Refusal, Reply,
-    Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
+    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease,
+    OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef, TargetStatus,
+    TaskIdentity, TelemetryMode, recovery_digest_hex,
 };
 pub use oxi_browser_use_transport::{CircuitBreakerConfig, CircuitState};
 use oxi_browser_use_transport::{
@@ -24,10 +25,11 @@ use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::{
-    ClientError, ClientFuture, NoopTelemetryObserver, OpenedSession, OxiBrowserUse, RevokeReport,
-    StatusResponse, TelemetryEvent, TelemetryObserver, TelemetryOutcome, build_outcome_event,
-    decode_close_reply, decode_open_reply, decode_revoke_reply, decode_telemetry_mode, duration_ms,
-    encode_telemetry_mode, refusal_code,
+    ClientError, ClientFuture, NoopTelemetryObserver, OpenedSession, OwnerTabDetachedReport,
+    OxiBrowserUse, RevokeReport, StatusResponse, TelemetryEvent, TelemetryObserver,
+    TelemetryOutcome, build_outcome_event, decode_attach_owner_tab_reply, decode_close_reply,
+    decode_detach_owner_tab_reply, decode_open_reply, decode_owner_tab_audit_reply,
+    decode_revoke_reply, decode_telemetry_mode, duration_ms, encode_telemetry_mode, refusal_code,
 };
 
 /// Default bounded concurrent forwarded RPCs handled by [`HubRouter`].
@@ -67,6 +69,11 @@ pub struct ScopedCiGrant {
     /// be rotated without an outage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
+    /// Whether this scoped CI grant explicitly authorizes task-scoped existing owner-tab access.
+    ///
+    /// Defaults to `false` (isolated per-agent tab groups only).
+    #[serde(default)]
+    pub allow_task_scoped_owner_tabs: bool,
 }
 
 impl ScopedCiGrant {
@@ -81,6 +88,7 @@ impl ScopedCiGrant {
             allowed_agents: Vec::new(),
             expires_at_unix_ms: None,
             key_id: None,
+            allow_task_scoped_owner_tabs: false,
         }
     }
 
@@ -123,6 +131,13 @@ impl ScopedCiGrant {
     #[must_use]
     pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
         self.key_id = Some(key_id.into());
+        self
+    }
+
+    /// Explicitly authorize or forbid task-scoped existing owner-tab borrowing under this grant.
+    #[must_use]
+    pub const fn with_allow_task_scoped_owner_tabs(mut self, allow: bool) -> Self {
+        self.allow_task_scoped_owner_tabs = allow;
         self
     }
 
@@ -228,6 +243,14 @@ pub struct CallerPolicy {
     /// Explicit grants for scoped CI/burst tasks.
     #[serde(default)]
     pub scoped_ci_grants: Vec<ScopedCiGrant>,
+    /// Owned interactive hosts explicitly granted task-scoped owner-tab access.
+    #[serde(default)]
+    pub owner_tab_allowed_hosts: Vec<String>,
+    /// Whether all `owned_hosts` are granted task-scoped owner-tab access (defaults to `false`).
+    ///
+    /// Scoped CI tasks always require `ScopedCiGrant::allow_task_scoped_owner_tabs = true`.
+    #[serde(default)]
+    pub allow_task_scoped_owner_tabs: bool,
     /// Whether unauthenticated wire `Revoke` calls (with neither caller nor transport peer
     /// identity) are allowed.
     ///
@@ -248,6 +271,8 @@ impl Default for CallerPolicy {
             owned_host_tokens: BTreeMap::new(),
             deny_hosts: Vec::new(),
             scoped_ci_grants: Vec::new(),
+            owner_tab_allowed_hosts: Vec::new(),
+            allow_task_scoped_owner_tabs: false,
             allow_unauthenticated_revoke: default_allow_unauthenticated_revoke(),
         }
     }
@@ -325,11 +350,30 @@ impl CallerPolicy {
         self
     }
 
+    /// Enable or disable task-scoped owner-tab access for all `owned_hosts`.
+    #[must_use]
+    pub const fn with_allow_task_scoped_owner_tabs(mut self, allow: bool) -> Self {
+        self.allow_task_scoped_owner_tabs = allow;
+        self
+    }
+
+    /// Restrict task-scoped owner-tab access to specific owned interactive caller hosts.
+    #[must_use]
+    pub fn with_owner_tab_allowed_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.owner_tab_allowed_hosts = hosts;
+        self
+    }
+
     /// Validate all hosts, owned-host token digests, and scoped CI grants.
     pub fn validate(&self) -> Result<(), Refusal> {
         for host in &self.owned_hosts {
             validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
                 detail: format!("invalid owned_hosts entry: {err}"),
+            })?;
+        }
+        for host in &self.owner_tab_allowed_hosts {
+            validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
+                detail: format!("invalid owner_tab_allowed_hosts entry: {err}"),
             })?;
         }
         for (host, digest) in &self.owned_host_tokens {
@@ -575,6 +619,110 @@ impl CallerPolicy {
         Err(Refusal::UnauthorizedCaller {
             reason: reason.to_owned(),
         })
+    }
+
+    /// Authorize `caller` to borrow an existing owner tab on `target_device`.
+    ///
+    /// Requires both normal task/caller authorization AND an explicit owner-tab grant:
+    /// - Non-CI owned hosts require `allow_task_scoped_owner_tabs == true` or membership in
+    ///   `owner_tab_allowed_hosts`.
+    /// - Scoped CI tasks require a matching non-expired [`ScopedCiGrant`] with
+    ///   `allow_task_scoped_owner_tabs == true`.
+    pub fn authorize_owner_tab_with_context(
+        &self,
+        caller: &TaskIdentity,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        context: AuthorizationContext<'_>,
+    ) -> Result<TaskIdentity, Refusal> {
+        let sanitized = self.authorize_with_context(
+            caller,
+            target_device,
+            device_allowed_callers,
+            fleet_default_callers,
+            context,
+        )?;
+
+        if !caller.scoped_ci_task {
+            let granted = self.allow_task_scoped_owner_tabs
+                || self
+                    .owner_tab_allowed_hosts
+                    .iter()
+                    .any(|h| h == &sanitized.caller_device);
+            if !granted {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "owner_tab_access_not_granted".to_owned(),
+                });
+            }
+            return Ok(sanitized);
+        }
+
+        let now_unix_ms = context.now_unix_ms.unwrap_or_else(unix_time_ms);
+        let (base_task_id, embedded_token) = split_task_id_and_token(&caller.task_id);
+        let presented_token = context.explicit_token.or(embedded_token);
+        let has_owner_tab_grant = self.scoped_ci_grants.iter().any(|grant| {
+            if !grant.allow_task_scoped_owner_tabs
+                || !grant.is_for_task(&caller.caller_device, base_task_id)
+                || grant.is_expired_at(now_unix_ms)
+            {
+                return false;
+            }
+            if !grant.allowed_agents.is_empty()
+                && !grant.allowed_agents.iter().any(|a| a == &caller.agent_id)
+            {
+                return false;
+            }
+            if !grant.allowed_target_devices.is_empty()
+                && !grant
+                    .allowed_target_devices
+                    .iter()
+                    .any(|d| d == target_device)
+            {
+                return false;
+            }
+            if let Some(expected_hex) = &grant.token_sha256 {
+                let Some(token) = presented_token else {
+                    return false;
+                };
+                let actual_hex = recovery_digest_hex(token.as_bytes());
+                let expected_lower = expected_hex.to_ascii_lowercase();
+                if !constant_time_eq_bytes(actual_hex.as_bytes(), expected_lower.as_bytes()) {
+                    return false;
+                }
+            }
+            true
+        });
+
+        if !has_owner_tab_grant {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "ci_task_owner_tab_access_not_granted".to_owned(),
+            });
+        }
+        Ok(sanitized)
+    }
+
+    /// [`Self::authorize_owner_tab_with_context`] binding an optional transport peer identity.
+    pub fn authorize_owner_tab_for_peer(
+        &self,
+        caller: &TaskIdentity,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<TaskIdentity, Refusal> {
+        self.authorize_owner_tab_with_context(
+            caller,
+            target_device,
+            device_allowed_callers,
+            fleet_default_callers,
+            AuthorizationContext {
+                explicit_token,
+                trusted_peer_device,
+                now_unix_ms: None,
+            },
+        )
     }
 
     /// Authorize a revocation against `target_device`.
@@ -1211,6 +1359,151 @@ impl HubRouter {
             .await
     }
 
+    /// Borrow an existing owner tab with an optional explicit out-of-band token.
+    pub async fn attach_owner_tab_with_token(
+        &self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+        token: Option<&str>,
+    ) -> Result<OwnerTabLease, ClientError> {
+        self.attach_owner_tab_for_peer(request, caller, token, None)
+            .await
+    }
+
+    /// Borrow an existing owner tab binding an optional transport-authenticated peer identity.
+    pub async fn attach_owner_tab_for_peer(
+        &self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+        token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<OwnerTabLease, ClientError> {
+        let started = Instant::now();
+        let target = request.target.clone();
+        let device_id = target.device.clone();
+        let channel = target.browser;
+
+        let res = self
+            .attach_owner_tab_inner(request, caller, token, trusted_peer_device)
+            .await;
+
+        let tab_count = res.as_ref().ok().map(|_| 1);
+        let session_count = match &res {
+            Ok(_) => Some(self.tracked_session_count(&target).await),
+            Err(_) => None,
+        };
+        self.emit_telemetry(build_outcome_event(
+            "attach_owner_tab",
+            Some(&device_id),
+            Some(channel),
+            &res,
+            started,
+            tab_count,
+            session_count,
+        ));
+        res
+    }
+
+    /// Detach a borrowed owner tab binding an optional transport-authenticated peer identity.
+    pub async fn detach_owner_tab_for_peer(
+        &self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<OwnerTabDetachedReport, ClientError> {
+        let started = Instant::now();
+        let device_id = target.device.clone();
+        let channel = target.browser;
+
+        let res = async {
+            let entry = self.lookup_device(&target.device)?;
+            let sanitized_caller = self
+                .authorize_caller(&entry, &caller, None, trusted_peer_device)
+                .await?;
+            if entry.config.sleeping {
+                return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                    device: entry.config.device_id.clone(),
+                }));
+            }
+            let req = Request::DetachOwnerTab {
+                target: target.clone(),
+                caller: sanitized_caller,
+                lease_id,
+                recovery_digest,
+                reason,
+            };
+            let reply = self.forward_to_device(&entry, &req, Gate::Bypass).await;
+            let report = decode_detach_owner_tab_reply(reply)?;
+            self.sessions.forget(&target, &report.session_id);
+            Ok(report)
+        }
+        .await;
+
+        let tab_count = res.as_ref().ok().map(|_| 1);
+        let remaining_sessions = if res.is_ok() {
+            Some(self.tracked_session_count(&target).await)
+        } else {
+            None
+        };
+        self.emit_telemetry(build_outcome_event(
+            "detach_owner_tab",
+            Some(&device_id),
+            Some(channel),
+            &res,
+            started,
+            tab_count,
+            remaining_sessions,
+        ));
+        res
+    }
+
+    /// Query bounded metadata-only owner-tab audit entries binding an optional peer identity.
+    pub async fn owner_tab_audit_for_peer(
+        &self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<Vec<OwnerTabAuditEntry>, ClientError> {
+        let started = Instant::now();
+        let device_id = target.device.clone();
+        let channel = target.browser;
+
+        let res = async {
+            let entry = self.lookup_device(&target.device)?;
+            let sanitized_caller = self
+                .authorize_caller(&entry, &caller, None, trusted_peer_device)
+                .await?;
+            if entry.config.sleeping {
+                return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                    device: entry.config.device_id.clone(),
+                }));
+            }
+            let req = Request::OwnerTabAudit {
+                target,
+                caller: sanitized_caller,
+                limit,
+            };
+            let reply = self.forward_to_device(&entry, &req, Gate::Enforce).await;
+            decode_owner_tab_audit_reply(reply)
+        }
+        .await;
+
+        self.emit_telemetry(build_outcome_event(
+            "owner_tab_audit",
+            Some(&device_id),
+            Some(channel),
+            &res,
+            started,
+            None,
+            None,
+        ));
+        res
+    }
+
     /// Dispatch a framed wire [`Request`] through the hub router, returning a [`Reply`].
     pub async fn handle_request(&self, request: Request) -> Reply {
         self.handle_request_for_peer(request, None).await
@@ -1273,6 +1566,149 @@ impl HubRouter {
                 },
                 Err(err) => client_error_to_reply(err),
             },
+            Request::AttachOwnerTab { request, caller } => match self
+                .attach_owner_tab_for_peer(request, caller, None, trusted_peer_device)
+                .await
+            {
+                Ok(lease) => Reply::OwnerTabAttached(lease),
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::DetachOwnerTab {
+                target,
+                caller,
+                lease_id,
+                recovery_digest,
+                reason,
+            } => match self
+                .detach_owner_tab_for_peer(
+                    target,
+                    caller,
+                    lease_id,
+                    recovery_digest,
+                    reason,
+                    trusted_peer_device,
+                )
+                .await
+            {
+                Ok(report) => Reply::OwnerTabDetached {
+                    lease_id: report.lease_id,
+                    session_id: report.session_id,
+                    tab_id: report.tab_id,
+                    tab_preserved: report.tab_preserved,
+                    reason: report.reason,
+                },
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::OwnerTabAudit {
+                target,
+                caller,
+                limit,
+            } => match self
+                .owner_tab_audit_for_peer(target, caller, limit, trusted_peer_device)
+                .await
+            {
+                Ok(entries) => Reply::OwnerTabAudit { entries },
+                Err(err) => client_error_to_reply(err),
+            },
+        }
+    }
+
+    async fn attach_owner_tab_inner(
+        &self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<OwnerTabLease, ClientError> {
+        request.validate()?;
+        let target = request.target.clone();
+        let entry = self.lookup_device(&target.device)?;
+
+        let sanitized_caller = self
+            .authorize_owner_tab_caller(&entry, &caller, explicit_token, trusted_peer_device)
+            .await?;
+
+        if request.task_id != sanitized_caller.task_id
+            || request.agent_id != sanitized_caller.agent_id
+        {
+            return Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                reason: "owner_tab_caller_mismatch".to_owned(),
+            }));
+        }
+
+        if entry.config.sleeping {
+            return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                device: entry.config.device_id.clone(),
+            }));
+        }
+
+        let ticket = self.sessions.begin_open(&target)?;
+        let req = Request::AttachOwnerTab {
+            request,
+            caller: sanitized_caller.clone(),
+        };
+        let reply = self.forward_to_device(&entry, &req, Gate::Enforce).await;
+        let lease = decode_attach_owner_tab_reply(reply)?;
+
+        // Re-verify authorization and revoke race before handing out the lease.
+        let confirmed = match self
+            .authorize_owner_tab_caller(&entry, &caller, explicit_token, trusted_peer_device)
+            .await
+        {
+            Ok(_) => ticket.commit(&lease.session_id),
+            Err(refusal) => Err(refusal),
+        };
+        if let Err(refusal) = confirmed {
+            self.discard_owner_tab_lease(&entry, &target, &sanitized_caller, &lease)
+                .await;
+            return Err(ClientError::Refused(refusal));
+        }
+        Ok(lease)
+    }
+
+    async fn authorize_owner_tab_caller(
+        &self,
+        entry: &RegisteredDevice,
+        caller: &TaskIdentity,
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<TaskIdentity, Refusal> {
+        self.policy.read().await.authorize_owner_tab_for_peer(
+            caller,
+            &entry.config.device_id,
+            &entry.config.allowed_callers,
+            &self.fleet.default_allowed_callers,
+            explicit_token,
+            trusted_peer_device,
+        )
+    }
+
+    /// Detach a borrowed owner-tab lease whose authorization was revoked mid-attach (never close).
+    async fn discard_owner_tab_lease(
+        &self,
+        entry: &RegisteredDevice,
+        target: &TargetRef,
+        caller: &TaskIdentity,
+        lease: &OwnerTabLease,
+    ) {
+        let req = Request::DetachOwnerTab {
+            target: target.clone(),
+            caller: caller.clone(),
+            lease_id: lease.lease_id.clone(),
+            recovery_digest: lease.recovery_digest.clone(),
+            reason: "revoked_during_open".to_owned(),
+        };
+        let detached = match decode_detach_owner_tab_reply(
+            self.forward_to_device(entry, &req, Gate::Bypass).await,
+        ) {
+            Ok(_) => true,
+            Err(ClientError::Refused(Refusal::BrowserUnavailable { reason })) => {
+                reason.starts_with("session_not_found") || reason.starts_with("lease_not_found")
+            }
+            Err(_) => false,
+        };
+        if !detached {
+            self.sessions.track(target, &lease.session_id);
         }
     }
 
@@ -1648,6 +2084,43 @@ impl OxiBrowserUse for HubRouter {
         reason: String,
     ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
         Box::pin(async move { self.revoke_for_peer(target, reason, None).await })
+    }
+
+    fn attach_owner_tab<'a>(
+        &'a self,
+        request: OwnerTabRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+        Box::pin(async move {
+            self.attach_owner_tab_with_token(request, caller, None)
+                .await
+        })
+    }
+
+    fn detach_owner_tab<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        lease_id: String,
+        recovery_digest: String,
+        reason: String,
+    ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+        Box::pin(async move {
+            self.detach_owner_tab_for_peer(target, caller, lease_id, recovery_digest, reason, None)
+                .await
+        })
+    }
+
+    fn owner_tab_audit<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        limit: Option<u32>,
+    ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+        Box::pin(async move {
+            self.owner_tab_audit_for_peer(target, caller, limit, None)
+                .await
+        })
     }
 }
 
@@ -2231,5 +2704,101 @@ owned_hosts = ["spoke-a"]
 spoke-a = "not-64-hex"
 "#;
         assert!(CallerPolicy::from_toml_str(invalid_digest).is_err());
+    }
+
+    #[test]
+    fn caller_policy_gates_task_scoped_owner_tabs_fail_closed() {
+        let base_policy = CallerPolicy::new()
+            .with_owned_hosts(vec!["hub".to_owned(), "workstation-a".to_owned()])
+            .with_scoped_ci_grant(
+                ScopedCiGrant::new("ci-burst-1", "task-no-owner-tabs")
+                    .with_allowed_targets(vec!["workstation-a".to_owned()]),
+            )
+            .with_scoped_ci_grant(
+                ScopedCiGrant::new("ci-burst-1", "task-with-owner-tabs")
+                    .with_allowed_targets(vec!["workstation-a".to_owned()])
+                    .with_allow_task_scoped_owner_tabs(true),
+            );
+        base_policy.validate().expect("valid policy");
+
+        let hub_caller = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "lead".to_owned(),
+            task_id: "t-1".to_owned(),
+            scoped_ci_task: false,
+        };
+        let ws_caller = TaskIdentity {
+            caller_device: "workstation-a".to_owned(),
+            ..hub_caller.clone()
+        };
+
+        // Owned hosts are denied owner-tab borrowing by default.
+        assert!(matches!(
+            base_policy.authorize_owner_tab_for_peer(
+                &hub_caller,
+                "workstation-a",
+                &[],
+                &[],
+                None,
+                None
+            ),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "owner_tab_access_not_granted"
+        ));
+
+        // Scoped per-host allowlist grants only the listed owned host.
+        let scoped_host_policy = base_policy
+            .clone()
+            .with_owner_tab_allowed_hosts(vec!["hub".to_owned()]);
+        assert!(
+            scoped_host_policy
+                .authorize_owner_tab_for_peer(&hub_caller, "workstation-a", &[], &[], None, None)
+                .is_ok()
+        );
+        assert!(matches!(
+            scoped_host_policy.authorize_owner_tab_for_peer(
+                &ws_caller,
+                "workstation-a",
+                &[],
+                &[],
+                None,
+                None
+            ),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "owner_tab_access_not_granted"
+        ));
+
+        // Global owned-host flag still NEVER grants CI tasks without an explicit CI grant flag.
+        let global_owned = base_policy.with_allow_task_scoped_owner_tabs(true);
+        assert!(
+            global_owned
+                .authorize_owner_tab_for_peer(&ws_caller, "workstation-a", &[], &[], None, None)
+                .is_ok()
+        );
+        let ci_denied = TaskIdentity {
+            caller_device: "ci-burst-1".to_owned(),
+            agent_id: "ci".to_owned(),
+            task_id: "task-no-owner-tabs".to_owned(),
+            scoped_ci_task: true,
+        };
+        assert!(matches!(
+            global_owned.authorize_owner_tab_for_peer(
+                &ci_denied,
+                "workstation-a",
+                &[],
+                &[],
+                None,
+                None
+            ),
+            Err(Refusal::UnauthorizedCaller { reason })
+                if reason == "ci_task_owner_tab_access_not_granted"
+        ));
+        let ci_allowed = TaskIdentity {
+            task_id: "task-with-owner-tabs".to_owned(),
+            ..ci_denied
+        };
+        assert!(
+            global_owned
+                .authorize_owner_tab_for_peer(&ci_allowed, "workstation-a", &[], &[], None, None)
+                .is_ok()
+        );
     }
 }

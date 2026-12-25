@@ -124,5 +124,29 @@
   },
   "handoffDone": {
     "message": "Done"
+  },
+  "allowOwnerTabsLabel": {
+    "message": "Allow task-scoped access to existing tabs"
+  },
+  "borrowedTabsTitle": {
+    "message": "Borrowed owner tabs"
+  },
+  "detachTab": {
+    "message": "Detach"
+  },
+  "detachAllBorrowed": {
+    "message": "Detach all"
+  },
+  "borrowedTabTitle": {
+    "message": "An agent has temporary access to this tab. It will never be closed automatically."
+  },
+  "ownerTabAuditTitle": {
+    "message": "Recent tab access audit"
+  },
+  "auditActive": {
+    "message": "Active"
+  },
+  "auditDetached": {
+    "message": "Detached ($1)"
   }
 }

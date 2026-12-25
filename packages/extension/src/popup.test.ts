@@ -25,6 +25,10 @@ const READY: PopupState = {
   shareWaiting: false,
   ownerDomains: [],
   enforcedDomains: [],
+  allowTaskScopedOwnerTabs: false,
+  ownerTabsLocked: false,
+  borrowedTabs: [],
+  ownerTabAudit: [],
 };
 
 describe("popup view", () => {
@@ -62,6 +66,39 @@ describe("popup view", () => {
       { name: "corp.example", removable: false },
       { name: "mine.example", removable: true },
     ]);
+  });
+
+  test("shows borrowed owner tabs and audit sections only when entries exist", () => {
+    expect(popupView(READY)).toMatchObject({ showBorrowed: false, showAudit: false });
+    const withBorrowed = popupView({
+      ...READY,
+      allowTaskScopedOwnerTabs: true,
+      borrowedTabs: [
+        {
+          leaseId: "lease-1",
+          tabId: 42,
+          taskId: "task-1",
+          agentId: "agent-1",
+          origin: "https://app.example",
+          purpose: "Verify order",
+          grantedAt: 1_000,
+          expiresAt: 301_000,
+        },
+      ],
+      ownerTabAudit: [
+        {
+          lease_id: "lease-1",
+          task_id: "task-1",
+          agent_id: "agent-1",
+          origin: "https://app.example",
+          purpose: "Verify order",
+          granted_at: 1_000,
+          detached_at: null,
+          reason: "active",
+        },
+      ],
+    });
+    expect(withBorrowed).toMatchObject({ showBorrowed: true, showAudit: true });
   });
 });
 
@@ -104,9 +141,16 @@ describe("translations", () => {
   });
 
   test("every key used by the code and the pages exists", () => {
-    const files = ["popup.html", "manifest.json", "src/background.ts", "src/handoff.ts"];
+    const files = [
+      "popup.html",
+      "manifest.json",
+      "src/background.ts",
+      "src/groups.ts",
+      "src/handoff.ts",
+      "src/popup.ts",
+    ];
     const sources = files.map((file) => readFileSync(join(ROOT, file), "utf8")).join("\n");
-    const pattern = /__MSG_(\w+)__|data-i18n="(\w+)"|getMessage\("(\w+)"/g;
+    const pattern = /__MSG_(\w+)__|data-i18n="(\w+)"|(?:getMessage|translate)\("(\w+)"/g;
     const used = [...sources.matchAll(pattern)].map((match) => match[1] ?? match[2] ?? match[3]);
     expect(used.length).toBeGreaterThan(30);
     expect(used.filter((key) => key === undefined || !(key in english))).toEqual([]);

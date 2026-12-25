@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::http::{StatusCode, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use url::Url;
 
 use crate::cleanup::constant_time_eq;
 use crate::error::refusal_code;
@@ -106,6 +107,13 @@ pub enum RelayOutput {
     },
     /// A tab was created for this session.
     TabCreated(TabInfo),
+    /// A borrowed owner tab must be strictly detached (never closed).
+    DetachBorrowed {
+        /// Borrowed tab identifier.
+        tab_id: i64,
+        /// Safe machine-readable detach reason.
+        reason: &'static str,
+    },
     /// Candidate for the redacted local journal.
     Diagnostic {
         /// Event name.
@@ -126,6 +134,8 @@ pub struct RelayOptions {
     pub protected_domains: Vec<String>,
     /// Deadline of a single command.
     pub command_timeout: Duration,
+    /// When set, this session borrows a single existing owner tab locked to this canonical origin.
+    pub borrowed_origin: Option<String>,
 }
 
 /// CDP multiplexer of one session.
@@ -325,6 +335,15 @@ impl RelayEngine {
                 };
                 self.forward(lookup, upstream, "Page.getNavigationHistory", kind, out);
             }
+            "Page.close" if self.options.borrowed_origin.is_some() => {
+                // Borrowed owner tabs are strictly detach-only: never close the user's tab.
+                self.remove_tab(tab_id, out);
+                out.push(RelayOutput::DetachBorrowed {
+                    tab_id,
+                    reason: "close_requested",
+                });
+                out.push(command.reply(json!({})));
+            }
             "Page.close" if self.tabs.get(&tab_id).is_some_and(|tab| tab.shared) => {
                 out.push(self.refused(
                     &command.id,
@@ -334,6 +353,35 @@ impl RelayEngine {
                         method: method.to_owned(),
                     },
                 ));
+            }
+            "Page.navigate" if self.options.borrowed_origin.is_some() => {
+                let target_url = command
+                    .params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let allowed = self
+                    .options
+                    .borrowed_origin
+                    .as_deref()
+                    .is_some_and(|origin| url_matches_allowed_origin(target_url, origin));
+                if !allowed {
+                    out.push(self.refused(
+                        &command.id,
+                        command.session.clone(),
+                        method,
+                        &Refusal::UnauthorizedCaller {
+                            reason: "navigation_outside_allowed_origin".to_owned(),
+                        },
+                    ));
+                    return;
+                }
+                out.push(RelayOutput::Diagnostic {
+                    event: "navigate",
+                    page_url: Some(target_url.to_owned()),
+                    detail: json!({"tab_id": tab_id}),
+                });
+                self.forward(command, upstream, method, CommandKind::Forward, out);
             }
             "Target.setAutoAttach" => {
                 let mut command = command;
@@ -448,6 +496,10 @@ impl RelayEngine {
                 }
             }
             "Target.createTarget" => {
+                if self.options.borrowed_origin.is_some() {
+                    out.push(self.refused(&command.id, command.session, method, &foreign));
+                    return;
+                }
                 let creating = self
                     .pending
                     .values()
@@ -469,6 +521,15 @@ impl RelayEngine {
                 });
             }
             "Target.closeTarget" => match owned {
+                Some(tab_id) if self.options.borrowed_origin.is_some() => {
+                    // Borrowed owner tabs are strictly detach-only: never close the user's tab.
+                    self.remove_tab(tab_id, out);
+                    out.push(RelayOutput::DetachBorrowed {
+                        tab_id,
+                        reason: "close_requested",
+                    });
+                    out.push(command.reply(json!({"success": true})));
+                }
                 Some(tab_id) if !self.tabs.get(&tab_id).is_some_and(|tab| tab.shared) => {
                     let upstream = Upstream {
                         tab_id,
@@ -782,7 +843,17 @@ impl RelayEngine {
                     .ok_or_else(|| Refusal::InvalidConfiguration {
                         detail: "unknown history entry".to_owned(),
                     })
-                    .and_then(|url| check_navigation_url(url, &self.options.protected_domains));
+                    .and_then(|url| {
+                        check_navigation_url(url, &self.options.protected_domains)?;
+                        if let Some(allowed_origin) = &self.options.borrowed_origin
+                            && !url_matches_allowed_origin(url, allowed_origin)
+                        {
+                            return Err(Refusal::UnauthorizedCaller {
+                                reason: "navigation_outside_allowed_origin".to_owned(),
+                            });
+                        }
+                        Ok(())
+                    });
                 match (checked, pending.upstream) {
                     (Ok(()), Some(upstream)) => {
                         let traverse = Command { params, ..command };
@@ -830,6 +901,30 @@ impl RelayEngine {
             return;
         }
         self.track_page_state(&source, method, &params);
+        if method == "Page.frameNavigated"
+            && source.child.is_none()
+            && params.pointer("/frame/parentId").is_none_or(Value::is_null)
+            && let Some(allowed_origin) = &self.options.borrowed_origin
+            && let Some(url) = params.pointer("/frame/url").and_then(Value::as_str)
+            && !url.is_empty()
+        {
+            if is_protected_page(url, &self.options.protected_domains) {
+                self.remove_tab(source.tab_id, out);
+                out.push(RelayOutput::DetachBorrowed {
+                    tab_id: source.tab_id,
+                    reason: "protected_domain",
+                });
+                return;
+            }
+            if !url_matches_allowed_origin(url, allowed_origin) {
+                self.remove_tab(source.tab_id, out);
+                out.push(RelayOutput::DetachBorrowed {
+                    tab_id: source.tab_id,
+                    reason: "origin_changed",
+                });
+                return;
+            }
+        }
         // Context events race with `Page.frameNavigated`, so a new context is judged by its own
         // origin and the end of a context is always reported.
         let hidden = match method {
@@ -1127,8 +1222,13 @@ impl RelayEngine {
     }
 
     fn child_info(&self, child: &ChildTarget) -> Value {
+        let url = if is_protected_page(&child.url, &self.options.protected_domains) {
+            "about:blank"
+        } else {
+            child.url.as_str()
+        };
         json!({
-            "targetId": child.target_id, "type": "iframe", "title": "", "url": child.url,
+            "targetId": child.target_id, "type": "iframe", "title": "", "url": url,
             "attached": true, "canAccessOpener": false,
             "browserContextId": format!("context-{}", self.options.session_id),
         })
@@ -1176,6 +1276,15 @@ impl Command {
             Err(error) => self.fail(error.code.as_i64().unwrap_or(-32000), &error.message),
         }
     }
+}
+
+/// Whether `raw_url` is an `http`/`https` URL whose canonical origin matches `allowed_origin`.
+pub(crate) fn url_matches_allowed_origin(raw_url: &str, allowed_origin: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.origin().ascii_serialization() == allowed_origin
 }
 
 fn works_on_protected_page(method: &str) -> bool {
@@ -1385,6 +1494,8 @@ pub trait RelayObserver: Send + Sync {
     fn on_activity(&self);
     /// A tab was created for the session.
     fn on_tab_created(&self, tab: TabInfo);
+    /// A borrowed owner tab must be strictly detached (never closed).
+    fn on_detach_borrowed(&self, _tab_id: i64, _reason: &'static str) {}
     /// Offer a detail for the redacted local journal.
     fn on_diagnostic(&self, event: &'static str, page_url: Option<&str>, detail: &Value);
 }
@@ -1474,6 +1585,9 @@ where
                 }
             }
             RelayOutput::TabCreated(tab) => observer.on_tab_created(tab),
+            RelayOutput::DetachBorrowed { tab_id, reason } => {
+                observer.on_detach_borrowed(tab_id, reason);
+            }
             RelayOutput::Diagnostic {
                 event,
                 page_url,
@@ -1539,8 +1653,19 @@ mod tests {
             session_id: "s".into(),
             protected_domains: vec!["bank.example".into()],
             command_timeout: Duration::from_secs(1),
+            borrowed_origin: None,
         };
         RelayEngine::new(options, vec![(tab(1), false), (tab(2), true)])
+    }
+
+    fn borrowed_engine() -> RelayEngine {
+        let options = RelayOptions {
+            session_id: "borrowed-s".into(),
+            protected_domains: vec!["bank.example".into()],
+            command_timeout: Duration::from_secs(1),
+            borrowed_origin: Some("https://a.example".into()),
+        };
+        RelayEngine::new(options, vec![(tab(1), true)])
     }
 
     fn send(engine: &mut RelayEngine, message: Value) -> Vec<RelayOutput> {
@@ -1937,5 +2062,124 @@ mod tests {
         assert!(engine.expire(Instant::now()).is_empty());
         let outputs = engine.expire(Instant::now() + Duration::from_secs(2));
         assert_eq!(executor_messages(&outputs)[0]["id"], 9);
+    }
+
+    #[test]
+    fn protected_child_iframe_url_is_redacted_in_get_target_info() {
+        let mut engine = engine();
+        let _sid = attach(&mut engine, "T1");
+        let attached = browser_event(
+            &mut engine,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "child-1",
+                "targetInfo": {
+                    "targetId": "frame-1",
+                    "type": "iframe",
+                    "url": "https://widget.example/embed"
+                }
+            }),
+        );
+        assert_eq!(executor_messages(&attached).len(), 1);
+
+        // Child iframe navigates to a protected domain while still known in `children`.
+        let hidden_nav = engine.on_browser_input(RelayInput::Event {
+            tab_id: 1,
+            child: Some("child-1".into()),
+            method: "Page.frameNavigated".into(),
+            params: json!({"frame": {"id": "frame-1", "url": "https://login.bank.example/secret"}}),
+        });
+        assert!(executor_messages(&hidden_nav).is_empty());
+
+        // `Target.getTargetInfo` by `targetId` or via the child session must redact `url`.
+        for query in [
+            json!({"id": 10, "method": "Target.getTargetInfo", "params": {"targetId": "frame-1"}}),
+            json!({"id": 11, "sessionId": "child-1", "method": "Target.getTargetInfo", "params": {}}),
+        ] {
+            let outputs = send(&mut engine, query);
+            let reply = executor_messages(&outputs)
+                .pop()
+                .expect("target info reply");
+            assert_eq!(reply["result"]["targetInfo"]["url"], "about:blank");
+            assert_eq!(reply["result"]["targetInfo"]["targetId"], "frame-1");
+        }
+    }
+
+    #[test]
+    fn borrowed_owner_tab_enforces_detach_only_and_origin_boundary() {
+        // 1. Target.closeTarget and Page.close strictly emit DetachBorrowed and NEVER forward close.
+        for (method, params) in [
+            ("Target.closeTarget", json!({"targetId": "T1"})),
+            ("Page.close", json!({})),
+        ] {
+            let mut engine = borrowed_engine();
+            let sid = attach(&mut engine, "T1");
+            let outputs = send(
+                &mut engine,
+                json!({"id": 1, "sessionId": sid, "method": method, "params": params}),
+            );
+            assert!(browser_commands(&outputs).is_empty(), "{method}");
+            assert!(
+                outputs.iter().any(|o| matches!(
+                    o,
+                    RelayOutput::DetachBorrowed {
+                        tab_id: 1,
+                        reason: "close_requested"
+                    }
+                )),
+                "{method} must emit DetachBorrowed"
+            );
+            assert!(
+                executor_messages(&outputs)
+                    .iter()
+                    .any(|m| m["method"] == "Target.detachedFromTarget")
+            );
+        }
+
+        // 2. Target.createTarget is refused on borrowed owner-tab sessions.
+        let mut engine = borrowed_engine();
+        let sid = attach(&mut engine, "T1");
+        let create = send(
+            &mut engine,
+            json!({"id": 2, "method": "Target.createTarget", "params": {"url": "https://a.example/"}}),
+        );
+        assert!(browser_commands(&create).is_empty());
+        assert_eq!(
+            error_data(&create).as_deref(),
+            Some("cookie_policy_blocked")
+        );
+
+        // 3. Page.navigate stays allowed on allowed_origin and refused off-origin or on protected domain.
+        let same = send(
+            &mut engine,
+            json!({"id": 3, "sessionId": sid, "method": "Page.navigate", "params": {"url": "https://a.example/next"}}),
+        );
+        assert_eq!(browser_commands(&same).len(), 1);
+        let off = send(
+            &mut engine,
+            json!({"id": 4, "sessionId": sid, "method": "Page.navigate", "params": {"url": "https://other.example/"}}),
+        );
+        assert!(browser_commands(&off).is_empty());
+        assert_eq!(error_data(&off).as_deref(), Some("unauthorized_caller"));
+        let prot = send(
+            &mut engine,
+            json!({"id": 5, "sessionId": sid, "method": "Page.navigate", "params": {"url": "https://bank.example/"}}),
+        );
+        assert!(browser_commands(&prot).is_empty());
+        assert_eq!(error_data(&prot).as_deref(), Some("protected_domain"));
+
+        // 4. Main-frame navigation away from allowed_origin triggers immediate DetachBorrowed.
+        let drift = browser_event(
+            &mut engine,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "url": "https://other.example/page"}}),
+        );
+        assert!(drift.iter().any(|o| matches!(
+            o,
+            RelayOutput::DetachBorrowed {
+                tab_id: 1,
+                reason: "origin_changed"
+            }
+        )));
     }
 }
