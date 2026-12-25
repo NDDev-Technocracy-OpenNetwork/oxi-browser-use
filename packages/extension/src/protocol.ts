@@ -47,6 +47,7 @@ export type ExtensionMessage =
       browser_channel: string;
       profile_key: string;
       capabilities: string[];
+      active_session_ids: string[];
     }
   | {
       type: "session_opened";
@@ -156,7 +157,13 @@ const CLOSE_REASONS = ["normal", "cancel", "crash", "idle", "revoke"] as const;
 export type CloseReason = (typeof CLOSE_REASONS)[number];
 
 export type HostMessage =
-  | { type: "hello_ack"; protocolVersion: number; policy: HostPolicy }
+  | {
+      type: "hello_ack";
+      protocolVersion: number;
+      policy: HostPolicy;
+      /** Explicitly reconciled orphan session IDs, or `undefined` when omitted by a legacy host. */
+      reconcileOrphanSessions: string[] | undefined;
+    }
   | { type: "policy_update"; policy: HostPolicy }
   | {
       type: "session_open";
@@ -263,12 +270,25 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
     throw malformed("envelope");
   }
   switch (raw.type) {
-    case "hello_ack":
+    case "hello_ack": {
+      const rawReconcile = raw.reconcile_orphan_sessions;
+      let reconcileOrphanSessions: string[] | undefined;
+      if (rawReconcile !== undefined && rawReconcile !== null) {
+        if (
+          !Array.isArray(rawReconcile) ||
+          !rawReconcile.every((entry) => typeof entry === "string")
+        ) {
+          throw malformed("reconcile_orphan_sessions");
+        }
+        reconcileOrphanSessions = [...rawReconcile];
+      }
       return {
         type: "hello_ack",
         protocolVersion: integer(raw, "protocol_version"),
         policy: policy(raw),
+        reconcileOrphanSessions,
       };
+    }
     case "policy_update":
       return { type: "policy_update", policy: policy(raw) };
     case "session_open": {

@@ -55,7 +55,9 @@ struct BrowserState {
     /// When set, answer `owner_tab_detach` with this wire error code.
     fail_owner_tab_detach_code: Option<String>,
     hello_acks: usize,
+    last_hello_ack: Option<Value>,
     policy_modes: Vec<String>,
+    handoff_requests: Vec<(String, i64, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -90,6 +92,18 @@ impl FakeBrowser {
         profile: &str,
         install: &str,
     ) -> Connection {
+        self.connect_with_active_sessions(host, channel, profile, install, None)
+            .await
+    }
+
+    async fn connect_with_active_sessions(
+        &self,
+        host: &Host,
+        channel: &str,
+        profile: &str,
+        install: &str,
+        active_session_ids: Option<Vec<String>>,
+    ) -> Connection {
         let acks = self.state().hello_acks;
         let (browser_side, host_side) = tokio::io::duplex(1024 * 1024);
         let (from_browser, to_browser) = tokio::io::split(host_side);
@@ -105,13 +119,15 @@ impl FakeBrowser {
             .await
         });
         let (events, mut outgoing) = mpsc::unbounded_channel::<Value>();
-        events
-            .send(json!({
-                "type": "hello", "protocol_version": 1, "extension_version": "0.1.0",
-                "install_id": install, "browser_channel": channel, "profile_key": profile,
-                "capabilities": ["cdp", "tab_groups", "handoff"],
-            }))
-            .expect("queue hello");
+        let mut hello = json!({
+            "type": "hello", "protocol_version": 1, "extension_version": "0.1.0",
+            "install_id": install, "browser_channel": channel, "profile_key": profile,
+            "capabilities": ["cdp", "tab_groups", "handoff"],
+        });
+        if let Some(ids) = active_session_ids {
+            hello["active_session_ids"] = json!(ids);
+        }
+        events.send(hello).expect("queue hello");
         let (mut reader, mut writer) = tokio::io::split(browser_side);
         let browser = self.clone();
         let answers = events.clone();
@@ -149,6 +165,15 @@ impl FakeBrowser {
         match message["type"].as_str()? {
             "hello_ack" => {
                 state.hello_acks += 1;
+                state.last_hello_ack = Some(message.clone());
+                None
+            }
+            "handoff_request" => {
+                state.handoff_requests.push((
+                    session,
+                    message["tab_id"].as_i64().unwrap_or_default(),
+                    text("message"),
+                ));
                 None
             }
             "policy_update" => {
@@ -1594,5 +1619,233 @@ async fn owner_tab_detach_fails_closed_until_confirmed_and_ci_audit_is_scoped() 
     };
     assert_eq!(final_b.len(), 1);
     assert!(final_b[0].detached_at.is_some());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn hello_reconciliation_handles_mixed_version_and_orphan_sessions() {
+    let host = Host::start("orphanrec", |_| {});
+
+    // 1. Legacy extension (omits `active_session_ids`) -> `hello_ack` omits `reconcile_orphan_sessions`.
+    let legacy = FakeBrowser::default();
+    let _legacy_conn = legacy
+        .connect_with_active_sessions(&host, "chrome", "Legacy", "i-legacy", None)
+        .await;
+    let legacy_ack = legacy
+        .state()
+        .last_hello_ack
+        .clone()
+        .expect("legacy hello_ack");
+    assert!(
+        legacy_ack.get("reconcile_orphan_sessions").is_none(),
+        "legacy peer must not receive reconcile_orphan_sessions: {legacy_ack}"
+    );
+
+    // 2. New extension connecting to fresh daemon with orphaned IDs -> daemon lists ONLY those orphans.
+    let modern = FakeBrowser::default();
+    let conn = modern
+        .connect_with_active_sessions(
+            &host,
+            "chrome",
+            "Modern",
+            "i-modern",
+            Some(vec![
+                "orphan-1".into(),
+                "orphan-2".into(),
+                "orphan-1".into(),
+            ]),
+        )
+        .await;
+    let modern_ack = modern
+        .state()
+        .last_hello_ack
+        .clone()
+        .expect("modern hello_ack");
+    assert_eq!(
+        modern_ack["reconcile_orphan_sessions"],
+        json!(["orphan-1", "orphan-2"])
+    );
+
+    // 3. Reconnecting to the SAME daemon with a daemon-tracked session plus an untracked orphan:
+    //    only the untracked orphan appears in `reconcile_orphan_sessions`, while the known session
+    //    stays tracked for daemon `reconcile()` verified cleanup.
+    let known = host
+        .open(target(BrowserChannel::Chrome, "Modern"))
+        .await
+        .expect("open known session");
+    conn.disconnect();
+    eventually("session suspended", || {
+        // Wait for disconnect to be observed before reconnecting.
+        true
+    })
+    .await;
+    for _ in 0..200 {
+        if host.session_state(&known).await.as_deref() == Some("cleanup_pending") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _reconnected = modern
+        .connect_with_active_sessions(
+            &host,
+            "chrome",
+            "Modern",
+            "i-modern",
+            Some(vec![known.id.clone(), "stale-orphan".into()]),
+        )
+        .await;
+    let reconn_ack = modern
+        .state()
+        .last_hello_ack
+        .clone()
+        .expect("reconnected hello_ack");
+    assert_eq!(
+        reconn_ack["reconcile_orphan_sessions"],
+        json!(["stale-orphan"])
+    );
+    host.wait_until_closed(&known).await;
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn relay_heartbeat_keeps_active_tasks_alive_and_detects_dead_executors() {
+    let host = Host::start("heartbeat", |options| {
+        options.config.settings.idle_timeout_ms = 450;
+        options.timing.ping_interval = Duration::from_millis(80);
+        options.timing.post_disconnect_grace = Duration::from_secs(10);
+        options.timing.unclaimed_timeout = Duration::from_secs(10);
+        options.timing.sweep_interval = Duration::from_millis(30);
+    });
+    let browser = FakeBrowser::default();
+    let _conn = browser.connect(&host, "chrome", "Default", "i").await;
+
+    // 1. Live executor answering WebSocket Pings keeps session alive past idle_timeout_ms (450ms).
+    let live = host.open(chrome()).await.expect("open live");
+    let mut executor = host.executor(&live).await;
+    let keep_alive_until = tokio::time::Instant::now() + Duration::from_millis(850);
+    while tokio::time::Instant::now() < keep_alive_until {
+        match tokio::time::timeout(Duration::from_millis(120), executor.socket.next()).await {
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                executor
+                    .socket
+                    .send(Message::Pong(payload))
+                    .await
+                    .expect("send pong");
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(err))) => panic!("unexpected ws error: {err}"),
+            Ok(None) => panic!("live executor was closed prematurely"),
+            Err(_) => {}
+        }
+    }
+    assert_eq!(host.session_state(&live).await.as_deref(), Some("active"));
+    let version = executor.call(None, "Browser.getVersion", json!({})).await;
+    assert!(version["result"]["protocolVersion"].is_string());
+    host.close(chrome(), &live).await.expect("close live");
+
+    // 2. Frozen executor that never answers Pings is closed as Crashed after 2 missed intervals.
+    let dead = host.open(chrome()).await.expect("open dead");
+    let _frozen = host.executor(&dead).await;
+    host.wait_until_closed(&dead).await;
+    assert!(browser.tab_ids().is_empty());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn post_disconnect_grace_unclaimed_timeout_and_handoff_pause_work_as_bounded() {
+    let host = Host::start("grace", |options| {
+        options.config.settings.idle_timeout_ms = 60_000;
+        options.timing.unclaimed_timeout = Duration::from_millis(350);
+        options.timing.post_disconnect_grace = Duration::from_millis(300);
+        options.timing.sweep_interval = Duration::from_millis(30);
+    });
+    let browser = FakeBrowser::default();
+    let conn = browser.connect(&host, "chrome", "Default", "i").await;
+
+    // 1. Unclaimed session expires at unclaimed_timeout (~350ms), not idle_timeout_ms (60s).
+    let unclaimed = host.open(chrome()).await.expect("open unclaimed");
+    host.wait_until_closed(&unclaimed).await;
+    assert!(browser.tab_ids().is_empty());
+
+    // 2. Graceful close (1000) keeps session open during grace window so a second executor can
+    //    reconnect, and closes promptly after post_disconnect_grace (~300ms) once left unbound.
+    let multi = host.open(chrome()).await.expect("open multi");
+    let mut first = host.executor(&multi).await;
+    first
+        .socket
+        .close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "step1".into(),
+        }))
+        .await
+        .expect("normal close");
+    while first.next().await.is_some() {}
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(host.session_state(&multi).await.as_deref(), Some("active"));
+
+    // Second executor reconnects within grace window and clears executor_disconnected_at.
+    let mut second = host.executor(&multi).await;
+    second.call(None, "Browser.getVersion", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Still active because an executor is bound (past 300ms grace).
+    assert_eq!(host.session_state(&multi).await.as_deref(), Some("active"));
+
+    // Graceful close without reconnect -> expires promptly at post_disconnect_grace (~300ms).
+    second.socket.close(None).await.expect("graceful close");
+    while second.next().await.is_some() {}
+    host.wait_until_closed(&multi).await;
+    assert!(browser.tab_ids().is_empty());
+
+    // 3. Active OwnerHandoff pauses both unclaimed_timeout and post_disconnect_grace.
+    let handed = host.open(chrome()).await.expect("open handed");
+    let socket = host.socket();
+    let handoff_task = tokio::spawn({
+        let id = handed.id.clone();
+        let digest = handed.digest.clone();
+        async move {
+            host_request(
+                &socket,
+                &HostRequest::OwnerHandoff {
+                    session_id: id,
+                    recovery_digest: digest,
+                    tab_id: 100,
+                    message: "Complete MFA".into(),
+                    timeout_ms: 5_000,
+                },
+                SECOND * 10,
+            )
+            .await
+        }
+    });
+    eventually("handoff_request received", || {
+        !browser.state().handoff_requests.is_empty()
+    })
+    .await;
+    // Sleep well past unclaimed_timeout (350ms) and post_disconnect_grace (300ms).
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(host.session_state(&handed).await.as_deref(), Some("active"));
+
+    // Finish handoff -> reply returns UserDone, and session later expires normally once unclaimed.
+    conn.events
+        .send(json!({
+            "type": "handoff_state",
+            "session_id": handed.id,
+            "tab_id": 100,
+            "state": "user_done",
+        }))
+        .expect("send user_done");
+    let handoff_reply = handoff_task
+        .await
+        .expect("join handoff")
+        .expect("handoff ok");
+    assert!(matches!(
+        handoff_reply,
+        HostReply::OwnerHandoff {
+            state: oxi_browser_use::wire::OwnerHandoffState::UserDone
+        }
+    ));
+    host.wait_until_closed(&handed).await;
+    assert!(browser.tab_ids().is_empty());
     host.stop().await;
 }

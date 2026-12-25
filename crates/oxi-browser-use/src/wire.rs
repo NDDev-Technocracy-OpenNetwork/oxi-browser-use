@@ -27,6 +27,11 @@ pub struct Hello {
     /// Optional capabilities.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Positively verified owned session IDs currently held in `storage.session`.
+    ///
+    /// `None` when omitted by a legacy extension; never treated as an authoritative empty set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_ids: Option<Vec<String>>,
 }
 
 impl Hello {
@@ -337,6 +342,11 @@ pub enum HostMessage {
         telemetry_mode: TelemetryMode,
         /// Domains hidden from automation.
         protected_domains: Vec<String>,
+        /// Explicitly reconciled orphan session IDs that the extension may close.
+        ///
+        /// Omitted (`None`) when the connecting extension omitted `active_session_ids`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reconcile_orphan_sessions: Option<Vec<String>>,
     },
     /// Create an isolated tab group.
     SessionOpen {
@@ -778,5 +788,67 @@ mod tests {
             json!({"type": "session_close", "session_id": "s", "generation": "g",
                    "reclaim_digest": "d", "reason": "idle"})
         );
+    }
+
+    #[test]
+    fn hello_and_hello_ack_preserve_mixed_version_reconciliation_semantics() {
+        // Legacy extension omits `active_session_ids` -> parsed strictly as None (never empty vec).
+        let legacy: Hello = serde_json::from_value(json!({
+            "protocol_version": 1, "extension_version": "0.1.0", "install_id": "i",
+            "browser_channel": "chrome", "profile_key": "p", "capabilities": ["cdp"]
+        }))
+        .expect("legacy hello");
+        assert_eq!(legacy.active_session_ids, None);
+
+        // New extension distinguishes empty [] from populated ["s1"].
+        let empty: Hello = serde_json::from_value(json!({
+            "protocol_version": 1, "extension_version": "0.1.1", "install_id": "i",
+            "browser_channel": "chrome", "profile_key": "p", "capabilities": ["cdp"],
+            "active_session_ids": []
+        }))
+        .expect("empty active_session_ids");
+        assert_eq!(empty.active_session_ids, Some(Vec::new()));
+
+        let populated: Hello = serde_json::from_value(json!({
+            "protocol_version": 1, "extension_version": "0.1.1", "install_id": "i",
+            "browser_channel": "chrome", "profile_key": "p", "capabilities": ["cdp"],
+            "active_session_ids": ["s1", "s2"]
+        }))
+        .expect("populated active_session_ids");
+        assert_eq!(
+            populated.active_session_ids,
+            Some(vec!["s1".to_owned(), "s2".to_owned()])
+        );
+
+        // HelloAck omits `reconcile_orphan_sessions` when None, keeps [] when Some([]).
+        let legacy_ack = serde_json::to_value(HostMessage::HelloAck {
+            protocol_version: 1,
+            enabled: true,
+            telemetry_mode: TelemetryMode::Standard,
+            protected_domains: vec![],
+            reconcile_orphan_sessions: None,
+        })
+        .expect("legacy ack");
+        assert!(legacy_ack.get("reconcile_orphan_sessions").is_none());
+
+        let empty_ack = serde_json::to_value(HostMessage::HelloAck {
+            protocol_version: 1,
+            enabled: true,
+            telemetry_mode: TelemetryMode::Standard,
+            protected_domains: vec![],
+            reconcile_orphan_sessions: Some(Vec::new()),
+        })
+        .expect("empty ack");
+        assert_eq!(empty_ack["reconcile_orphan_sessions"], json!([]));
+
+        let orphan_ack = serde_json::to_value(HostMessage::HelloAck {
+            protocol_version: 1,
+            enabled: true,
+            telemetry_mode: TelemetryMode::Standard,
+            protected_domains: vec![],
+            reconcile_orphan_sessions: Some(vec!["s1".to_owned()]),
+        })
+        .expect("orphan ack");
+        assert_eq!(orphan_ack["reconcile_orphan_sessions"], json!(["s1"]));
     }
 }

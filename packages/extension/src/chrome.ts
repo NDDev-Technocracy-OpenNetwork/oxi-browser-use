@@ -7,6 +7,7 @@ export interface ChromeEvent<Args extends unknown[], Result = void> {
 
 export interface ChromeTab {
   id?: number;
+  openerTabId?: number;
   windowId: number;
   groupId: number;
   active: boolean;
@@ -97,6 +98,7 @@ export interface ChromeApi {
     ungroup(tabIds: number[]): Promise<void>;
     remove(tabIds: number[]): Promise<void>;
     update(tabId: number, options: { active?: boolean; url?: string }): Promise<unknown>;
+    onCreated: ChromeEvent<[ChromeTab]>;
     onUpdated: ChromeEvent<
       [number, { url?: string; title?: string; groupId?: number; status?: string }, ChromeTab]
     >;
@@ -146,7 +148,10 @@ export interface ChromeApi {
     onButtonClicked: ChromeEvent<[string, number]>;
   };
   alarms: {
-    create(name: string, options: { periodInMinutes: number }): Promise<void>;
+    create(
+      name: string,
+      options: { delayInMinutes?: number; periodInMinutes?: number },
+    ): Promise<void>;
     clear(name: string): Promise<boolean>;
     onAlarm: ChromeEvent<[{ name: string }]>;
   };

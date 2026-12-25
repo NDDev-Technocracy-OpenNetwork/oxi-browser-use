@@ -57,6 +57,9 @@ export {
 const SETTINGS_KEY = "ownerSettings";
 const INSTALL_KEY = "installId";
 const RECONNECT_ALARM = "reconnect";
+/** One-shot alarm scheduled only while disconnected with positively verified owned sessions. */
+export const ORPHAN_SWEEP_ALARM = "orphan-session-sweep";
+const ORPHAN_SWEEP_DELAY_MINUTES = 1;
 /** Shortest period Chrome accepts. The alarm also wakes a service worker that Chrome stopped. */
 const RECONNECT_ALARM_MINUTES = 0.5;
 const MAX_BACKOFF_MS = 30_000;
@@ -271,6 +274,24 @@ export class ExtensionController {
     api.runtime.onStartup.addListener(() => undefined);
     api.runtime.onInstalled.addListener(() => undefined);
 
+    api.tabs.onCreated.addListener((tab) => {
+      const tabId = tab.id;
+      const openerTabId = tab.openerTabId;
+      if (tabId === undefined || openerTabId === undefined) {
+        return;
+      }
+      // Browser UI and extension tabs (such as Ctrl+T chrome://newtab/ or popup.html) are never
+      // page-initiated popups of an agent tab.
+      if (isRestrictedUrl(tab.pendingUrl ?? "") || isRestrictedUrl(tab.url ?? "")) {
+        return;
+      }
+      later(async () => {
+        await this.groups.adoptFromCreated(openerTabId, tab);
+        if (this.groups.sessionOf(tabId) !== undefined) {
+          this.isolateIfHidden(tabId, tab.url, tab.pendingUrl);
+        }
+      });
+    });
     api.tabs.onUpdated.addListener((tabId, change, tab) => {
       later(() => this.tabUpdated(tabId, change, tab));
     });
@@ -339,6 +360,12 @@ export class ExtensionController {
         later(() => (this.state === "policy_unreadable" ? this.reloadSettings() : this.connect()));
       } else if (name === OWNER_LEASE_ALARM) {
         later(() => this.borrowed.sweepExpired());
+      } else if (name === ORPHAN_SWEEP_ALARM) {
+        later(async () => {
+          if (this.port === undefined) {
+            await this.closeAllOwnedTabs();
+          }
+        });
       }
     });
     api.notifications.onClicked.addListener((id) => {
@@ -422,6 +449,9 @@ export class ExtensionController {
         await this.borrowed.load();
         await this.handoffs.load();
         this.loaded = true;
+        if (this.port === undefined && this.groups.activeCount > 0) {
+          await this.scheduleOrphanSweepAlarm();
+        }
       }
       const [stored, policy] = await Promise.all([
         this.call(this.api.storage.local.get(SETTINGS_KEY)),
@@ -462,7 +492,24 @@ export class ExtensionController {
     return this.api.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_ALARM_MINUTES });
   }
 
-  /** End all agent access now. Owned tabs stay open and can be cleaned up after a reconnect. */
+  private async scheduleOrphanSweepAlarm(): Promise<void> {
+    if (this.port === undefined && this.groups.activeCount > 0) {
+      await this.call(
+        this.api.alarms.create(ORPHAN_SWEEP_ALARM, {
+          delayInMinutes: ORPHAN_SWEEP_DELAY_MINUTES,
+        }),
+      ).catch(logFailure);
+    }
+  }
+
+  private async clearOrphanSweepAlarm(): Promise<void> {
+    await this.call(this.api.alarms.clear(ORPHAN_SWEEP_ALARM)).catch(logFailure);
+  }
+
+  /**
+   * End all agent access now. On explicit user pause, close positively verified same-browser-run
+   * owned agent tabs while keeping `owner_borrowed`, `personal`, and `owner_review` untouched.
+   */
   private async stop(state: ConnectionState): Promise<void> {
     this.setState(state);
     await this.borrowed.detachAll("kill_switch");
@@ -470,6 +517,9 @@ export class ExtensionController {
     this.closePort();
     port?.disconnect();
     await Promise.allSettled([this.personal.revoke(), this.supervisor.detachAll()]);
+    if (state === "paused") {
+      await this.closeAllOwnedTabs();
+    }
     this.broadcast();
   }
 
@@ -517,6 +567,7 @@ export class ExtensionController {
       browser_channel: browserChannel(userAgentData?.brands ?? []),
       profile_key: profileKey,
       capabilities: CAPABILITIES,
+      active_session_ids: this.groups.sessionIds(),
     });
   }
 
@@ -531,6 +582,11 @@ export class ExtensionController {
     }
     this.borrowed.detachAll("host_disconnected").catch(logFailure);
     this.supervisor.detachAll().catch(logFailure);
+    if (this.groups.activeCount > 0) {
+      this.scheduleOrphanSweepAlarm().catch(logFailure);
+    } else {
+      this.clearOrphanSweepAlarm().catch(logFailure);
+    }
     this.failures += 1;
     const delay = Math.min(1_000 * 2 ** (this.failures - 1), MAX_BACKOFF_MS);
     this.retryTimer = setTimeout(() => {
@@ -579,7 +635,7 @@ export class ExtensionController {
   private handle(message: HostMessage): void {
     switch (message.type) {
       case "hello_ack":
-        this.handshake(message.protocolVersion, message.policy);
+        this.handshake(message.protocolVersion, message.policy, message.reconcileOrphanSessions);
         return;
       case "policy_update":
         if (this.hostPolicy !== undefined) {
@@ -653,7 +709,11 @@ export class ExtensionController {
     }
   }
 
-  private handshake(version: number, policy: HostPolicy): void {
+  private handshake(
+    version: number,
+    policy: HostPolicy,
+    reconcileOrphanSessions: string[] | undefined,
+  ): void {
     clearTimeout(this.handshakeTimer);
     if (version !== PROTOCOL_VERSION) {
       const { port } = this;
@@ -665,7 +725,17 @@ export class ExtensionController {
       return;
     }
     this.failures = 0;
+    this.clearOrphanSweepAlarm().catch(logFailure);
     this.applyHostPolicy(policy);
+    // Mixed-version fail-closed safety: absent `reconcile_orphan_sessions` (`undefined`) from an
+    // older host NEVER authorizes closure; only explicitly listed verified sessions are closed.
+    if (
+      policy.enabled &&
+      reconcileOrphanSessions !== undefined &&
+      reconcileOrphanSessions.length > 0
+    ) {
+      this.reconcileOrphanSessions(reconcileOrphanSessions).catch(logFailure);
+    }
     if (this.settings.telemetryMode !== policy.telemetryMode) {
       this.sendTelemetryMode();
     }
@@ -683,12 +753,53 @@ export class ExtensionController {
     if (!policy.enabled) {
       this.borrowed.detachAll("host_disabled").catch(logFailure);
       this.supervisor.detachAll().catch(logFailure);
+      this.closeAllOwnedTabs().catch(logFailure);
     }
     this.revokeIfProtected()
       .then(() => {
         this.broadcast();
       })
       .catch(logFailure);
+  }
+
+  private async beforeCloseOwned(owned: number[], sessionId: string): Promise<void> {
+    await this.personal.release(sessionId);
+    await Promise.allSettled(
+      owned.flatMap((tabId) => [this.supervisor.detach(tabId), this.handoffs.clear(tabId)]),
+    );
+  }
+
+  private async reconcileOrphanSessions(ids: readonly string[]): Promise<void> {
+    const results = await this.groups.closeOrphanSessions(ids, (owned, sessionId) =>
+      this.beforeCloseOwned(owned, sessionId),
+    );
+    for (const { closedTabs } of results) {
+      for (const tabId of closedTabs) {
+        this.forgetTab(tabId);
+      }
+    }
+    if (results.length > 0) {
+      this.finishUpdateWhenIdle();
+      this.broadcast();
+    }
+  }
+
+  private async closeAllOwnedTabs(): Promise<void> {
+    const results = await this.groups.closeAllOwned((owned, sessionId) =>
+      this.beforeCloseOwned(owned, sessionId),
+    );
+    for (const { closedTabs } of results) {
+      for (const tabId of closedTabs) {
+        this.forgetTab(tabId);
+      }
+    }
+    if (this.groups.activeCount === 0) {
+      await this.clearOrphanSweepAlarm();
+    }
+    if (results.length > 0) {
+      this.finishUpdateWhenIdle();
+      this.broadcast();
+    }
   }
 
   private sendTelemetryMode(): void {
@@ -781,10 +892,7 @@ export class ExtensionController {
     }
     const tabIds = this.groups.tabIds(proof.sessionId);
     const report = await this.groups.close(proof, keepTabs, async (owned) => {
-      await this.personal.release(proof.sessionId);
-      await Promise.allSettled(
-        owned.flatMap((tabId) => [this.supervisor.detach(tabId), this.handoffs.clear(tabId)]),
-      );
+      await this.beforeCloseOwned(owned, proof.sessionId);
     });
     if (report.surviving_tabs.length === 0) {
       for (const tabId of tabIds) {

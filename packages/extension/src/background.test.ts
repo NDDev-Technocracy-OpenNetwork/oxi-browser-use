@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { browserChannel, ExtensionController, exceedsFrame } from "./background.ts";
+import {
+  browserChannel,
+  ExtensionController,
+  exceedsFrame,
+  ORPHAN_SWEEP_ALARM,
+} from "./background.ts";
 import { sha256Hex } from "./groups.ts";
 import type { HandoffCard } from "./handoff.ts";
 import type { PopupState } from "./popup.ts";
@@ -1407,5 +1412,308 @@ describe("task-scoped owner-borrowed tabs", () => {
     const entry = (auditAfter?.entries as JsonObject[] | undefined)?.[0];
     expect(typeof entry?.detached_at).toBe("number");
     expect(entry?.reason).toBe("normal");
+  });
+});
+
+function cloneChromeForRestart(prev: FakeChrome, clearSession = false): FakeChrome {
+  const next = new FakeChrome();
+  next.local.data = structuredClone(prev.local.data);
+  next.managed.data = structuredClone(prev.managed.data);
+  if (!clearSession) {
+    next.session.data = structuredClone(prev.session.data);
+  }
+  for (const [id, tab] of prev.tabs) {
+    next.tabs.set(id, { ...tab });
+  }
+  for (const [id, group] of prev.groups) {
+    next.groups.set(id, { ...group });
+  }
+  return next;
+}
+
+describe("automatic tab lifecycle and orphan reconciliation", () => {
+  test("adopts blank popups via tabs.onCreated and ignores user new tabs or popups from personal, borrowed, or owner tabs", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const ownerTab = chrome.openUserTab("https://mail.example/");
+    const sharedTab = chrome.openUserTab("https://notes.example/");
+    const borrowedTab = chrome.openUserTab("https://app.example/orders");
+
+    const { proof, opened, tabId } = await openSession(chrome, "s1");
+    await chrome.api.tabs.update(sharedTab, { active: true });
+    expect((await popup(chrome, "popup.share", "s1")).state.tabShared).toBe(true);
+    await attachOwnerTab(chrome, { session_id: "borrow-1" });
+
+    // 1. Blank same-window popup (`window.open("", "_blank")`) inherits the agent's tab group.
+    const blankPopupId = chrome.openUserTab("", opened.group_id ?? -1, tabId);
+    const blankTab = chrome.tabs.get(blankPopupId);
+    expect(blankTab).toBeDefined();
+    if (blankTab !== undefined) {
+      chrome.events.tabCreated.emit({ ...blankTab });
+    }
+
+    // 2. Blank separate-window popup (`window.open("", "", "popup")`) has groupId=-1 in a new window.
+    const popupWindowTabId = chrome.openUserTab("", -1, tabId);
+    const popupWindowTab = chrome.tabs.get(popupWindowTabId);
+    expect(popupWindowTab).toBeDefined();
+    if (popupWindowTab !== undefined) {
+      popupWindowTab.windowId = 2;
+      chrome.events.tabCreated.emit({ ...popupWindowTab });
+    }
+
+    // 3. Unrelated user/browser new tabs (same window, groupId=-1, even with active openerTabId)
+    //    and chrome://newtab/ tabs MUST NEVER be adopted!
+    const userNewTabId = chrome.openUserTab("", -1, tabId);
+    const userNewTab = chrome.tabs.get(userNewTabId);
+    if (userNewTab !== undefined) {
+      userNewTab.pendingUrl = "about:blank";
+      chrome.events.tabCreated.emit({ ...userNewTab });
+    }
+    const ctrlTTabId = chrome.openUserTab("", -1, tabId);
+    const ctrlTTab = chrome.tabs.get(ctrlTTabId);
+    if (ctrlTTab !== undefined) {
+      ctrlTTab.pendingUrl = "chrome://newtab/";
+      chrome.events.tabCreated.emit({ ...ctrlTTab });
+    }
+
+    // 4. Popups opened by owner, personal shared, or borrowed tabs must NEVER be adopted.
+    const foreignPopups = [ownerTab, sharedTab, borrowedTab].map((opener) => {
+      const id = chrome.openUserTab("", -1, opener);
+      const tab = chrome.tabs.get(id);
+      if (tab !== undefined) {
+        chrome.events.tabCreated.emit({ ...tab });
+      }
+      return id;
+    });
+    await settle();
+
+    // Closing s1 removes the agent tab AND both blank popups, leaving every user/personal/borrowed tab untouched.
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    const report = chrome.port.ofType("cleanup_report").at(-1);
+    const closedTabs = Array.isArray(report?.closed_tabs) ? (report.closed_tabs as number[]) : [];
+    expect(closedTabs.toSorted()).toEqual([tabId, blankPopupId, popupWindowTabId].toSorted());
+    expect(report?.surviving_tabs).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([
+      ownerTab,
+      sharedTab,
+      borrowedTab,
+      userNewTabId,
+      ctrlTTabId,
+      ...foreignPopups,
+    ]);
+  });
+
+  test("catches delayed blank popups via tabs.onCreated even across an MV3 service worker restart", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome, "s1");
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    expect(chrome.liveTabIds()).toEqual([]);
+
+    // Simulate a clean MV3 service worker restart on a fresh Chrome API instance sharing storage.session.
+    const fresh = cloneChromeForRestart(chrome);
+    await popup(chrome, "popup.enabled", false);
+    running = fresh;
+    const restarted = new ExtensionController(fresh.api);
+    await restarted.start();
+    await host(fresh, { ...ACK, reconcile_orphan_sessions: [] });
+
+    const latePopupId = fresh.openUserTab("", -1, tabId);
+    const lateTab = fresh.tabs.get(latePopupId);
+    if (lateTab !== undefined) {
+      fresh.events.tabCreated.emit({ ...lateTab });
+    }
+    await settle();
+    expect(fresh.liveTabIds()).toEqual([]);
+  });
+
+  test("mixed-version fail-closed safety: old daemon omitting reconcile_orphan_sessions closes zero sessions", async () => {
+    const { chrome } = await start();
+    const { tabId: s1Tab } = await openSession(chrome, "s1");
+    chrome.port.onDisconnect.emit();
+    await settle();
+    expect(chrome.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(true);
+    expect(chrome.alarmOptions.get(ORPHAN_SWEEP_ALARM)).toEqual({ delayInMinutes: 1 });
+
+    // Reconnect: hello reports active_session_ids: ["s1"].
+    chrome.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    expect(chrome.port.ofType("hello").at(-1)?.active_session_ids).toEqual(["s1"]);
+
+    // Old daemon sends hello_ack WITHOUT reconcile_orphan_sessions -> clears alarm, closes ZERO sessions.
+    await host(chrome, ACK);
+    expect(chrome.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([s1Tab]);
+    expect(
+      (await cdp(chrome, { session_id: "s1", tab_id: s1Tab, method: "Page.enable" })).error,
+    ).toBeUndefined();
+  });
+
+  test("new daemon reconcile_orphan_sessions closes only listed verified sessions and preserves active/personal/borrowed/owner_review", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    chrome.openUserTab("https://personal.example/");
+    chrome.openUserTab("https://app.example/dashboard");
+
+    // Seed an owner_review group via browser restart (clears storage.session while retaining anchors).
+    await openSession(chrome, "restored-review");
+    chrome.restart();
+    const fresh = cloneChromeForRestart(chrome, true);
+    await popup(chrome, "popup.enabled", false);
+    running = fresh;
+    const restarted = new ExtensionController(fresh.api);
+    await restarted.start();
+    await host(fresh, { ...ACK, reconcile_orphan_sessions: [] });
+    const reviewTabIds = fresh
+      .liveTabIds()
+      .filter(
+        (id) =>
+          fresh.tabs.get(id)?.url !== "https://personal.example/" &&
+          fresh.tabs.get(id)?.url !== "https://app.example/dashboard",
+      );
+    const livePersonal = fresh
+      .liveTabIds()
+      .find((id) => fresh.tabs.get(id)?.url === "https://personal.example/");
+    const liveBorrowed = fresh
+      .liveTabIds()
+      .find((id) => fresh.tabs.get(id)?.url === "https://app.example/dashboard");
+    expect(reviewTabIds).toHaveLength(1);
+    expect(livePersonal).toBeDefined();
+    expect(liveBorrowed).toBeDefined();
+
+    const s1 = await openSession(fresh, "orphan-1");
+    const s2 = await openSession(fresh, "active-2");
+    if (livePersonal !== undefined) {
+      await fresh.api.tabs.update(livePersonal, { active: true });
+      await popup(fresh, "popup.share", "active-2");
+    }
+    await attachOwnerTab(fresh, { session_id: "borrow-1" });
+
+    // Reconnect and verify hello carries ONLY verified groups sessions (never borrowed/personal/review).
+    fresh.port.onDisconnect.emit();
+    await settle();
+    fresh.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    const reported = fresh.port.ofType("hello").at(-1)?.active_session_ids as string[];
+    expect(reported.toSorted()).toEqual(["active-2", "orphan-1"]);
+
+    // New daemon asks to reconcile ONLY orphan-1 (plus an unknown id); active-2 stays alive!
+    await host(fresh, {
+      ...ACK,
+      reconcile_orphan_sessions: ["orphan-1", "unknown-id", "borrow-1"],
+    });
+    expect(fresh.liveTabIds()).not.toContain(s1.tabId);
+    expect(fresh.liveTabIds()).toContain(s2.tabId);
+    for (const kept of [...reviewTabIds, livePersonal ?? -1, liveBorrowed ?? -1]) {
+      expect(fresh.liveTabIds()).toContain(kept);
+    }
+    expect((await popup(fresh, "popup.state")).state.ownerReviewGroups).toBe(1);
+    expect(
+      (await cdp(fresh, { session_id: "active-2", tab_id: s2.tabId, method: "Page.enable" })).error,
+    ).toBeUndefined();
+  });
+
+  test("schedules one-shot ORPHAN_SWEEP_ALARM only when disconnected with active sessions and cleans up on alarm", async () => {
+    const { chrome } = await start();
+    // Disconnect with zero active sessions -> alarm is NOT scheduled.
+    chrome.port.onDisconnect.emit();
+    await settle();
+    expect(chrome.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(false);
+
+    chrome.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    await host(chrome, { ...ACK, reconcile_orphan_sessions: [] });
+    const ownerTab = chrome.openUserTab("https://owner.example/");
+    const { tabId } = await openSession(chrome, "s1");
+
+    // Firing ORPHAN_SWEEP_ALARM while connected does NOTHING.
+    chrome.events.alarm.emit({ name: ORPHAN_SWEEP_ALARM });
+    await settle();
+    expect(chrome.liveTabIds()).toContain(tabId);
+
+    // Disconnect with active session -> schedules one-shot alarm (delayInMinutes: 1, no periodInMinutes).
+    chrome.port.onDisconnect.emit();
+    await settle();
+    expect(chrome.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(true);
+    expect(chrome.alarmOptions.get(ORPHAN_SWEEP_ALARM)).toEqual({ delayInMinutes: 1 });
+
+    // Alarm fires while still disconnected -> closes owned agent tab and preserves owner tab.
+    chrome.events.alarm.emit({ name: ORPHAN_SWEEP_ALARM });
+    await settle();
+    expect(chrome.liveTabIds()).toEqual([ownerTab]);
+    expect(chrome.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(false);
+    expect(chrome.ghosts).toEqual([]);
+
+    // SW startup while disconnected with active sessions in storage.session also schedules one-shot alarm.
+    chrome.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    await host(chrome, { ...ACK, reconcile_orphan_sessions: [] });
+    await openSession(chrome, "s-sw");
+    const chrome2 = cloneChromeForRestart(chrome);
+    await popup(chrome, "popup.enabled", false);
+    running = chrome2;
+    const origConnect = chrome2.api.runtime.connectNative;
+    chrome2.api.runtime.connectNative = (hostName) => {
+      const port = origConnect(hostName);
+      queueMicrotask(() => chrome2.port.onDisconnect.emit());
+      return port;
+    };
+    const restarted = new ExtensionController(chrome2.api);
+    await restarted.start();
+    await settle();
+    expect(chrome2.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(true);
+    expect(chrome2.alarmOptions.get(ORPHAN_SWEEP_ALARM)).toEqual({ delayInMinutes: 1 });
+  });
+
+  test("explicit user pause and host_disabled close verified agent tabs while preserving borrowed, personal, and owner_review", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    chrome.openUserTab("https://personal.example/");
+    chrome.openUserTab("https://app.example/orders");
+    await openSession(chrome, "seed-review");
+    chrome.restart();
+
+    const fresh = cloneChromeForRestart(chrome, true);
+    await popup(chrome, "popup.enabled", false);
+    running = fresh;
+    const restarted = new ExtensionController(fresh.api);
+    await restarted.start();
+    await host(fresh, { ...ACK, reconcile_orphan_sessions: [] });
+    const ownerTab =
+      fresh.liveTabIds().find((id) => fresh.tabs.get(id)?.url === "https://personal.example/") ??
+      -1;
+    const borrowedTab =
+      fresh.liveTabIds().find((id) => fresh.tabs.get(id)?.url === "https://app.example/orders") ??
+      -1;
+    const reviewTabIds = fresh.liveTabIds().filter((id) => id !== ownerTab && id !== borrowedTab);
+    expect(reviewTabIds).toHaveLength(1);
+
+    const s1 = await openSession(fresh, "s1");
+    await fresh.api.tabs.update(ownerTab, { active: true });
+    await popup(fresh, "popup.share", "s1");
+    await attachOwnerTab(fresh, { session_id: "b1" });
+
+    // 1. host_disabled closes verified agent tabs while keeping borrowed, personal, and owner_review tabs alive.
+    await host(fresh, { ...ACK, type: "policy_update", enabled: false });
+    expect(fresh.liveTabIds()).not.toContain(s1.tabId);
+    expect(fresh.liveTabIds().toSorted()).toEqual(
+      [ownerTab, borrowedTab, ...reviewTabIds].toSorted(),
+    );
+    expect((await popup(fresh, "popup.state")).state.ownerReviewGroups).toBe(1);
+    expect(fresh.ghosts).toEqual([]);
+
+    // 2. Re-enable host, open another session + borrowed lease, then trigger user Pause kill-switch.
+    await host(fresh, { ...ACK, type: "policy_update", enabled: true });
+    const s2 = await openSession(fresh, "s2");
+    await attachOwnerTab(fresh, { session_id: "b2" });
+    const paused = await popup(fresh, "popup.enabled", false);
+    expect(paused.state.connection).toBe("paused");
+    expect(paused.state.sessions).toEqual([]);
+    expect(paused.state.borrowedTabs).toEqual([]);
+    expect(paused.state.ownerReviewGroups).toBe(1);
+    expect(fresh.liveTabIds()).not.toContain(s2.tabId);
+    expect(fresh.liveTabIds().toSorted()).toEqual(
+      [ownerTab, borrowedTab, ...reviewTabIds].toSorted(),
+    );
+    expect(fresh.ghosts).toEqual([]);
   });
 });

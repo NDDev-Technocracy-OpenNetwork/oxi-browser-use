@@ -14,7 +14,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use oxi_browser_use_contract::{
@@ -97,6 +97,127 @@ pub struct OpenedSession {
     pub session_id: String,
     /// SHA-256 hex digest proving session ownership on close or recovery.
     pub recovery_digest: String,
+}
+
+/// Scoped handle passed to [`with_session`] closures.
+///
+/// Derefs to [`OpenedSession`] and automatically closes the session (`keep_tabs = false`)
+/// when the closure returns or errors unless [`ScopedSession::keep_tabs`] is called.
+#[derive(Debug, Clone)]
+pub struct ScopedSession {
+    opened: OpenedSession,
+    keep_tabs: Arc<AtomicBool>,
+}
+
+impl ScopedSession {
+    /// Borrow the underlying [`OpenedSession`] metadata.
+    #[must_use]
+    pub const fn opened(&self) -> &OpenedSession {
+        &self.opened
+    }
+
+    /// Unique session identifier.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.opened.session_id
+    }
+
+    /// SHA-256 hex digest proving session ownership.
+    #[must_use]
+    pub fn recovery_digest(&self) -> &str {
+        &self.opened.recovery_digest
+    }
+
+    /// Opt into intentional owner handoff (`keep_tabs = true`) when the scope finishes.
+    pub fn keep_tabs(&self) {
+        self.keep_tabs.store(true, Ordering::Release);
+    }
+
+    /// Whether this session is marked to release its tabs to the owner instead of closing them.
+    #[must_use]
+    pub fn is_keeping_tabs(&self) -> bool {
+        self.keep_tabs.load(Ordering::Acquire)
+    }
+}
+
+impl std::ops::Deref for ScopedSession {
+    type Target = OpenedSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.opened
+    }
+}
+
+/// Outcome returned by [`with_session`] when both the task and verified cleanup succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedSessionOutcome<T> {
+    /// Value returned by the caller closure.
+    pub output: T,
+    /// Verified cleanup report returned by closing the session.
+    pub cleanup: CleanupReport,
+}
+
+/// Error returned by [`with_session`].
+#[derive(Debug, Error)]
+pub enum ScopedSessionError<E> {
+    /// Failed to open the session before invoking the caller closure.
+    #[error("failed to open scoped session: {0}")]
+    Open(ClientError),
+    /// Caller closure returned an error (automatic session close still ran).
+    #[error("scoped session task failed: {source}")]
+    Task {
+        /// Error returned by the caller closure.
+        #[source]
+        source: E,
+        /// Close error if automatic session cleanup also failed.
+        close_error: Option<ClientError>,
+    },
+    /// Caller closure succeeded, but automatic verified session cleanup failed.
+    #[error("failed to close scoped session: {0}")]
+    Close(ClientError),
+}
+
+/// Open an isolated agent session, pass a [`ScopedSession`] (dereferencing to [`OpenedSession`])
+/// to `task`, and automatically close the session (`keep_tabs = false` unless
+/// [`ScopedSession::keep_tabs`] was invoked) on both `Ok` and `Err` outcomes.
+pub async fn with_session<C, T, E, F, Fut>(
+    client: &C,
+    target: TargetRef,
+    caller: TaskIdentity,
+    session_label: impl Into<String>,
+    task: F,
+) -> Result<ScopedSessionOutcome<T>, ScopedSessionError<E>>
+where
+    C: OxiBrowserUse + ?Sized,
+    F: FnOnce(ScopedSession) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let opened = client
+        .open_session(target.clone(), caller, session_label.into())
+        .await
+        .map_err(ScopedSessionError::Open)?;
+    let keep_flag = Arc::new(AtomicBool::new(false));
+    let handle = ScopedSession {
+        opened: opened.clone(),
+        keep_tabs: Arc::clone(&keep_flag),
+    };
+    let task_result = task(handle).await;
+    let keep_tabs = keep_flag.load(Ordering::Acquire);
+    let close_result = client
+        .close_session(target, opened.session_id, opened.recovery_digest, keep_tabs)
+        .await;
+    match (task_result, close_result) {
+        (Ok(output), Ok(cleanup)) => Ok(ScopedSessionOutcome { output, cleanup }),
+        (Ok(_), Err(close_err)) => Err(ScopedSessionError::Close(close_err)),
+        (Err(source), Ok(_)) => Err(ScopedSessionError::Task {
+            source,
+            close_error: None,
+        }),
+        (Err(source), Err(close_err)) => Err(ScopedSessionError::Task {
+            source,
+            close_error: Some(close_err),
+        }),
+    }
 }
 
 /// Summary returned when active sessions are revoked on a target.
@@ -1461,5 +1582,231 @@ mod tests {
         server.await.expect("server join");
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[derive(Default)]
+    struct ScopedMockState {
+        closed: Vec<(String, String, bool)>,
+        fail_open: bool,
+        fail_close: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct ScopedMockClient(Arc<Mutex<ScopedMockState>>);
+
+    impl OxiBrowserUse for ScopedMockClient {
+        fn status<'a>(
+            &'a self,
+            _target: Option<TargetRef>,
+        ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+            Box::pin(async {
+                Ok(StatusResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    targets: vec![],
+                })
+            })
+        }
+
+        fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn open_session<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            _session_label: String,
+        ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+            Box::pin(async {
+                if self.0.lock().expect("lock").fail_open {
+                    return Err(ClientError::Refused(Refusal::BrowserUnavailable {
+                        reason: "offline".to_owned(),
+                    }));
+                }
+                Ok(OpenedSession {
+                    session_id: "scoped-s1".to_owned(),
+                    recovery_digest: "c".repeat(64),
+                })
+            })
+        }
+
+        fn close_session<'a>(
+            &'a self,
+            _target: TargetRef,
+            session_id: String,
+            recovery_digest: String,
+            keep_tabs: bool,
+        ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("lock");
+                state
+                    .closed
+                    .push((session_id.clone(), recovery_digest, keep_tabs));
+                if state.fail_close {
+                    return Err(ClientError::Refused(Refusal::CleanupUnconfirmed {
+                        surviving_tabs: 1,
+                    }));
+                }
+                Ok(CleanupReport {
+                    session_id,
+                    closed_tabs: usize::from(!keep_tabs),
+                    surviving_tabs: 0,
+                    preserved_tabs: usize::from(keep_tabs),
+                })
+            })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _target: TargetRef,
+            _reason: String,
+        ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+            Box::pin(async {
+                Ok(RevokeReport {
+                    drained_sessions: 0,
+                })
+            })
+        }
+
+        fn attach_owner_tab<'a>(
+            &'a self,
+            _request: OwnerTabRequest,
+            _caller: TaskIdentity,
+        ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+            Box::pin(async { Err(ClientError::Timeout) })
+        }
+
+        fn detach_owner_tab<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            _lease_id: String,
+            _recovery_digest: String,
+            _reason: String,
+        ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+            Box::pin(async { Err(ClientError::Timeout) })
+        }
+
+        fn owner_tab_audit<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            _limit: Option<u32>,
+        ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn with_session_auto_closes_on_ok_and_err_and_honors_keep_tabs() {
+        let target = TargetRef {
+            device: "local".to_owned(),
+            browser: BrowserChannel::ChromeBeta,
+            profile: "Default".to_owned(),
+        };
+        let caller = TaskIdentity {
+            caller_device: "local".to_owned(),
+            agent_id: "sdk".to_owned(),
+            task_id: "t1".to_owned(),
+            scoped_ci_task: false,
+        };
+
+        // 1. Normal Ok return closes with keep_tabs = false.
+        let client = ScopedMockClient::default();
+        let outcome = with_session(
+            &client,
+            target.clone(),
+            caller.clone(),
+            "ok-run",
+            |session| async move {
+                let opened: &OpenedSession = &session;
+                assert_eq!(opened.session_id, "scoped-s1");
+                assert!(!session.is_keeping_tabs());
+                Ok::<_, &'static str>(42usize)
+            },
+        )
+        .await
+        .expect("scoped ok");
+        assert_eq!(outcome.output, 42);
+        assert_eq!(outcome.cleanup.closed_tabs, 1);
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+        );
+
+        // 2. Task error still automatically closes with keep_tabs = false.
+        let client = ScopedMockClient::default();
+        let err = with_session(
+            &client,
+            target.clone(),
+            caller.clone(),
+            "err-run",
+            |_session| async { Err::<(), &'static str>("boom") },
+        )
+        .await
+        .expect_err("task error");
+        assert!(matches!(
+            err,
+            ScopedSessionError::Task {
+                source: "boom",
+                close_error: None
+            }
+        ));
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+        );
+
+        // 3. Explicit keep_tabs() closes with keep_tabs = true for intentional handoff.
+        let client = ScopedMockClient::default();
+        let kept = with_session(
+            &client,
+            target.clone(),
+            caller.clone(),
+            "handoff-run",
+            |session| async move {
+                session.keep_tabs();
+                assert!(session.is_keeping_tabs());
+                Ok::<_, &'static str>("handed-off")
+            },
+        )
+        .await
+        .expect("kept ok");
+        assert_eq!(kept.output, "handed-off");
+        assert_eq!(kept.cleanup.preserved_tabs, 1);
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), true)]
+        );
+
+        // 4. Unconfirmed close fails closed with ScopedSessionError::Close.
+        let client = ScopedMockClient::default();
+        client.0.lock().expect("lock").fail_close = true;
+        let close_err = with_session(
+            &client,
+            target.clone(),
+            caller.clone(),
+            "unconfirmed-close",
+            |_session| async { Ok::<_, &'static str>(()) },
+        )
+        .await
+        .expect_err("unconfirmed close");
+        assert!(matches!(
+            close_err,
+            ScopedSessionError::Close(ClientError::Refused(Refusal::CleanupUnconfirmed {
+                surviving_tabs: 1
+            }))
+        ));
+
+        // 5. Open failure returns ScopedSessionError::Open without closing.
+        let client = ScopedMockClient::default();
+        client.0.lock().expect("lock").fail_open = true;
+        let open_err = with_session(&client, target, caller, "open-fail", |_session| async {
+            Ok::<_, &'static str>(())
+        })
+        .await
+        .expect_err("open fail");
+        assert!(matches!(open_err, ScopedSessionError::Open(_)));
+        assert!(client.0.lock().expect("lock").closed.is_empty());
     }
 }

@@ -189,4 +189,39 @@ describe("parseHostMessage", () => {
       limit: 10,
     });
   });
+
+  test("distinguishes omitted vs empty vs populated reconcile_orphan_sessions on hello_ack", () => {
+    const base = {
+      type: "hello_ack",
+      protocol_version: 1,
+      enabled: true,
+      telemetry_mode: "standard",
+      protected_domains: ["bank.example"],
+    };
+    const legacy = parseHostMessage(base);
+    expect(legacy).toEqual({
+      type: "hello_ack",
+      protocolVersion: 1,
+      policy: { enabled: true, telemetryMode: "standard", protectedDomains: ["bank.example"] },
+      reconcileOrphanSessions: undefined,
+    });
+
+    const empty = parseHostMessage({ ...base, reconcile_orphan_sessions: [] });
+    expect(empty).toMatchObject({
+      type: "hello_ack",
+      reconcileOrphanSessions: [],
+    });
+
+    const listed = parseHostMessage({ ...base, reconcile_orphan_sessions: ["s1", "s2"] });
+    expect(listed).toMatchObject({
+      type: "hello_ack",
+      reconcileOrphanSessions: ["s1", "s2"],
+    });
+
+    for (const invalid of ["s1", 42, {}, ["s1", 99]]) {
+      expect(() => parseHostMessage({ ...base, reconcile_orphan_sessions: invalid })).toThrow(
+        "reconcile_orphan_sessions",
+      );
+    }
+  });
 });
