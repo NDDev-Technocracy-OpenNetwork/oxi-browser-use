@@ -72,6 +72,29 @@ describe("parseHostMessage", () => {
     );
   });
 
+  test("reads the optional reason of a session close", () => {
+    const close = { type: "session_close", session_id: "s", generation: "g", reclaim_digest: "d" };
+    const proof = { sessionId: "s", generation: "g", reclaimDigest: "d" };
+    for (const reason of ["normal", "cancel", "crash", "idle", "revoke"] as const) {
+      expect(parseHostMessage({ ...close, reason, keep_tabs: true })).toEqual({
+        type: "session_close",
+        proof,
+        reason,
+        keepTabs: true,
+      });
+    }
+    // Neither a missing nor an unknown reason may prevent the cleanup.
+    for (const message of [close, { ...close, reason: "future" }, { ...close, reason: 7 }]) {
+      const expected = {
+        type: "session_close" as const,
+        proof,
+        reason: undefined,
+        keepTabs: false,
+      };
+      expect(parseHostMessage(message)).toEqual(expected);
+    }
+  });
+
   test("reads the optional fields of a CDP command", () => {
     const base = { type: "cdp_command", id: 1, session_id: "s", method: "Page.enable" };
     const parsed = parseHostMessage({ ...base, tab_id: 5, cdp_session_id: "c", params: { a: 1 } });

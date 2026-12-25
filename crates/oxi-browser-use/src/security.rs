@@ -2,7 +2,10 @@
 
 use oxi_browser_use_contract::Refusal;
 use serde_json::Value;
-use url::Url;
+use url::{Host, Url};
+
+/// Second-level labels under which country registries sell names, as in `example.co.uk`.
+const REGISTRY_LABELS: [&str; 8] = ["ac", "co", "com", "edu", "gov", "mil", "net", "org"];
 
 /// Determine whether a CDP method is unconditionally blocked by profile/credential invariants.
 pub fn check_cdp_method_allowed(method: &str) -> Result<(), Refusal> {
@@ -29,8 +32,11 @@ pub fn check_cdp_method_allowed(method: &str) -> Result<(), Refusal> {
             command,
             "getAllCookies" | "clearBrowserCookies" | "clearBrowserCache"
         ),
-        // Origin-wide clearing would destroy the state of tabs the agent does not own.
-        "Storage" => !command.contains("Cookies") && !command.starts_with("clearDataFor"),
+        // Everything else reads cookies or changes state shared with tabs the agent does not own.
+        "Storage" => matches!(
+            command,
+            "getStorageKey" | "getStorageKeyForFrame" | "getUsageAndQuota"
+        ),
         _ => true,
     };
     if allowed {
@@ -41,9 +47,13 @@ pub fn check_cdp_method_allowed(method: &str) -> Result<(), Refusal> {
 }
 
 /// Check a CDP method together with the parameters that could widen its scope.
+///
+/// `tab_url` is the main-frame URL of the addressed tab. Cookies can only be written or deleted
+/// for the host of that page, so without a web page there is nothing to write.
 pub fn check_cdp_command(
     method: &str,
     params: &Value,
+    tab_url: Option<&str>,
     protected_domains: &[String],
 ) -> Result<(), Refusal> {
     check_cdp_method_allowed(method)?;
@@ -58,27 +68,81 @@ pub fn check_cdp_command(
             check_navigation_url(url, protected_domains)
         }
         "Network.setCookie" | "Network.deleteCookies" => {
-            check_cookie_scope(params, protected_domains)
+            check_cookie_scope(method, params, tab_url, protected_domains)
         }
         "Network.setCookies" => params
             .get("cookies")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .try_for_each(|cookie| check_cookie_scope(cookie, protected_domains)),
+            .ok_or_else(|| blocked(method))?
+            .iter()
+            .try_for_each(|cookie| check_cookie_scope(method, cookie, tab_url, protected_domains)),
         _ => Ok(()),
     }
 }
 
-fn check_cookie_scope(cookie: &Value, protected_domains: &[String]) -> Result<(), Refusal> {
-    if let Some(url) = cookie.get("url").and_then(Value::as_str) {
+fn check_cookie_scope(
+    method: &str,
+    cookie: &Value,
+    tab_url: Option<&str>,
+    protected_domains: &[String],
+) -> Result<(), Refusal> {
+    let (url, domain) = (cookie.get("url"), cookie.get("domain"));
+    if let Some(url) = url.and_then(Value::as_str) {
         check_navigation_url(url, protected_domains)?;
     }
-    match cookie.get("domain").and_then(Value::as_str) {
-        Some(domain) if is_protected_host(domain, protected_domains) => {
-            Err(Refusal::ProtectedDomain)
-        }
-        _ => Ok(()),
+    if domain
+        .and_then(Value::as_str)
+        .is_some_and(|domain| is_protected_host(domain, protected_domains))
+    {
+        return Err(Refusal::ProtectedDomain);
+    }
+    let own = tab_url.and_then(web_host).is_some_and(|host| {
+        let own_url = |url: &Value| url.as_str().and_then(web_host).as_ref() == Some(&host);
+        let own_domain = |domain: &Value| {
+            domain
+                .as_str()
+                .is_some_and(|domain| covers_host(domain, &host))
+        };
+        (url.is_some() || domain.is_some())
+            && url.is_none_or(own_url)
+            && domain.is_none_or(own_domain)
+    });
+    if own { Ok(()) } else { Err(blocked(method)) }
+}
+
+/// Host of a page that can have cookies.
+fn web_host(raw_url: &str) -> Option<Host> {
+    let url = Url::parse(raw_url).ok()?;
+    matches!(url.scheme(), "http" | "https")
+        .then(|| url.host().map(|host| host.to_owned()))
+        .flatten()
+}
+
+/// Whether a cookie domain names the host itself or a parent that the host may set cookies for.
+fn covers_host(domain: &str, host: &Host) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    let domain = domain.strip_prefix('.').unwrap_or(&domain);
+    if domain.is_empty() {
+        return false;
+    }
+    if host.to_string() == domain {
+        return true;
+    }
+    let Host::Domain(host) = host else {
+        // An address has no parent domains.
+        return false;
+    };
+    host.strip_suffix(domain)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+        && !is_public_suffix(domain)
+}
+
+/// Whether anyone can register names below `domain`. The browser checks cookies against the
+/// complete public suffix list; this recognizes the common shapes without shipping that list.
+fn is_public_suffix(domain: &str) -> bool {
+    match domain.split_once('.') {
+        None => true,
+        Some((second, top)) => top.len() == 2 && REGISTRY_LABELS.contains(&second),
     }
 }
 
@@ -170,7 +234,9 @@ mod tests {
     #[test]
     fn checks_command_parameters() {
         let protected = vec!["bank.example".to_owned()];
-        let check = |method: &str, params: Value| check_cdp_command(method, &params, &protected);
+        let check = |method: &str, params: Value| {
+            check_cdp_command(method, &params, Some("https://a.example/"), &protected)
+        };
         assert!(check("Network.getCookies", json!({})).is_ok());
         assert!(check("Network.getCookies", json!({"urls": ["https://a.example"]})).is_err());
         assert!(check("Page.navigate", json!({"url": "https://a.example"})).is_ok());
@@ -179,6 +245,117 @@ mod tests {
         assert!(check("Target.createTarget", json!({"url": "about:blank"})).is_ok());
         assert!(check("Network.setCookie", json!({"domain": ".bank.example"})).is_err());
         assert!(check("Network.setCookie", json!({"domain": "a.example"})).is_ok());
+    }
+
+    #[test]
+    fn storage_allows_only_harmless_inspection() {
+        for command in ["getStorageKey", "getStorageKeyForFrame", "getUsageAndQuota"] {
+            assert!(check_cdp_method_allowed(&format!("Storage.{command}")).is_ok());
+        }
+        for command in [
+            "clearCookies",
+            "clearDataForOrigin",
+            "clearDataForStorageKey",
+            "clearSharedStorageEntries",
+            "clearTrustTokens",
+            "deleteSharedStorageEntry",
+            "deleteStorageBucket",
+            "getCookies",
+            "getSharedStorageEntries",
+            "getTrustTokens",
+            "overrideQuotaForOrigin",
+            "resetSharedStorageBudget",
+            "runBounceTrackingMitigations",
+            "setCookies",
+            "setInterestGroupTracking",
+            "setSharedStorageEntry",
+            "setStorageBucketTracking",
+            "trackCacheStorageForOrigin",
+            "getstoragekey",
+            "",
+            "commandOfTheFuture",
+        ] {
+            assert_eq!(
+                check_cdp_method_allowed(&format!("Storage.{command}")),
+                Err(blocked(&format!("Storage.{command}"))),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn cookies_can_only_be_changed_for_the_page_of_the_tab() {
+        let protected = vec!["bank.example".to_owned()];
+        let tab = "https://app.shop.co.uk:8443/cart";
+        let on = |tab_url: Option<&str>, cookie: &Value| {
+            let single = ["Network.setCookie", "Network.deleteCookies"]
+                .map(|method| check_cdp_command(method, cookie, tab_url, &protected).is_ok());
+            let list = json!({"cookies": [{"url": tab}, cookie]});
+            let listed = check_cdp_command("Network.setCookies", &list, tab_url, &protected);
+            assert_eq!(single, [single[0]; 2], "{cookie}");
+            if tab_url == Some(tab) {
+                assert_eq!(listed.is_ok(), single[0], "{cookie}");
+            }
+            single[0]
+        };
+        for cookie in [
+            json!({"url": "https://app.shop.co.uk/other"}),
+            json!({"url": "http://APP.shop.co.uk/"}),
+            json!({"domain": "app.shop.co.uk"}),
+            json!({"domain": ".Shop.co.uk"}),
+            json!({"url": tab, "domain": "shop.co.uk"}),
+        ] {
+            assert!(on(Some(tab), &cookie), "{cookie}");
+            for elsewhere in [
+                None,
+                Some(""),
+                Some("about:blank"),
+                Some("data:text/html,x"),
+            ] {
+                assert!(!on(elsewhere, &cookie), "{cookie} on {elsewhere:?}");
+            }
+        }
+        for cookie in [
+            json!({}),
+            json!({"url": "https://mail.example/"}),
+            json!({"url": "https://shop.co.uk/"}),
+            json!({"url": "https://evil-app.shop.co.uk/"}),
+            json!({"url": "file://app.shop.co.uk/"}),
+            json!({"url": "app.shop.co.uk"}),
+            json!({"url": 1}),
+            json!({"url": null, "domain": "shop.co.uk"}),
+            json!({"url": tab, "domain": "mail.example"}),
+            json!({"url": "https://mail.example/", "domain": "shop.co.uk"}),
+            json!({"domain": "other.shop.co.uk"}),
+            json!({"domain": "hop.co.uk"}),
+            json!({"domain": "co.uk"}),
+            json!({"domain": ".uk"}),
+            json!({"domain": ""}),
+            json!({"domain": "."}),
+            json!({"domain": "..shop.co.uk"}),
+            json!({"domain": ["shop.co.uk"]}),
+            json!({"domain": ".bank.example"}),
+        ] {
+            assert!(!on(Some(tab), &cookie), "{cookie}");
+        }
+        for (page, domain, allowed) in [
+            ("http://localhost:3000/", "localhost", true),
+            ("http://127.0.0.1/", "127.0.0.1", true),
+            ("http://127.0.0.1/", "0.0.1", false),
+            ("http://[::1]/", "[::1]", true),
+            ("https://bank.example/", "bank.example", false),
+        ] {
+            assert_eq!(
+                on(Some(page), &json!({"domain": domain})),
+                allowed,
+                "{page}"
+            );
+        }
+        for malformed in [json!({}), json!({"cookies": {}}), json!({"cookies": [1]})] {
+            let refused =
+                check_cdp_command("Network.setCookies", &malformed, Some(tab), &protected);
+            assert!(refused.is_err(), "{malformed}");
+        }
     }
 
     #[test]

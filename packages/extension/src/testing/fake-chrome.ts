@@ -118,6 +118,7 @@ export class FakeChrome {
     notificationButton: new FakeEvent<[string, number]>(),
     alarm: new FakeEvent<[{ name: string }]>(),
     menuClicked: new FakeEvent<[{ menuItemId: string | number }, ChromeTab | undefined]>(),
+    beforeNavigate: new FakeEvent<[{ tabId: number; frameId: number; url: string }]>(),
     committed: new FakeEvent<[{ tabId: number; frameId: number; url: string }]>(),
     completed: new FakeEvent<[{ tabId: number; frameId: number; url: string }]>(),
     navigationTarget: new FakeEvent<[{ sourceTabId: number; tabId: number; url: string }]>(),
@@ -262,8 +263,14 @@ export class FakeChrome {
             }
           }
         },
-        update: async (tabId, { active }) => {
-          this.tab(tabId).active = active;
+        update: async (tabId, { active, url }) => {
+          const tab = this.tab(tabId);
+          tab.active = active ?? tab.active;
+          if (url !== undefined) {
+            this.log.push(`navigate:${tabId}:${url}`);
+            tab.url = url;
+            tab.title = url;
+          }
         },
         onUpdated: events.tabUpdated,
         onRemoved: events.tabRemoved,
@@ -300,6 +307,7 @@ export class FakeChrome {
           this.attached.add(tabId);
         },
         detach: async ({ tabId = -1 }) => {
+          this.log.push(`detach:${tabId}`);
           this.attached.delete(tabId);
         },
         sendCommand: async (target, method, params) => {
@@ -350,6 +358,7 @@ export class FakeChrome {
         onClicked: events.menuClicked,
       },
       webNavigation: {
+        onBeforeNavigate: events.beforeNavigate,
         onCommitted: events.committed,
         onCompleted: events.completed,
         onCreatedNavigationTarget: events.navigationTarget,

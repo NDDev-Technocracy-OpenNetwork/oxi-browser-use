@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, test } from "bun:test";
+import { assertSandboxedChromiumLaunch } from "../../packages/executor/src/index.ts";
 import {
   BENCHMARK_SCENARIOS,
   type BenchmarkScenarioId,
@@ -20,6 +21,7 @@ import {
   runMarkdownEvaluation,
   startFixtureServer,
 } from "./index.ts";
+import { buildDirectCdpChromeBaseArgs } from "./runner.ts";
 
 describe("benchmark suite manifest & synthetic fixture server", () => {
   test("covers core fidelity, cleanup, reconnect, and markdown evaluation scenarios", () => {
@@ -97,6 +99,26 @@ describe("benchmark suite manifest & synthetic fixture server", () => {
     expect(computePercentile([10, 20, 30, 40, 100], 0.5)).toBe(30);
     expect(computePercentile([10, 20, 30, 40, 100], 0.95)).toBe(88);
     expect(computePercentile([], 0.5)).toBe(0);
+  });
+
+  test("builds and validates loopback-only direct CDP Chrome args with explicit opt-in", () => {
+    const defaultArgs = buildDirectCdpChromeBaseArgs();
+    expect(defaultArgs).toContain("--remote-debugging-port=0");
+    expect(defaultArgs).toContain("--remote-debugging-address=127.0.0.1");
+    expect(defaultArgs.some((arg) => arg.startsWith("--user-data-dir"))).toBe(false);
+    expect(defaultArgs).not.toContain("--no-sandbox");
+
+    const sizedArgs = buildDirectCdpChromeBaseArgs({
+      viewport: { width: 800, height: 600 },
+      deviceScaleFactor: 2,
+    });
+    expect(sizedArgs).toContain("--window-size=800,600");
+    expect(sizedArgs).toContain("--force-device-scale-factor=2");
+
+    // Same args remain fail-closed when allowLoopbackRemoteDebugging is omitted.
+    expect(() =>
+      assertSandboxedChromiumLaunch({ chromiumSandbox: true, args: defaultArgs }),
+    ).toThrow(/forbidden Chromium argument/);
   });
 
   test("auto-skips unavailable external playwriter cleanly without faking results", async () => {

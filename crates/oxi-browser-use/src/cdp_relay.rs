@@ -198,7 +198,14 @@ impl RelayEngine {
         };
         let params = object_or_empty(message.get("params").cloned().unwrap_or_default());
 
-        if let Err(refusal) = check_cdp_command(method, &params, &self.options.protected_domains) {
+        // Cookie changes are limited to the page of the addressed tab.
+        let tab_url = session
+            .as_ref()
+            .and_then(|sid| self.sessions.get(sid))
+            .and_then(|upstream| self.tabs.get(&upstream.tab_id))
+            .map(|tab| tab.info.url.as_str());
+        let protected_domains = &self.options.protected_domains;
+        if let Err(refusal) = check_cdp_command(method, &params, tab_url, protected_domains) {
             out.push(self.refused(&id, session, method, &refusal));
             return out;
         }
@@ -1625,6 +1632,7 @@ mod tests {
             ("Target.getTargets", json!({})),
             ("Network.getAllCookies", json!({})),
             ("Storage.getCookies", json!({})),
+            ("Storage.runBounceTrackingMitigations", json!({})),
             ("Browser.close", json!({})),
         ] {
             for session in [None, Some(&sid)] {
@@ -1644,6 +1652,82 @@ mod tests {
         // Page commands without a session are refused as well.
         let outputs = send(&mut engine, json!({"id": 6, "method": "Runtime.evaluate"}));
         assert!(browser_commands(&outputs).is_empty());
+    }
+
+    #[test]
+    fn cookie_changes_follow_the_page_of_the_tab() {
+        let mut engine = engine();
+        let sid = attach(&mut engine, "T1");
+        let allowed = |engine: &mut RelayEngine, method: &str, session: Option<&str>, url: &str| {
+            let mut message =
+                json!({"id": 5, "method": method, "params": {"name": "n", "url": url}});
+            if method == "Network.setCookies" {
+                message["params"] = json!({"cookies": [{"name": "n", "value": "v", "url": url}]});
+            }
+            if let Some(session) = session {
+                message["sessionId"] = json!(session);
+            }
+            let outputs = send(engine, message);
+            let forwarded = !browser_commands(&outputs).is_empty();
+            if !forwarded {
+                assert_eq!(
+                    error_data(&outputs).as_deref(),
+                    Some("cookie_policy_blocked")
+                );
+            }
+            forwarded
+        };
+        let (here, next) = ("https://a.example/", "https://b.example/");
+        for method in [
+            "Network.setCookie",
+            "Network.setCookies",
+            "Network.deleteCookies",
+        ] {
+            assert!(allowed(&mut engine, method, Some(&sid), here));
+            assert!(!allowed(&mut engine, method, Some(&sid), next));
+            assert!(!allowed(&mut engine, method, None, here));
+        }
+        for (page, on_next) in [(next, true), ("about:blank", false)] {
+            let navigated = json!({"frame": {"id": "F", "url": page}});
+            browser_event(&mut engine, "Page.frameNavigated", navigated);
+            let method = "Network.setCookie";
+            assert_eq!(allowed(&mut engine, method, Some(&sid), next), on_next);
+            assert!(!allowed(&mut engine, method, Some(&sid), here));
+        }
+    }
+
+    #[test]
+    fn isolated_tab_fails_open_commands_and_returns_as_a_new_page() {
+        let mut engine = engine();
+        send(
+            &mut engine,
+            json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "flatten": true}}),
+        );
+        let sid = attach(&mut engine, "T1");
+        send(
+            &mut engine,
+            json!({"id": 2, "sessionId": sid, "method": "Page.reload"}),
+        );
+        let mut change = |event, url: &str| {
+            let tab = TabInfo {
+                url: url.into(),
+                ..tab(1)
+            };
+            let outputs = engine.on_browser_input(RelayInput::Tab {
+                event,
+                tab,
+                shared: false,
+            });
+            executor_messages(&outputs)
+        };
+        let removed = change(TabEventKind::Removed, "");
+        assert!(removed.iter().any(|message| message["id"] == 2
+            && message["error"]["message"] == "Target closed"));
+        let created = change(TabEventKind::Created, "about:blank");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["method"], "Target.attachedToTarget");
+        assert_eq!(created[0]["params"]["targetInfo"]["url"], "about:blank");
+        assert_ne!(created[0]["params"]["sessionId"], json!(sid));
     }
 
     #[test]

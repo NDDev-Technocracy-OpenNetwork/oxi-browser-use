@@ -69,6 +69,9 @@ describe("ReattachLimiter", () => {
   });
 });
 
+const sent = (chrome: FakeChrome) =>
+  chrome.commands.map(({ target, method, params }) => [target.sessionId, method, params]);
+
 describe("DebuggerSupervisor", () => {
   let chrome: FakeChrome;
   let tab: number;
@@ -113,8 +116,11 @@ describe("DebuggerSupervisor", () => {
   test("maps script identifiers that change during a replay", async () => {
     let next = 0;
     chrome.respondToCommand = (method) => {
+      if (method !== "Page.addScriptToEvaluateOnNewDocument") {
+        return {};
+      }
       next += 1;
-      return method === "Page.addScriptToEvaluateOnNewDocument" ? { identifier: String(next) } : {};
+      return { identifier: String(next) };
     };
     const add = "Page.addScriptToEvaluateOnNewDocument";
     expect(await supervisor.send(tab, undefined, add, { source: "a" })).toEqual({
@@ -124,9 +130,185 @@ describe("DebuggerSupervisor", () => {
     const remove = "Page.removeScriptToEvaluateOnNewDocument";
     await supervisor.send(tab, undefined, remove, { identifier: "1" });
     expect(chrome.commands.at(-1)?.params).toEqual({ identifier: "2" });
+    chrome.commands.length = 0;
     dropAttachment("target_closed");
     await settle();
-    expect(chrome.commands.at(-1)?.method).toBe(remove);
+    expect(chrome.commands).toEqual([]);
+  });
+
+  describe("isolation", () => {
+    const add = "Page.addScriptToEvaluateOnNewDocument";
+    const remove = "Page.removeScriptToEvaluateOnNewDocument";
+
+    beforeEach(() => {
+      let next = 0;
+      chrome.respondToCommand = (method) => {
+        next += method === add ? 1 : 0;
+        return method === add ? { identifier: `script-${next}` } : {};
+      };
+    });
+
+    test("takes back everything planted and replays nothing", async () => {
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      await supervisor.send(tab, undefined, add, { source: "b" });
+      await supervisor.send(tab, undefined, remove, { identifier: "script-1" });
+      await supervisor.send(tab, undefined, "Runtime.addBinding", { name: "leak" });
+      await supervisor.send(tab, undefined, "Fetch.enable", { patterns: [] });
+      await supervisor.send(tab, "child", add, { source: "c" });
+      chrome.commands.length = 0;
+      chrome.log.length = 0;
+
+      const done = supervisor.isolate(tab);
+      // Nothing waits for an answer: the protected page may commit in the meantime.
+      expect(sent(chrome)).toEqual([
+        ["child", remove, { identifier: "script-3" }],
+        [undefined, remove, { identifier: "script-2" }],
+        [undefined, "Runtime.removeBinding", { name: "leak" }],
+        [undefined, "Fetch.disable", {}],
+      ]);
+      expect(chrome.log).toEqual([`detach:${tab}`]);
+      expect(supervisor.isAttached(tab)).toBe(false);
+      await done;
+
+      chrome.commands.length = 0;
+      await supervisor.send(tab, undefined, "Page.enable", {});
+      expect(sent(chrome)).toEqual([[undefined, "Page.enable", {}]]);
+    });
+
+    test("removes scripts under the identifiers of their replay", async () => {
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      dropAttachment("target_closed");
+      await settle();
+      chrome.commands.length = 0;
+      await supervisor.isolate(tab);
+      expect(sent(chrome)).toEqual([[undefined, remove, { identifier: "script-2" }]]);
+    });
+
+    test("stops a replay that is running", async () => {
+      await supervisor.send(tab, undefined, "Page.enable", {});
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      chrome.commands.length = 0;
+      const { sendCommand } = chrome.api.debugger;
+      chrome.api.debugger.sendCommand = (target, method, params) => {
+        if (method === "Page.enable") {
+          void supervisor.isolate(tab);
+          chrome.attached.add(tab);
+        }
+        return sendCommand(target, method, params);
+      };
+      dropAttachment("target_closed");
+      await settle();
+      expect(chrome.commands.map(({ method }) => method)).not.toContain(add);
+      expect(chrome.attached.size).toBe(0);
+    });
+
+    test("ends one child target and keeps the tab", async () => {
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      await supervisor.send(tab, "child", add, { source: "b" });
+      chrome.commands.length = 0;
+      supervisor.isolateChild(tab, "child", undefined);
+      expect(sent(chrome)).toEqual([
+        ["child", remove, { identifier: "script-2" }],
+        ["child", "Runtime.runIfWaitingForDebugger", {}],
+        [undefined, "Target.detachFromTarget", { sessionId: "child" }],
+      ]);
+      expect(supervisor.isAttached(tab)).toBe(true);
+    });
+
+    describe("guard for documents of protected hosts", () => {
+      const guard = { urlPattern: "*bank.example*", resourceType: "Document" };
+
+      beforeEach(() => {
+        supervisor.protect(["bank.example"]);
+      });
+
+      test("is in place before anything is planted, also in child targets", async () => {
+        await supervisor.send(tab, undefined, "Page.enable", {});
+        await supervisor.send(tab, undefined, add, { source: "a" });
+        await supervisor.send(tab, "child", "Target.setAutoAttach", AUTO_ATTACH);
+        expect(sent(chrome)).toEqual([
+          [undefined, "Page.enable", {}],
+          [undefined, "Fetch.enable", { patterns: [guard] }],
+          [undefined, add, { source: "a" }],
+          ["child", "Fetch.enable", { patterns: [guard] }],
+          ["child", "Target.setAutoAttach", AUTO_ATTACH],
+        ]);
+      });
+
+      test("survives every interception of the agent", async () => {
+        const own = { urlPattern: "*.png" };
+        await supervisor.send(tab, undefined, add, { source: "a" });
+        chrome.commands.length = 0;
+        const enable = { handleAuthRequests: true, patterns: [own] };
+        await supervisor.send(tab, undefined, "Fetch.enable", enable);
+        await supervisor.send(tab, undefined, "Fetch.enable", {});
+        await supervisor.send(tab, undefined, "Fetch.disable", {});
+        expect(sent(chrome)).toEqual([
+          [undefined, "Fetch.enable", { handleAuthRequests: true, patterns: [own, guard] }],
+          // Without patterns everything is paused.
+          [undefined, "Fetch.enable", {}],
+          [undefined, "Fetch.enable", { patterns: [guard] }],
+        ]);
+      });
+
+      test("is restored before the scripts and follows the list of domains", async () => {
+        await supervisor.send(tab, undefined, add, { source: "a" });
+        chrome.commands.length = 0;
+        dropAttachment("target_closed");
+        await settle();
+        expect(sent(chrome).map(([, method]) => method)).toEqual(["Fetch.enable", add]);
+        chrome.commands.length = 0;
+        supervisor.protect(["bank.example"]);
+        supervisor.protect([]);
+        expect(sent(chrome)).toEqual([[undefined, "Fetch.disable", {}]]);
+      });
+
+      test("tells its requests from those of the agent", async () => {
+        const request = (url: string, more = {}) =>
+          supervisor.wantsRequest(tab, undefined, {
+            request: { url },
+            resourceType: "Document",
+            ...more,
+          });
+        await supervisor.send(tab, undefined, add, { source: "a" });
+        expect(request("https://a.test/")).toBe(false);
+        await supervisor.send(tab, undefined, "Fetch.enable", {});
+        expect(request("https://a.test/")).toBe(true);
+        const patterns = [
+          { urlPattern: "https://a.test/?.js" },
+          { urlPattern: "https://b.test/\\*(1)*", resourceType: "Document" },
+          { urlPattern: "https://c.test/*", resourceType: "Image" },
+          { urlPattern: "https://d.test/*", requestStage: "Response" },
+          { urlPattern: "https://e.test/\\?\\\\" },
+          { urlPattern: `${"*a".repeat(20)}*b` },
+        ];
+        await supervisor.send(tab, undefined, "Fetch.enable", { patterns });
+        expect(request("https://a.test/x.js")).toBe(true);
+        expect(request("https://a.test/xy.js")).toBe(false);
+        expect(request("https://a.test/xxjs")).toBe(false);
+        expect(request("https://b.test/*(1)/any")).toBe(true);
+        expect(request("https://b.test/x(1)")).toBe(false);
+        expect(request("https://c.test/")).toBe(false);
+        expect(request("https://d.test/")).toBe(false);
+        expect(request("https://d.test/", { responseStatusCode: 200 })).toBe(true);
+        expect(request("https://e.test/?\\")).toBe(true);
+        expect(request("https://e.test/x\\")).toBe(false);
+        expect(request(`https://f.test/${"a".repeat(60)}`)).toBe(false);
+        expect(request(`https://f.test/${"a".repeat(25)}b`)).toBe(true);
+      });
+
+      test("keeps the previous interception when Chrome refuses a new one", async () => {
+        await supervisor.send(tab, undefined, "Fetch.enable", { patterns: [] });
+        chrome.respondToCommand = () => {
+          throw new Error("Invalid parameters");
+        };
+        const refused = supervisor.send(tab, undefined, "Fetch.enable", { patterns: [{}] });
+        expect(refused).rejects.toThrow("Invalid parameters");
+        await settle();
+        const params = { request: { url: "https://a.test/" } };
+        expect(supervisor.wantsRequest(tab, undefined, params)).toBe(true);
+      });
+    });
   });
 
   test("gives up after five failed attempts", async () => {

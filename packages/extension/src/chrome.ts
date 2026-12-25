@@ -96,7 +96,7 @@ export interface ChromeApi {
     }): Promise<number>;
     ungroup(tabIds: number[]): Promise<void>;
     remove(tabIds: number[]): Promise<void>;
-    update(tabId: number, options: { active: boolean }): Promise<unknown>;
+    update(tabId: number, options: { active?: boolean; url?: string }): Promise<unknown>;
     onUpdated: ChromeEvent<
       [number, { url?: string; title?: string; groupId?: number; status?: string }, ChromeTab]
     >;
@@ -156,6 +156,7 @@ export interface ChromeApi {
     onClicked: ChromeEvent<[{ menuItemId: string | number }, ChromeTab | undefined]>;
   };
   webNavigation: {
+    onBeforeNavigate: ChromeEvent<[{ tabId: number; frameId: number; url: string }]>;
     onCommitted: ChromeEvent<[{ tabId: number; frameId: number; url: string }]>;
     onCompleted: ChromeEvent<[{ tabId: number; frameId: number; url: string }]>;
     onCreatedNavigationTarget: ChromeEvent<[{ sourceTabId: number; tabId: number; url: string }]>;

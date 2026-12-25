@@ -109,6 +109,10 @@ export interface CdpCommand {
   params: JsonObject;
 }
 
+const CLOSE_REASONS = ["normal", "cancel", "crash", "idle", "revoke"] as const;
+
+export type CloseReason = (typeof CLOSE_REASONS)[number];
+
 export type HostMessage =
   | { type: "hello_ack"; protocolVersion: number; policy: HostPolicy }
   | { type: "policy_update"; policy: HostPolicy }
@@ -119,7 +123,13 @@ export type HostMessage =
       groupTitle: string;
       groupColor: string;
     }
-  | { type: "session_close"; proof: OwnershipProof; keepTabs: boolean }
+  | {
+      type: "session_close";
+      proof: OwnershipProof;
+      /** Unset when the host gave none, or one that this version does not know. */
+      reason: CloseReason | undefined;
+      keepTabs: boolean;
+    }
   | { type: "reclaim_verify"; proof: OwnershipProof }
   | { type: "cdp_command"; command: CdpCommand }
   | { type: "handoff_request"; sessionId: string; tabId: number; message: string }
@@ -230,7 +240,12 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
       };
     }
     case "session_close":
-      return { type: "session_close", proof: proof(raw), keepTabs: raw.keep_tabs === true };
+      return {
+        type: "session_close",
+        proof: proof(raw),
+        reason: CLOSE_REASONS.find((reason) => reason === raw.reason),
+        keepTabs: raw.keep_tabs === true,
+      };
     case "reclaim_verify":
       return { type: "reclaim_verify", proof: proof(raw) };
     case "cdp_command": {
