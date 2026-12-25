@@ -102,7 +102,8 @@ pub struct OpenedSession {
 /// Scoped handle passed to [`with_session`] closures.
 ///
 /// Derefs to [`OpenedSession`] and automatically closes the session (`keep_tabs = false`)
-/// when the closure returns or errors unless [`ScopedSession::keep_tabs`] is called.
+/// when the closure returns, errors, panics, or is cancelled unless [`ScopedSession::keep_tabs`]
+/// is called.
 #[derive(Debug, Clone)]
 pub struct ScopedSession {
     opened: OpenedSession,
@@ -177,9 +178,46 @@ pub enum ScopedSessionError<E> {
     Close(ClientError),
 }
 
+struct SessionCloseGuard<C: OxiBrowserUse + Send + Sync + 'static> {
+    pending: Option<(C, TargetRef, String, String, Arc<AtomicBool>)>,
+}
+
+impl<C: OxiBrowserUse + Send + Sync + 'static> SessionCloseGuard<C> {
+    fn disarm(&mut self) {
+        let _ = self.pending.take();
+    }
+}
+
+impl<C: OxiBrowserUse + Send + Sync + 'static> Drop for SessionCloseGuard<C> {
+    fn drop(&mut self) {
+        let Some((client, target, session_id, recovery_digest, keep_flag)) = self.pending.take()
+        else {
+            return;
+        };
+        let keep_tabs = keep_flag.load(Ordering::Acquire);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = client
+                    .close_session(target, session_id, recovery_digest, keep_tabs)
+                    .await;
+            });
+        }
+    }
+}
+
 /// Open an isolated agent session, pass a [`ScopedSession`] (dereferencing to [`OpenedSession`])
 /// to `task`, and automatically close the session (`keep_tabs = false` unless
 /// [`ScopedSession::keep_tabs`] was invoked) on both `Ok` and `Err` outcomes.
+///
+/// # Cancellation and Panic Safety
+///
+/// Immediately after [`OxiBrowserUse::open_session`] succeeds, an internal RAII drop guard is
+/// armed for the opened session. On normal completion (`Ok` or `Err`), the guard is disarmed and
+/// [`OxiBrowserUse::close_session`] is awaited inline so the caller receives the verified
+/// [`CleanupReport`] or [`ScopedSessionError`]. If the returned future is dropped/cancelled
+/// (for example via `tokio::time::timeout` or `tokio::select!`) or `task` panics while armed,
+/// dropping the guard spawns an immediate background [`OxiBrowserUse::close_session`] call on
+/// the active Tokio runtime handle (honoring [`ScopedSession::keep_tabs`] if already set).
 pub async fn with_session<C, T, E, F, Fut>(
     client: &C,
     target: TargetRef,
@@ -188,7 +226,7 @@ pub async fn with_session<C, T, E, F, Fut>(
     task: F,
 ) -> Result<ScopedSessionOutcome<T>, ScopedSessionError<E>>
 where
-    C: OxiBrowserUse + ?Sized,
+    C: OxiBrowserUse + Clone + Send + Sync + 'static,
     F: FnOnce(ScopedSession) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
@@ -197,11 +235,21 @@ where
         .await
         .map_err(ScopedSessionError::Open)?;
     let keep_flag = Arc::new(AtomicBool::new(false));
+    let mut guard = SessionCloseGuard {
+        pending: Some((
+            client.clone(),
+            target.clone(),
+            opened.session_id.clone(),
+            opened.recovery_digest.clone(),
+            Arc::clone(&keep_flag),
+        )),
+    };
     let handle = ScopedSession {
         opened: opened.clone(),
         keep_tabs: Arc::clone(&keep_flag),
     };
     let task_result = task(handle).await;
+    guard.disarm();
     let keep_tabs = keep_flag.load(Ordering::Acquire);
     let close_result = client
         .close_session(target, opened.session_id, opened.recovery_digest, keep_tabs)
@@ -1589,6 +1637,7 @@ mod tests {
         closed: Vec<(String, String, bool)>,
         fail_open: bool,
         fail_close: bool,
+        closed_notify: Arc<tokio::sync::Notify>,
     }
 
     #[derive(Clone, Default)]
@@ -1638,11 +1687,15 @@ mod tests {
             keep_tabs: bool,
         ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
             Box::pin(async move {
-                let mut state = self.0.lock().expect("lock");
-                state
-                    .closed
-                    .push((session_id.clone(), recovery_digest, keep_tabs));
-                if state.fail_close {
+                let (fail_close, notify) = {
+                    let mut state = self.0.lock().expect("lock");
+                    state
+                        .closed
+                        .push((session_id.clone(), recovery_digest, keep_tabs));
+                    (state.fail_close, Arc::clone(&state.closed_notify))
+                };
+                notify.notify_one();
+                if fail_close {
                     return Err(ClientError::Refused(Refusal::CleanupUnconfirmed {
                         surviving_tabs: 1,
                     }));
@@ -1808,5 +1861,166 @@ mod tests {
         .expect_err("open fail");
         assert!(matches!(open_err, ScopedSessionError::Open(_)));
         assert!(client.0.lock().expect("lock").closed.is_empty());
+    }
+
+    async fn wait_for_scoped_close(client: &ScopedMockClient) {
+        let notify = Arc::clone(&client.0.lock().expect("lock").closed_notify);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let notified = notify.notified();
+                if !client.0.lock().expect("lock").closed.is_empty() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("background close_session should run promptly");
+    }
+
+    #[tokio::test]
+    async fn with_session_timeout_cancellation_closes_session_in_background() {
+        let target = TargetRef {
+            device: "local".to_owned(),
+            browser: BrowserChannel::ChromeBeta,
+            profile: "Default".to_owned(),
+        };
+        let caller = TaskIdentity {
+            caller_device: "local".to_owned(),
+            agent_id: "sdk".to_owned(),
+            task_id: "t-timeout".to_owned(),
+            scoped_ci_task: false,
+        };
+        let client = ScopedMockClient::default();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            with_session(
+                &client,
+                target,
+                caller,
+                "timeout-cancel",
+                |_session| async { std::future::pending::<Result<(), &'static str>>().await },
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        wait_for_scoped_close(&client).await;
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_session_select_cancellation_honors_keep_tabs_in_background() {
+        let target = TargetRef {
+            device: "local".to_owned(),
+            browser: BrowserChannel::ChromeBeta,
+            profile: "Default".to_owned(),
+        };
+        let caller = TaskIdentity {
+            caller_device: "local".to_owned(),
+            agent_id: "sdk".to_owned(),
+            task_id: "t-select".to_owned(),
+            scoped_ci_task: false,
+        };
+        let client = ScopedMockClient::default();
+        let keep_marked = Arc::new(tokio::sync::Notify::new());
+        let keep_marked_task = Arc::clone(&keep_marked);
+
+        let mut cancelled_by_select = false;
+        tokio::select! {
+            _ = with_session(
+                &client,
+                target,
+                caller,
+                "select-cancel-keep-tabs",
+                |session| async move {
+                    session.keep_tabs();
+                    keep_marked_task.notify_one();
+                    std::future::pending::<Result<(), &'static str>>().await
+                },
+            ) => {}
+            () = keep_marked.notified() => {
+                cancelled_by_select = true;
+            }
+        }
+        assert!(cancelled_by_select);
+
+        wait_for_scoped_close(&client).await;
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_session_panic_unwind_closes_session_in_background() {
+        let target = TargetRef {
+            device: "local".to_owned(),
+            browser: BrowserChannel::ChromeBeta,
+            profile: "Default".to_owned(),
+        };
+        let caller = TaskIdentity {
+            caller_device: "local".to_owned(),
+            agent_id: "sdk".to_owned(),
+            task_id: "t-panic".to_owned(),
+            scoped_ci_task: false,
+        };
+
+        // 1. Panic inside the awaited task future unwinds and triggers the Drop guard.
+        let client = ScopedMockClient::default();
+        let task_client = client.clone();
+        let task_target = target.clone();
+        let task_caller = caller.clone();
+        let join_err = tokio::spawn(async move {
+            let _res: Result<ScopedSessionOutcome<()>, ScopedSessionError<&'static str>> =
+                with_session(
+                    &task_client,
+                    task_target,
+                    task_caller,
+                    "async-panic",
+                    |_session| async {
+                        panic!("simulated async task panic");
+                    },
+                )
+                .await;
+        })
+        .await
+        .expect_err("spawned task must fail on panic");
+        assert!(join_err.is_panic());
+
+        wait_for_scoped_close(&client).await;
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+        );
+
+        // 2. Synchronous panic inside the closure before returning a future also triggers Drop.
+        let sync_client = ScopedMockClient::default();
+        let sync_task_client = sync_client.clone();
+        let sync_join_err = tokio::spawn(async move {
+            let _res: Result<ScopedSessionOutcome<()>, ScopedSessionError<&'static str>> =
+                with_session(
+                    &sync_task_client,
+                    target,
+                    caller,
+                    "sync-panic",
+                    |_session| -> std::future::Pending<Result<(), &'static str>> {
+                        panic!("simulated sync closure panic");
+                    },
+                )
+                .await;
+        })
+        .await
+        .expect_err("spawned task must fail on sync panic");
+        assert!(sync_join_err.is_panic());
+
+        wait_for_scoped_close(&sync_client).await;
+        assert_eq!(
+            sync_client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+        );
     }
 }

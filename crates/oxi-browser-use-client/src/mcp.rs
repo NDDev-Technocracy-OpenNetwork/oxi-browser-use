@@ -50,6 +50,9 @@ pub const TOOL_OWNER_TAB_AUDIT: &str = "owner_tab_audit";
 /// Default per-resource deadline enforced when closing sessions or detaching leases on MCP exit.
 pub const DEFAULT_MCP_DISCONNECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default deadline enforced when writing a JSON-RPC response line over MCP stdout.
+pub const DEFAULT_MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const MCP_DISCONNECT_DETACH_REASON: &str = "mcp_disconnected";
 const JSONRPC_VERSION: &str = "2.0";
 const ERR_PARSE: i64 = -32700;
@@ -69,6 +72,7 @@ pub struct McpServer<C> {
     allow_revoke: bool,
     allow_owner_tabs: bool,
     cleanup_timeout: Duration,
+    write_timeout: Duration,
     server_name: String,
     server_version: String,
 }
@@ -243,6 +247,7 @@ where
             allow_revoke: true,
             allow_owner_tabs: false,
             cleanup_timeout: DEFAULT_MCP_DISCONNECT_CLEANUP_TIMEOUT,
+            write_timeout: DEFAULT_MCP_WRITE_TIMEOUT,
             server_name: "oxi-browser-use".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -252,6 +257,13 @@ where
     #[must_use]
     pub const fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
         self.cleanup_timeout = timeout;
+        self
+    }
+
+    /// Override the per-response write timeout enforced when writing JSON-RPC frames over MCP stdout.
+    #[must_use]
+    pub const fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout;
         self
     }
 
@@ -315,9 +327,9 @@ where
 
     /// Serve bounded newline-delimited JSON-RPC 2.0 MCP messages over arbitrary async streams.
     ///
-    /// Before returning on EOF, framing error, or I/O error, any still-open owned sessions
-    /// opened on this connection are closed (`keep_tabs = false`) and any still-active borrowed
-    /// owner-tab leases are strictly detached (`reason = "mcp_disconnected"`).
+    /// Before returning on EOF, framing error, write timeout, or I/O error, any still-open owned
+    /// sessions opened on this connection are closed (`keep_tabs = false`) and any still-active
+    /// borrowed owner-tab leases are strictly detached (`reason = "mcp_disconnected"`).
     pub async fn serve_io<R, W>(&self, reader: R, writer: W) -> Result<(), ClientError>
     where
         R: AsyncBufRead + Unpin,
@@ -339,6 +351,8 @@ where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        let write_timeout = self.write_timeout.max(Duration::from_millis(1));
+        let write_timeout_ms = u32::try_from(write_timeout.as_millis()).unwrap_or(u32::MAX);
         loop {
             match read_bounded_line(&mut reader, CONTROL_REQUEST_LIMIT).await {
                 Ok(None) => return Ok(()),
@@ -350,7 +364,16 @@ where
                     if let Some(response) =
                         self.handle_json_line_tracked(trimmed, Some(tracker)).await
                     {
-                        write_json_line(&mut writer, &response, CONTROL_PAYLOAD_LIMIT).await?;
+                        tokio::time::timeout(
+                            write_timeout,
+                            write_json_line(&mut writer, &response, CONTROL_PAYLOAD_LIMIT),
+                        )
+                        .await
+                        .map_err(|_| {
+                            ClientError::Transport(TransportError::Timeout {
+                                timeout_ms: write_timeout_ms,
+                            })
+                        })??;
                     }
                 }
                 Err(TransportError::FrameTooLarge { actual, limit }) => {
@@ -359,7 +382,11 @@ where
                         ERR_INVALID_REQUEST,
                         &format!("JSON-RPC frame length {actual} exceeds limit {limit}"),
                     );
-                    let _ = write_json_line(&mut writer, &err_resp, CONTROL_PAYLOAD_LIMIT).await;
+                    let _ = tokio::time::timeout(
+                        write_timeout,
+                        write_json_line(&mut writer, &err_resp, CONTROL_PAYLOAD_LIMIT),
+                    )
+                    .await;
                     return Err(ClientError::Transport(TransportError::FrameTooLarge {
                         actual,
                         limit,
@@ -1735,5 +1762,202 @@ mod tests {
             .await
             .expect("EOF returns promptly despite hung cleanup");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn mcp_serve_io_write_timeout_on_stalled_stdout_triggers_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let client = RecordingClient::default();
+        let caller = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "mcp-agent".to_owned(),
+            task_id: "mcp-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(client.clone())
+            .with_enforced_caller(caller.clone())
+            .with_allow_owner_tabs(true)
+            .with_write_timeout(Duration::from_millis(50));
+
+        let (mut client_in, server_in) = duplex(4096);
+        let (server_out, client_out) = duplex(64);
+        let mut client_out = BufReader::new(client_out);
+
+        let server_task =
+            tokio::spawn(
+                async move { server.serve_io(BufReader::new(server_in), server_out).await },
+            );
+
+        // 1. Open an owned session and drain its response so it is tracked before stdout stalls.
+        let open_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"backpressured"}}}"#;
+        client_in
+            .write_all(format!("{open_line}\n").as_bytes())
+            .await
+            .expect("write session_new");
+        client_in.flush().await.expect("flush session_new");
+
+        let mut first_resp = String::new();
+        client_out
+            .read_line(&mut first_resp)
+            .await
+            .expect("read first response");
+        let parsed_first: Value =
+            serde_json::from_str(first_resp.trim()).expect("parse first response");
+        assert_eq!(parsed_first["id"], 1);
+        assert_eq!(parsed_first["result"]["isError"], false);
+        assert_eq!(
+            parsed_first["result"]["structuredContent"]["session_id"],
+            "sess-1"
+        );
+
+        // 2. Attach a borrowed owner tab while STOPPING stdout reads (keeping stdout open so the
+        //    64-byte duplex buffer backpressures write_json_line instead of returning BrokenPipe).
+        let attach_line = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owner_tab_attach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"allowed_origin":"https://app.example","purpose":"stalled-stdout"}}}"#;
+        let started = std::time::Instant::now();
+        client_in
+            .write_all(format!("{attach_line}\n").as_bytes())
+            .await
+            .expect("write owner_tab_attach");
+        client_in.flush().await.expect("flush owner_tab_attach");
+
+        let err = server_task
+            .await
+            .expect("server task join")
+            .expect_err("stalled stdout must time out");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            err,
+            ClientError::Transport(TransportError::Timeout { timeout_ms: 50 })
+        ));
+
+        {
+            let st = client.state.lock().expect("lock");
+            assert_eq!(st.closed, vec![("sess-1".to_owned(), false)]);
+            assert_eq!(
+                st.detached,
+                vec![("lease-2".to_owned(), "mcp_disconnected".to_owned())]
+            );
+        }
+        drop(client_in);
+        drop(client_out);
+
+        // 3. Oversized frame error response on a stalled 64-byte stdout also times out promptly
+        //    and still runs cleanup_tracked for previously opened sessions.
+        let client_frame = RecordingClient::default();
+        let server_frame = McpServer::new(client_frame.clone())
+            .with_enforced_caller(caller)
+            .with_write_timeout(Duration::from_millis(50));
+
+        let (mut frame_in, frame_server_in) = duplex(CONTROL_REQUEST_LIMIT + 1024);
+        let (frame_server_out, frame_client_out) = duplex(64);
+        let mut frame_client_out = BufReader::new(frame_client_out);
+
+        let frame_task = tokio::spawn(async move {
+            server_frame
+                .serve_io(BufReader::new(frame_server_in), frame_server_out)
+                .await
+        });
+
+        frame_in
+            .write_all(format!("{open_line}\n").as_bytes())
+            .await
+            .expect("write session_new");
+        frame_in.flush().await.expect("flush session_new");
+        let mut open_resp = String::new();
+        frame_client_out
+            .read_line(&mut open_resp)
+            .await
+            .expect("read open response");
+
+        let mut oversized = vec![b'x'; CONTROL_REQUEST_LIMIT + 16];
+        oversized.push(b'\n');
+        let started_frame = std::time::Instant::now();
+        frame_in
+            .write_all(&oversized)
+            .await
+            .expect("write oversized line");
+        frame_in.flush().await.expect("flush oversized line");
+
+        let frame_err = frame_task
+            .await
+            .expect("frame task join")
+            .expect_err("oversized frame must error");
+        assert!(started_frame.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            frame_err,
+            ClientError::Transport(TransportError::FrameTooLarge { .. })
+        ));
+        assert_eq!(
+            client_frame.state.lock().expect("lock").closed,
+            vec![("sess-1".to_owned(), false)]
+        );
+        // Ensure unread pipe handle remained alive throughout the timeout check.
+        let mut unread = [0u8; 1];
+        let n = frame_client_out
+            .read(&mut unread)
+            .await
+            .expect("read buffered bytes");
+        assert_eq!(n, 1);
+        drop(frame_in);
+    }
+
+    #[tokio::test]
+    async fn mcp_serve_io_piped_oneshot_eof_preserves_response_and_cleans_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let client = RecordingClient::default();
+        let caller = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "mcp-agent".to_owned(),
+            task_id: "mcp-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(client.clone())
+            .with_enforced_caller(caller)
+            .with_write_timeout(Duration::from_secs(2));
+
+        let (mut client_in, server_in) = duplex(4096);
+        let (server_out, mut client_out) = duplex(64);
+
+        // Simulate piped one-shot CLI: write request and immediately reach stdin EOF before
+        // stdout is drained.
+        let open_line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"oneshot"}}}"#;
+        client_in
+            .write_all(format!("{open_line}\n").as_bytes())
+            .await
+            .expect("write oneshot request");
+        client_in.flush().await.expect("flush oneshot request");
+        drop(client_in);
+
+        let reader_fut = async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut raw = Vec::new();
+            client_out
+                .read_to_end(&mut raw)
+                .await
+                .expect("drain oneshot stdout");
+            raw
+        };
+
+        let (serve_res, stdout_bytes) = tokio::join!(
+            server.serve_io(BufReader::new(server_in), server_out),
+            reader_fut
+        );
+        serve_res.expect("piped oneshot serve_io must succeed");
+
+        let stdout_str = String::from_utf8(stdout_bytes).expect("utf-8 stdout");
+        let lines: Vec<&str> = stdout_str.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let resp: Value = serde_json::from_str(lines[0]).expect("parse oneshot response");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(resp["result"]["structuredContent"]["session_id"], "sess-1");
+
+        assert_eq!(
+            client.state.lock().expect("lock").closed,
+            vec![("sess-1".to_owned(), false)]
+        );
     }
 }
