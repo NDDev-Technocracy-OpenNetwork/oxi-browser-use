@@ -36,6 +36,7 @@ STATE_DIR=""
 CHANNELS=()
 PROTECTED_DOMAINS=()
 RETIRE_EXTENSION_IDS=()
+POLICY_ONLY_FLAGS=()
 
 usage() {
   printf '%s\n' \
@@ -57,7 +58,10 @@ usage() {
     "                                    (default: ${DEFAULT_EXTENSION_ID}; override for unpacked dev builds)" \
     "  --binary <path>                   Source oxi-browser-use binary to install atomically" \
     "  --install-bin <path>              Target binary path recorded in Native Messaging manifest" \
-    "  --install-policy                  Install Linux managed policy JSON (0755/0644)" \
+    "  --install-policy                  Install Linux managed policy JSON (0755/0644); required by" \
+    "                                    --update-url, --enabled, --telemetry-mode, --enterprise-consent," \
+    "                                    --consent-revision, --protected-domain," \
+    "                                    --allow-task-scoped-owner-tabs, and --retire-extension-id" \
     "  --update-url <https-url>          HTTPS Omaha v2 update.xml URL for ExtensionSettings" \
     "  --enabled <true|false>            Managed policy enabled flag (default: true)" \
     "  --telemetry-mode <mode>           Managed telemetryMode: off|standard|full (default: standard)" \
@@ -131,6 +135,32 @@ add_retire_extension_id() {
     done
   fi
   RETIRE_EXTENSION_IDS+=("$ext_id")
+}
+
+record_policy_only_flag() {
+  local flag="$1"
+  local existing
+  if [[ "${#POLICY_ONLY_FLAGS[@]}" -gt 0 ]]; then
+    for existing in "${POLICY_ONLY_FLAGS[@]}"; do
+      if [[ "$existing" == "$flag" ]]; then
+        return 0
+      fi
+    done
+  fi
+  POLICY_ONLY_FLAGS+=("$flag")
+}
+
+format_policy_only_flags() {
+  local joined=""
+  local flag
+  for flag in "${POLICY_ONLY_FLAGS[@]}"; do
+    if [[ -n "$joined" ]]; then
+      joined="${joined}, ${flag}"
+    else
+      joined="$flag"
+    fi
+  done
+  printf '%s' "$joined"
 }
 
 validate_bool() {
@@ -462,48 +492,56 @@ while [[ $# -gt 0 ]]; do
       ;;
     --update-url)
       require_value "$@"
+      record_policy_only_flag "$1"
       UPDATE_URL="$2"
       shift 2
       ;;
     --enabled)
       require_value "$@"
       validate_bool "--enabled" "$2"
+      record_policy_only_flag "$1"
       POLICY_ENABLED="$2"
       shift 2
       ;;
     --telemetry-mode)
       require_value "$@"
       validate_telemetry_mode "$2"
+      record_policy_only_flag "$1"
       TELEMETRY_MODE="$2"
       shift 2
       ;;
     --enterprise-consent)
       require_value "$@"
       validate_bool "--enterprise-consent" "$2"
+      record_policy_only_flag "$1"
       ENTERPRISE_CONSENT="$2"
       shift 2
       ;;
     --consent-revision)
       require_value "$@"
       validate_positive_int "--consent-revision" "$2"
+      record_policy_only_flag "$1"
       CONSENT_REVISION="$2"
       shift 2
       ;;
     --protected-domain)
       require_value "$@"
       validate_domain "$2"
+      record_policy_only_flag "$1"
       PROTECTED_DOMAINS+=("$2")
       shift 2
       ;;
     --allow-task-scoped-owner-tabs)
       require_value "$@"
       validate_bool "--allow-task-scoped-owner-tabs" "$2"
+      record_policy_only_flag "$1"
       ALLOW_TASK_SCOPED_OWNER_TABS="$2"
       shift 2
       ;;
     --retire-extension-id)
       require_value "$@"
       add_retire_extension_id "$2"
+      record_policy_only_flag "$1"
       shift 2
       ;;
     --state-dir)
@@ -579,6 +617,23 @@ fi
 
 if [[ "$INSTALL_POLICY" == "true" && "$PLATFORM" == "macos" ]]; then
   die "local managed plist policies are intentionally disabled on macOS to prevent conflicts with Chrome Enterprise Core; follow deploy/policies/macos/chrome-enterprise-core.md"
+fi
+
+if [[ "$INSTALL_POLICY" != "true" && "${#POLICY_ONLY_FLAGS[@]}" -gt 0 ]]; then
+  policy_flags_list="$(format_policy_only_flags)"
+  if [[ "${#POLICY_ONLY_FLAGS[@]}" -eq 1 ]]; then
+    policy_flag_noun="option"
+    policy_flag_verb="requires"
+    policy_flag_ref="this flag"
+  else
+    policy_flag_noun="options"
+    policy_flag_verb="require"
+    policy_flag_ref="these flags"
+  fi
+  if [[ "$PLATFORM" == "macos" ]]; then
+    die "managed policy ${policy_flag_noun} ${policy_flags_list} ${policy_flag_verb} --install-policy, and local managed plist policies are intentionally disabled on macOS to prevent conflicts with Chrome Enterprise Core; follow deploy/policies/macos/chrome-enterprise-core.md"
+  fi
+  die "managed policy ${policy_flag_noun} ${policy_flags_list} ${policy_flag_verb} --install-policy (pass --install-policy to write Linux managed policy JSON, or remove ${policy_flag_ref})"
 fi
 
 # 1. Install host binary atomically (preserving previous binary for 1-command rollback)
