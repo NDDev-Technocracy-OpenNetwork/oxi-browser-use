@@ -24,6 +24,7 @@ check: check-hygiene
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo clippy --workspace --lib --bins --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+    cargo run --locked -p oxi-browser-use-tools -- ts-bindings --check
     @if command -v cargo-deny >/dev/null 2>&1; then cargo deny check licenses sources bans; fi
     bun run check
 
@@ -36,6 +37,12 @@ test:
 [positional-arguments]
 test-one package test_name *args:
     cargo test -p {{ package }} --test {{ test_name }} --locked -- "$@"
+
+# Drive the real daemon, extension, and executor in a sandboxed Chrome with a temporary profile
+e2e:
+    cargo build --locked --bin oxi-browser-use
+    bun run build
+    OXI_E2E=1 xvfb-run -a -s "-screen 0 1600x1200x24" bun test packages/executor/src/e2e_integrated.test.ts
 
 # Build release CLI/host binary and MV3 extension bundle
 build:

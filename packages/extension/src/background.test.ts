@@ -115,6 +115,18 @@ describe("connection", () => {
     expect(controller.enabled).toBe(true);
   });
 
+  test("keeps one identity when the first connection attempts overlap", async () => {
+    const { chrome } = await start({ consent: false });
+    chrome.local.data = { ownerSettings: { acceptedConsent: 1 } };
+    // Chrome reports the saved consent twice: to the popup request and as a storage event.
+    chrome.events.storageChanged.emit({ ownerSettings: {} }, "local");
+    chrome.events.storageChanged.emit({ ownerSettings: {} }, "local");
+    await settle();
+    const [hello] = chrome.port.ofType("hello");
+    expect(hello?.install_id).toBeString();
+    expect(chrome.local.data.installId).toBe(hello?.install_id);
+  });
+
   test("refuses another protocol version and a host that is switched off", async () => {
     const wrong = await start({ ack: { ...ACK, protocol_version: 2 } });
     expect(wrong.controller.enabled).toBe(false);

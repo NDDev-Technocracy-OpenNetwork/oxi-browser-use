@@ -5,22 +5,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 use oxi_browser_use::admission::ExtensionId;
 use oxi_browser_use::config::{HostConfig, LOCAL_DEVICE};
-use oxi_browser_use::control::{CONTROL_TIMEOUT, host_request, reclaim, request};
+use oxi_browser_use::control::{CONTROL_TIMEOUT, host_request, reclaim};
 use oxi_browser_use::daemon::{Daemon, DaemonExit, DaemonOptions};
 use oxi_browser_use::doctor::run_doctor;
 use oxi_browser_use::error::{HostError, refusal_code};
 use oxi_browser_use::install::{Platform, install, manifest_path, replace_binary, rollback_binary};
 use oxi_browser_use::native_bridge::{self, DaemonStart, is_browser_invocation};
-use oxi_browser_use::paths::{HostPaths, home_dir};
+use oxi_browser_use::paths::{HostPaths, ensure_private_dir, home_dir};
+use oxi_browser_use::route::{Route, answer_stdio, load_fleet, serve_router};
 use oxi_browser_use::wire::{HandoffKind, HostReply, HostRequest};
+use oxi_browser_use_client::mcp::McpServer;
 use oxi_browser_use_contract::{
     BrowserChannel, PROTOCOL_VERSION, Reply, Request, TargetRef, TaskIdentity,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::io::BufReader;
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Shown instead of the reply itself, which may carry an ownership proof.
@@ -37,8 +41,65 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    #[command(flatten)]
+    route: RouteArgs,
+
+    /// May be omitted only with `--local`.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+}
+
+#[derive(Debug, Default, clap::Args)]
+struct RouteArgs {
+    /// Use the daemon of this machine. Without a command, answer one JSON request line from stdin
+    /// on stdout, which is how another device calls this one over SSH.
+    #[arg(long, global = true)]
+    local: bool,
+    /// Private (0600) TOML file with `[fleet]` devices and the `[caller_policy]`. The `device` in
+    /// the `config.toml` of each machine must equal its `device_id` here.
+    #[arg(long, global = true, value_name = "PATH")]
+    fleet: Option<PathBuf>,
+    /// Absolute path of the control socket of a daemon or router; for `router`, the one to serve.
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+}
+
+impl RouteArgs {
+    /// Reject flags that the command would silently ignore.
+    fn check(&self, command: &Command) -> Result<(), HostError> {
+        let conflict = |text: &str| Err(HostError::Invalid(text.to_owned()));
+        match command {
+            Command::Router if self.local => conflict("--local cannot be used with `router`"),
+            Command::Router => Ok(()),
+            Command::Mcp
+            | Command::Status { .. }
+            | Command::Targets { .. }
+            | Command::Session { .. }
+            | Command::Revoke { .. } => {
+                if self.fleet.is_some() && (self.local || self.socket.is_some()) {
+                    conflict("--fleet cannot be combined with --local or --socket")
+                } else {
+                    Ok(())
+                }
+            }
+            _ if self.local || self.fleet.is_some() || self.socket.is_some() => {
+                conflict("this command takes no --local, --fleet, or --socket")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn control_socket(&self, paths: &HostPaths) -> PathBuf {
+        self.socket.clone().unwrap_or_else(|| paths.daemon_socket())
+    }
+
+    /// Resolve the destination. A named device keeps every other one of a fleet uncontacted.
+    fn open(&self, paths: &HostPaths, device: Option<&str>) -> Result<Route, HostError> {
+        match &self.fleet {
+            Some(fleet) => Route::fleet(load_fleet(fleet)?, device),
+            None => Ok(Route::Socket(self.control_socket(paths))),
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -50,8 +111,17 @@ enum Command {
         /// Caller origin, `chrome-extension://<id>/`.
         origin: String,
     },
+    /// Serve the devices of a fleet on a private Unix socket.
+    ///
+    /// Reads `fleet.toml` in the configuration directory unless `--fleet` names another file.
+    Router,
+    /// Serve the Model Context Protocol on stdin and stdout, without any network port.
+    Mcp,
     /// Show daemon health and connected profiles.
-    Status,
+    Status {
+        #[command(flatten)]
+        device: DeviceArgs,
+    },
     /// Inspect browser targets.
     Targets {
         #[command(subcommand)]
@@ -103,7 +173,17 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum TargetsCommand {
     /// List known browser profiles.
-    List,
+    List {
+        #[command(flatten)]
+        device: DeviceArgs,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct DeviceArgs {
+    /// Show only this device.
+    #[arg(long)]
+    device: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -155,15 +235,17 @@ struct TargetArgs {
     /// Profile key, or `profile#install_id` when several installations share it.
     #[arg(long)]
     profile: String,
-    /// Device identifier.
-    #[arg(long, default_value = LOCAL_DEVICE)]
-    device: String,
+    /// Device identifier; this machine when omitted.
+    #[arg(long)]
+    device: Option<String>,
 }
 
 impl TargetArgs {
-    fn into_target(self) -> TargetRef {
+    fn into_target(self, route: &Route) -> TargetRef {
         TargetRef {
-            device: self.device,
+            device: self
+                .device
+                .unwrap_or_else(|| route.local_device().to_owned()),
             browser: self.browser,
             profile: self.profile,
         }
@@ -198,13 +280,21 @@ fn main() -> ExitCode {
     let origin = std::env::args()
         .nth(1)
         .filter(|arg| is_browser_invocation(arg));
-    let (json, command) = match origin {
-        Some(origin) => (false, Command::NativeBridge { origin }),
-        None => {
-            let cli = Cli::parse();
-            (cli.json, cli.command)
-        }
+    let cli = match origin {
+        Some(origin) => Cli {
+            json: false,
+            route: RouteArgs::default(),
+            command: Some(Command::NativeBridge { origin }),
+        },
+        None => Cli::parse(),
     };
+    if cli.command.is_none() && !cli.route.local {
+        Cli::command()
+            .error(ErrorKind::MissingSubcommand, "a command is required")
+            .exit();
+    }
+    // Without a command stdout carries exactly one contract reply.
+    let json = cli.json && cli.command.is_some();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -215,7 +305,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(execute(command, json));
+    let result = runtime.block_on(execute(cli.command, &cli.route, json));
     // Blocking stdin reads of the bridge must not delay the exit.
     runtime.shutdown_background();
     match result {
@@ -255,7 +345,15 @@ fn report_error(err: &HostError, json: bool) {
     }
 }
 
-async fn execute(command: Command, json: bool) -> Result<Outcome, HostError> {
+async fn execute(
+    command: Option<Command>,
+    route: &RouteArgs,
+    json: bool,
+) -> Result<Outcome, HostError> {
+    let Some(command) = command else {
+        return serve_remote_caller(route).await;
+    };
+    route.check(&command)?;
     // Works without a home directory, so that updates can probe any binary.
     if matches!(command, Command::Version) {
         print_json(&json!({
@@ -280,26 +378,28 @@ async fn execute(command: Command, json: bool) -> Result<Outcome, HostError> {
             )
             .await?;
         }
-        Command::Status => show_targets(&socket, Request::Status { target: None }, json).await?,
+        Command::Router => run_router(&paths, route).await?,
+        Command::Mcp => run_mcp(&paths, route).await?,
+        Command::Status { device } => {
+            let query = Request::Status { target: None };
+            show_targets(&paths, route, device, query, json).await?;
+        }
         Command::Targets {
-            command: TargetsCommand::List,
-        } => show_targets(&socket, Request::ListTargets, json).await?,
-        Command::Session { command } => run_session(command, &socket, json).await?,
+            command: TargetsCommand::List { device },
+        } => show_targets(&paths, route, device, Request::ListTargets, json).await?,
+        Command::Session { command } => run_session(command, &paths, route, json).await?,
         Command::Revoke { target, reason } => {
+            let route = route.open(&paths, target.device.as_deref())?;
             let revoke = Request::Revoke {
-                target: target.into_target(),
+                target: target.into_target(&route),
                 reason,
             };
-            show(
-                &request(&socket, &revoke).await?,
-                json,
-                |reply| match reply {
-                    Reply::Revoked { drained_sessions } => {
-                        format!("revoked {drained_sessions} session(s)")
-                    }
-                    _ => UNEXPECTED_REPLY.to_owned(),
-                },
-            )?;
+            show(&route.request(revoke).await?, json, |reply| match reply {
+                Reply::Revoked { drained_sessions } => {
+                    format!("revoked {drained_sessions} session(s)")
+                }
+                _ => UNEXPECTED_REPLY.to_owned(),
+            })?;
         }
         Command::Install {
             browser,
@@ -343,28 +443,84 @@ async fn run_daemon(paths: HostPaths) -> Result<Outcome, HostError> {
     let binary = current_binary()?;
     let mut options = DaemonOptions::new(paths, config);
     options.binary = Some(binary.clone());
-    let signal_error = |source| HostError::Io {
-        context: "install signal handler".to_owned(),
-        source,
-    };
-    let mut terminate = signal(SignalKind::terminate()).map_err(signal_error)?;
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(signal_error)?;
-    let daemon = Daemon::bind(options)?;
-    let exit = daemon
-        .run(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
-        })
-        .await;
+    let stop = stop_signal()?;
+    let exit = Daemon::bind(options)?.run(stop).await;
     Ok(match exit {
         DaemonExit::Shutdown => Outcome::Done,
         DaemonExit::Restart => Outcome::Restart(binary),
     })
 }
 
-async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Result<(), HostError> {
+/// Install the handlers now and resolve on the first `SIGTERM` or `SIGINT`.
+fn stop_signal() -> Result<impl Future<Output = ()>, HostError> {
+    let signal_error = |source| HostError::Io {
+        context: "install signal handler".to_owned(),
+        source,
+    };
+    let mut terminate = signal(SignalKind::terminate()).map_err(signal_error)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(signal_error)?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+async fn run_router(paths: &HostPaths, route: &RouteArgs) -> Result<(), HostError> {
+    let fleet = route.fleet.clone().unwrap_or_else(|| paths.fleet_file());
+    let fleet = load_fleet(&fleet)?;
+    let config = HostConfig::load(&paths.config_file())?;
+    let socket = match &route.socket {
+        Some(socket) => socket.clone(),
+        None => {
+            ensure_private_dir(&paths.runtime_dir)?;
+            paths.router_socket()
+        }
+    };
+    let mode = config.settings.telemetry_mode;
+    serve_router(fleet, mode, &socket, stop_signal()?).await
+}
+
+async fn run_mcp(paths: &HostPaths, route: &RouteArgs) -> Result<(), HostError> {
+    let route = route.open(paths, None)?;
+    let caller = TaskIdentity {
+        caller_device: caller_device(paths, &route)?,
+        agent_id: "mcp".to_owned(),
+        task_id: "interactive".to_owned(),
+        scoped_ci_task: false,
+    };
+    let server = McpServer::new(route.client()?).with_default_caller(caller);
+    Ok(server.serve_stdio().await?)
+}
+
+async fn serve_remote_caller(route: &RouteArgs) -> Result<Outcome, HostError> {
+    if route.fleet.is_some() {
+        // Forwarding once more would hide which device finally acts.
+        return Err(HostError::Invalid(
+            "--fleet cannot be combined with --local".into(),
+        ));
+    }
+    let socket = route.control_socket(&HostPaths::from_env()?);
+    let stdin = BufReader::new(tokio::io::stdin());
+    answer_stdio(&socket, stdin, tokio::io::stdout()).await?;
+    Ok(Outcome::Done)
+}
+
+/// Name under which this machine asks for sessions.
+fn caller_device(paths: &HostPaths, route: &Route) -> Result<String, HostError> {
+    match route.local_device() {
+        LOCAL_DEVICE => Ok(HostConfig::load(&paths.config_file())?.device),
+        device => Ok(device.to_owned()),
+    }
+}
+
+async fn run_session(
+    command: SessionCommand,
+    paths: &HostPaths,
+    args: &RouteArgs,
+    json: bool,
+) -> Result<(), HostError> {
     match command {
         SessionCommand::New {
             target,
@@ -373,20 +529,23 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
             task_id,
             cdp,
         } => {
+            let route = args.open(paths, target.device.as_deref())?;
+            // Checked before anything opens: the CDP socket exists only beside the browser.
+            let cdp = cdp.then(|| route.socket()).transpose()?;
             let open = Request::OpenSession {
                 caller: TaskIdentity {
-                    caller_device: target.device.clone(),
+                    caller_device: caller_device(paths, &route)?,
                     agent_id,
                     task_id,
                     scoped_ci_task: false,
                 },
-                target: target.into_target(),
+                target: target.into_target(&route),
                 session_label: label,
             };
             let Reply::SessionOpened {
                 session_id,
                 recovery_digest,
-            } = request(socket, &open).await?
+            } = route.request(open).await?
             else {
                 return Err(HostError::Invalid(UNEXPECTED_REPLY.into()));
             };
@@ -394,7 +553,7 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
                 "session_id": session_id,
                 "recovery_digest": recovery_digest,
             });
-            if cdp {
+            if let Some(socket) = cdp {
                 let endpoint = HostRequest::CdpEndpoint {
                     session_id,
                     recovery_digest,
@@ -408,7 +567,9 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
             print_json(&opened)
         }
         SessionCommand::List => {
-            let reply = host_request(socket, &HostRequest::ListSessions, CONTROL_TIMEOUT).await?;
+            let route = args.open(paths, None)?;
+            let query = HostRequest::ListSessions;
+            let reply = host_request(route.socket()?, &query, CONTROL_TIMEOUT).await?;
             show(&reply, json, |reply| match reply {
                 HostReply::Sessions { sessions } if sessions.is_empty() => "no sessions".to_owned(),
                 HostReply::Sessions { sessions } => sessions
@@ -430,26 +591,29 @@ async fn run_session(command: SessionCommand, socket: &Path, json: bool) -> Resu
             })
         }
         SessionCommand::Ownership { session_id } => {
+            let route = args.open(paths, None)?;
             let ownership = HostRequest::SessionOwnership { session_id };
-            print_json(&host_request(socket, &ownership, CONTROL_TIMEOUT).await?)
+            print_json(&host_request(route.socket()?, &ownership, CONTROL_TIMEOUT).await?)
         }
         SessionCommand::Close { proof, keep_tabs } => {
+            let route = args.open(paths, proof.target.device.as_deref())?;
             let close = Request::CloseSession {
-                target: proof.target.into_target(),
+                target: proof.target.into_target(&route),
                 session_id: proof.session_id,
                 recovery_digest: proof.digest,
                 keep_tabs,
             };
-            show(&request(socket, &close).await?, json, describe_closed)
+            show(&route.request(close).await?, json, describe_closed)
         }
         SessionCommand::Reclaim { proof } => {
+            let route = args.open(paths, None)?;
             let reclaim_request = HostRequest::ReclaimSession {
-                target: proof.target.into_target(),
+                target: proof.target.into_target(&route),
                 session_id: proof.session_id,
                 recovery_digest: proof.digest,
             };
             show(
-                &reclaim(socket, &reclaim_request).await?,
+                &reclaim(route.socket()?, &reclaim_request).await?,
                 json,
                 describe_closed,
             )
@@ -522,8 +686,24 @@ async fn run_update(
     })
 }
 
-async fn show_targets(socket: &Path, query: Request, json: bool) -> Result<(), HostError> {
-    show(&request(socket, &query).await?, json, |reply| match reply {
+async fn show_targets(
+    paths: &HostPaths,
+    route: &RouteArgs,
+    DeviceArgs { device }: DeviceArgs,
+    query: Request,
+    json: bool,
+) -> Result<(), HostError> {
+    let route = route.open(paths, device.as_deref())?;
+    let mut reply = route.request(query).await?;
+    if let (Reply::Status { targets, .. }, Some(device)) = (&mut reply, &device)
+        && device != LOCAL_DEVICE
+    {
+        targets.retain(|status| status.target.device == *device);
+    }
+    show(&reply, json, |reply| match reply {
+        Reply::Status { targets, .. } if targets.is_empty() && device.is_some() => {
+            "no browser profile is known on this device".to_owned()
+        }
         Reply::Status { targets, .. } if targets.is_empty() => {
             "daemon is running, no browser profile is connected".to_owned()
         }

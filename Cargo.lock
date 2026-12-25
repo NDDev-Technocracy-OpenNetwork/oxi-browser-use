@@ -717,6 +717,7 @@ dependencies = [
  "futures-util",
  "getrandom",
  "hex",
+ "oxi-browser-use-client",
  "oxi-browser-use-contract",
  "oxi-browser-use-transport",
  "regex",
