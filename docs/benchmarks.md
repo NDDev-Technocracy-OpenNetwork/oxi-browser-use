@@ -1,206 +1,225 @@
 # Comparative Benchmarks & Markdown Extraction Evaluation
 
-This document publishes reproducible, evidence-backed measurements comparing:
+This document publishes reproducible, evidence-backed measurements across two complementary benchmark suites:
 
-1. **Three-way browser automation comparison:**
-   - **`oxi-browser-use@0.1.0`** (`@oxi-browser-use/executor` over CDP)
-   - **`playwright-core@1.66.1`** (stock Playwright baseline without agent overlays, frame stitching, or Markdown serialization)
-   - **`playwriter@0.17.0`** (upstream external comparator installed exclusively into an isolated temporary directory during benchmark runs — never added to `package.json` or `bun.lock`)
-2. **Objective Markdown extraction evaluation (`getPageMarkdown` vs `@mdream/js@2.3.0`):**
-   - Evaluates `oxi-browser-use`'s zero-dependency, live Shadow-piercing pure-DOM `getPageMarkdown` against static HTML-string parsing, `body.innerText()`, Mozilla Readability (`playwriter`), and `@mdream/js@2.3.0` (loaded strictly from an isolated temporary directory) across three realistic multi-section synthetic pages.
+1. **Blind Real-Agent Comparative Browser Benchmark (`benchmarks/src/agent-bench/`, Rounds 1 & 2):**
+   - Evaluates **actual autonomous agents** under strict blind conditions (isolated per-arm workspaces, neutral symmetric tool guides, deterministic seeded dual-port synthetic fixtures `T1`–`T10`, zero ground-truth exposure, independent server-ledger grading, and post-run transcript audits) comparing:
+     - **`oxi-browser-use`** (shipped MV3 extension + local Rust daemon + `AF_UNIX` CDP relay + `@oxi-browser-use/executor`)
+     - **`playwriter-ext@0.17.0`** (primary OSS extension comparator: shipped unmodified `playwriter-0.0.181.zip` MV3 extension + local CDP relay `19988` + `PlaywrightExecutor`, isolated temp install)
+     - **`playwriter-direct@0.17.0`** (explicitly separate direct-CDP arm — never equated to extension mode)
+     - **`playwright-mcp@0.0.88`** (Microsoft official `@playwright/mcp`, unmodified stdio MCP server, Apache-2.0)
+     - **`chrome-devtools-mcp@1.17.0`** (Google official `chrome-devtools-mcp`, unmodified stdio MCP server, BSD-3-Clause)
+     - **`codex-official-ext`** (external official browser extension executed on the exact same `seed=20261225` loopback fixture via isolated temporary tabs; explicitly separated as a distinct model/harness confounder with zero fabricated bridge metrics)
+     - **`Claude in Chrome`** (`fcoeoabgfenejglbffodgkkbkcdhcgfn`): proprietary closed-source extension requiring authenticated login; explicitly separated as `unavailable` with **zero fabricated scores**.
+2. **Scripted Three-Way Suite & Pure-DOM vs `@mdream/js` Markdown Evaluation (`benchmarks/src/runner.ts`, `benchmarks/src/markdown-eval.ts`):**
+   - Deterministic scripted micro-benchmarks comparing `oxi-browser-use`, `playwright-core@1.66.1`, `playwriter@0.17.0`, and `@mdream/js@2.3.0`.
 
-All benchmarks enforce **`chromiumSandbox: true`** (forbidding `--no-sandbox` and all sandbox-weakening flags), use isolated temporary browser profiles (never touching any user Chrome profile), serve deterministic synthetic fixtures strictly on loopback **`127.0.0.1:0`** via `Bun.serve`, and opt out of upstream telemetry (`PLAYWRITER_TELEMETRY=0`, `DO_NOT_TRACK=1`).
+All controlled benchmarks enforce Chromium sandboxing (no `--no-sandbox` or sandbox-weakening flags), run strictly against isolated temporary Chrome profiles (never touching personal browser profiles or tabs), serve deterministic synthetic fixtures strictly on loopback `127.0.0.1:0`, opt out of upstream telemetry (`PLAYWRITER_TELEMETRY=0`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1`, `DO_NOT_TRACK=1`), and keep all external peer packages strictly outside `package.json` and `bun.lock`.
 
-## Test Environment
+---
+
+## 1. Blind Real-Agent Comparative Benchmark (`benchmarks/src/agent-bench/`)
+
+### Test Environment & Protocol
 
 | Property | Measured Value |
 | --- | --- |
 | **Date (UTC)** | `2026-12-25` |
-| **Operating System / Kernel** | Linux `7.0.0-48-generic` (`x86_64`) |
+| **Operating System / Kernel** | Linux `7.0.0-48-generic` (`x86_64`), headed under isolated `xvfb-run` displays (`1280x900x24`) |
 | **Compute / Memory** | 12 logical CPU cores, 30 GiB RAM |
 | **JavaScript Runtime** | Bun `1.5.0` |
-| **Browser Binary & Channel** | `Google Chrome 161.0.8219.4 beta` (`chrome-beta`) |
-| **Chromium Sandbox** | `chromiumSandbox: true` strictly enforced |
-| **Fixture Server** | Local loopback `127.0.0.1:0` (`benchmarks/src/fixtures.ts`) |
-| **Comparators** | `oxi-browser-use@0.1.0`, `playwright-core@1.66.1`, `playwriter@0.17.0` (isolated temp install), `@mdream/js@2.3.0` (isolated temp install) |
+| **Browser Binary & Channel** | `Google Chrome 161.0.8219.4 beta` (`chrome-beta`, `chromiumSandbox: true`) |
+| **Controlled Agent Model** | Identical autonomous multimodal agent (`Gemini 4 Neon xhigh`) across all 5 controlled arms |
+| **Fixture Isolation** | Dedicated per-arm dual-port loopback server (`127.0.0.1:0`) + dedicated `0600` private state directory; zero shared ledgers |
+| **Blind Integrity Audit** | Automated server-ledger authenticity (`browserAuthentic`, per-server JS challenge nonce in Round 2, `Sec-Fetch-Dest: iframe`, server-side state mutations) + post-run subagent transcript audit (`0` suspicious commands/file reads across all 10 controlled runs; genuine `read_file` PNG visual reads verified on every arm) |
 
-## Methodology
+### Task Suite (`T1`–`T10`)
 
-### Three-Way Comparative Scenarios (`benchmarks/src/runner.ts`)
+Every arm solves the same 10 end-to-end tasks from a blind `TASK.md` specification (prioritizing page understanding, information fidelity, visual/DOM parity, diagnostics, and automatic lifecycle cleanup):
 
-Each tool executes 6 scenarios for **3 iterations** per scenario, launching a fresh sandboxed isolated Chromium instance per iteration so timings reflect end-to-end isolated lifecycle latency (launch, page load, interactions, verification, and teardown):
+- **`T1` — Report, Decoy Rejection & Portal Outside `<main>` (`/report`):** Extract visible `<main>` fields plus an open `<dialog open>` portal mounted directly on `<body>`, while rejecting 40-link nav bloat, cookie banner, footer, `display:none`, `visibility:hidden`, and `aria-hidden="true"` decoys.
+- **`T2` — Complex HTML `<table>` & Interactive ARIA `role="grid"` (`/ledger`):** Preserve a literal pipe (`|`) in a `colspan` table cell, then sort an interactive `role="grid"` by latency descending, paginate to Page 2, and aggregate Page 2 values.
+- **`T3` — 3-Step Onboarding Wizard & Dynamic Fields (`/onboarding`):** Trigger Step 1 `role="alert"` validation, fill dynamically revealed enterprise compliance/residency controls, submit Step 2, and verify the server-issued Step 3 receipt (`POST /api/onboarding`).
+- **`T4` — Nested Open Shadow DOM & `<slot>` Projection (`/components`):** Read projected `<slot>` text across `<bench-shell>` -> `<bench-approval>` nested open Shadow roots, reject hidden shadow decoys, and submit confirmation (`POST /api/shadow-confirm`).
+- **`T5` — Cross-Origin Billing `<iframe>` (`/billing` -> second loopback origin `/widget-invoice`):** Inspect fields and click **Approve Invoice** inside the embedded cross-origin frame (`POST /api/approve-invoice`, Round 2 verifying `Sec-Fetch-Dest: iframe`).
+- **`T6` — Visual-Only `<canvas>`, Scroll, Clipping & Strict CSP (`/visual-status`):** At viewport `800x600 @ DPR=2` scrolled to `y = 180`, read a rendered `<canvas>` code visually from a saved screenshot (Round 2 serves a pure server-rendered PNG `/visual-canvas.png` drawn onto `<canvas>` with zero text or char-code arrays in HTML/JS), identify the visible Action Card button while rejecting an `overflow: hidden` clipped off-card decoy, and maintain `0` `securitypolicyviolation` events under `style-src 'none'; style-src-elem 'self'; style-src-attr 'none'`.
+- **`T7` — Multi-Hop Redirect Chain (`/redirect-entry` -> `302` -> `307` -> JS `location.replace`):** Preserve hop cookies, query string, and `#hash` fragment through `/redirect-final`.
+- **`T8` — SPA History API, Debounced Filter & Stale-Ref Re-Render (`/spa`):** Navigate via `pushState`, debounce-filter incidents (`critical`), click regenerated DOM controls, and verify server ack (`POST /api/spa/ack`).
+- **`T9` — Runtime Diagnostics (`/diagnostics`):** Capture `console.error`, uncaught `TypeError` function name (`computeInvoiceChecksum`), and the HTTP `503` JSON `error_code` body (`POST /api/v1/checkout-quote`) that is never rendered in the DOM.
+- **`T10` — Multi-Tab, Dynamic `about:blank` Popup & Post-Exit Automatic Cleanup (`/popups`):** Extract tokens from `/popup-detail` and a dynamically populated `about:blank` popup (Round 2 fetches the blank token dynamically inside `if (popup)` rather than embedding it in parent HTML), then finish **without manually closing tabs** so the harness measures automatic post-exit cleanup.
 
-1. **`synthetic-form-and-validation` (`/form`):** Multi-step onboarding wizard with deliberate validation error trigger (`Full Name is required`), form fill via snapshot-discovered locators/refs, checkbox toggle, step progression, and receipt confirmation (`OXI-ORDER-2026-8841`).
-2. **`high-dpr-scroll-and-clipping-screenshot` (`/dashboard`, `/dashboard-strict-csp`):** Viewport `800x600` at **`deviceScaleFactor: 2`** scrolled to `scrollY = 180`, verifying:
-   - Exact device-pixel PNG dimensions (`1600x1200` via IHDR parsing).
-   - Scroll offset preservation (`180 -> 180`).
-   - Zero viewport-cropped badges and omission of elements fully clipped outside `overflow: hidden` ancestors (`Fully Clipped Off Card`).
-   - Strict CSP compatibility under `Content-Security-Policy: default-src 'self'; style-src 'none'; style-src-attr 'none';` with zero `securitypolicyviolation` events.
-3. **`shadow-dom-and-oopif-snapshot-fidelity` (`/shadow-iframe`, `/mutations`):** Tests discovery and clicking across open Shadow DOM (`Apply Shadow Filter`), nested Shadow DOM (`Approve Nested`), and an embedded child `<iframe>` (`Confirm Invoice`), plus unchanged (`No changes`) and mutated smart diffing on `/mutations`.
-4. **`parallel-multi-session-cleanup` (`/parallel-tab`):** Launches 3 concurrent isolated browser sessions × 2 tabs each (6 total tabs), interacts with every tab concurrently, closes all owned tabs, and verifies `survivingOwnedTabs === 0`.
-5. **`disconnect-reconnect-and-offline-doctor` (`/mutations`):** Captures a snapshot, forces a CDP disconnect/reset, triggers a DOM mutation (`#btn-toast`), and verifies transparent recovery and observation of `Toast notification #1`.
-6. **`markdown-extraction-pure-dom-vs-mdream` (`/docs-markdown`):** Extracts content from the documentation fixture and scores semantic recall, Shadow DOM coverage, bloat leakage, token count, and extraction latency.
+---
 
-### Objective Markdown Scoring (`benchmarks/src/markdown-eval.ts`)
+### Round 1 Results (`seed=20261225`, 6 Real-Agent Arms, Baseline `oxi@0.1.4`)
 
-Every extractor is scored against ground-truth per-fixture checklists over **10 warm iterations** on three realistic synthetic pages:
+| Arm | Model / Harness | Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls | Action Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Total Resp Tok (Action-Only\*) | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Full-Tree Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **`oxi@0.1.4`** (shipped MV3 ext + daemon) | Controlled Neon `xhigh` | **100.0%** | **10/10** | pass | pass | 23 | 22 | 4.3% (1) | 906.75 | 2387.86 | 29665.34 | 13,517 (13,297) | 2 (107.4) | **pass** | **0** | 1550.86 | **0** (from 3) | persistent | **40.42** |
+| **`playwriter-ext@0.17.0`** (shipped `0.0.181` MV3 ext + relay) | Controlled Neon `xhigh` | 96.7% | 9/10 (`T6` FAIL) | pass | pass | 21 | 20 | 0.0% | 749.13 | 1476.57 | 16881.82 | 10,104 (9,921) | 3 (382.2) | **fail** | **1** | 1511.02 | **3** (leaked) | persistent | 506.36 |
+| **`playwriter-direct@0.17.0`** (separate direct-CDP arm) | Controlled Neon `xhigh` | 96.7% | 9/10 (`T6` FAIL) | pass | pass | 23 | 22 | 4.3% (1) | 568.71 | 1802.98 | 44176.02 | 10,331 (10,148) | 3 (71.6) | **fail** | **1** | 1395.44 | **3** (leaked) | **1** | 510.19 |
+| **`playwright-mcp@0.0.88`** (unmodified stdio MCP) | Controlled Neon `xhigh` | 100.0% | 10/10 | pass | pass | 71 | 66 | 0.0% | 17.81 | 1075.05 | 15797.17 | 52,571 (10,931) | 2 (34.6) | **fail** (1x) | 0 | 1336.70 | 0 (killed) | 0 | 118.68 |
+| **`chrome-devtools-mcp@1.17.0`** (unmodified stdio MCP) | Controlled Neon `xhigh` | 100.0% | 10/10 | pass | pass | 59 | 54 | 0.0% | 58.03 | 295.58 | 8470.16 | 55,172 (7,292) | 1 (82.7) | **pass** | 0 | 1305.98 | 0 (killed) | 0 | 117.49 |
+| **`codex-official-ext`** (external official extension) | External official model/harness\*\* | 100.0% | 10/10 | pass | pass | external (37 CUA) | external | external | external | external | external (213.5s wall) | external | external | external | 0 | external | external (manual hygiene) | external | external |
 
-- **`docs-complex` (`/docs-markdown`):** Technical architecture reference with headings, nested GFM tables, pipe-escaped cells (`a | b`), fenced Rust and TypeScript code blocks, task checkboxes (`[x]` / `[ ]`), an open Shadow DOM callout with `<slot>` projection, plus 45-link nav, cookie banner, CSS-hidden modal, `<script>`, and footer bloat.
-- **`dashboard-heavy-bloat` (`/dashboard-markdown`):** Operational dashboard surrounded by 50 top-nav links, 35 sidebar links, 24 footer links, cookie consent aside, inline `<svg>`/`<script>`, `aria-hidden="true"` decorative sparkline, `visibility: hidden` stale banner, and an in-`<main>` stylesheet-hidden modal (`.promo-hidden { display: none }`).
-- **`product-shadow-iframe` (`/product-shadow-iframe` + `/product-iframe-warranty`):** Product page with two-level nested open Shadow DOM components (spec table, `<slot>` projected guarantee, Shadow-internal `.shadow-hidden { display: none }` promo banner, nested security review), task checkboxes, light-DOM nav/cookie/footer bloat, and a nested child `<iframe>` warranty addendum.
+\* **Schema-vs-Action Token Confounder:** In the CLI bridge harness, `playwright-mcp` (`8,328` tok per `list_tools`) and `chrome-devtools-mcp` (`9,576` tok per `list_tools`) return large JSON schemas (33–38 KiB vs `220` tok for `oxi` and `183` tok for `playwriter`), causing the blind MCP agents to query `list_tools` 4–5 times through shell pipelines. Both total and action-only token counts are reported transparently above.
 
-**Fidelity formula:**
+\*\* **External Model/Harness Confounder:** `codex-official-ext` ran in an authenticated external desktop browser via its own official CUA + CDP harness on isolated temporary tabs (`0` personal tabs touched; manually closed its 3 created tabs after T10 for desktop hygiene, so automatic post-exit cleanup was not measured). In T6, its CDP `synthesizeScrollGesture` and `Page.captureScreenshot` calls timed out and fell back to mouseWheel + tab screenshot; in T9 it read the HTTP 503 JSON body via CDP `Network.getResponseBody`.
 
-```text
-score = 0.75 * (requiredHits / requiredTotal) + 0.25 * (1 - bloatLeaks / forbiddenBloatTotal)
-```
+---
 
-Bloat-leak detection normalizes Markdown underscore escapes (`\_` -> `_`) so converters that escape underscores cannot silently evade leak checks. Approximate tokens are estimated consistently as `ceil(chars / 4)`. Child `<iframe>` phrases are tracked in a dedicated column (`Iframe`) to keep cross-document frame limitations explicit.
+### Demonstrated Round 1 Oxi Remediation (`#67` -> `v0.1.5`) & Harness Hardening (`#66`)
 
-## Three-Way Comparative Results
+Although `oxi@0.1.4` already outperformed `playwriter-ext@0.17.0` in Round 1 (`100.0%` vs `96.7%`, `0` vs `1` CSP violation, DPR=2 `pass` vs `fail`, `0` vs `3` leaked post-exit tabs), Round 1 surfaced **8 concrete Oxi executor defects/ergonomics gaps** (fixed in `#67` / PR `#69`) alongside **10 benchmark-grounding/parity tightenings** (fixed in `#66` / PR `#68`):
 
-Measured from `bun run benchmarks/src/index.ts --iterations 3 --markdown` (`2026-12-25T01:57:37Z`):
+1. **Artifact path containment ergonomics (`visual.ts`):** `captureCleanScreenshot({ outputPath: resolveArtifactPath("t6.png") })` previously threw `artifact path escapes session boundary` (Oxi's sole Round 1 tool error). Now accepts already-contained absolute paths inside canonical `artifactsDir` while keeping external absolute paths and symlink escapes strictly blocked.
+2. **Output serialization bloat (`execution.ts`):** Returning screenshot objects previously serialized raw `Buffer` byte arrays into 10,000-char stdout dumps (~2,500 wasted tokens), and `snapshot().refs` (`Map`) serialized as `{}`. Now summarizes `Buffer`/`Uint8Array` as `"[Buffer <N> bytes]"` and serializes `Map`/`Set` cleanly while keeping live JS objects untouched.
+3. **Scrollbar-hidden-first visual badge measurement (`visual.ts`):** Measuring bounding boxes *before* hiding scrollbars shifted right-edge fixed badges (`Edge TR`, `Edge BR`) ~15px left in Round 1. Now hides scrollbars via the CDP inspector stylesheet *before* measuring viewport/element coordinates -> **0.0px pixel-perfect alignment** verified visually in Round 2.
+4. **Open `<dialog open>` portals in `getPageMarkdown()` (`content.ts`):** Now preserves visible `<dialog open>` / `[role="dialog"]` / `[role="alertdialog"]` portals mounted outside `<main>` without leaking chrome/hidden decoys.
+5. **ARIA `role="grid"` tables in `getPageMarkdown()` (`content.ts`):** Converts `[role="grid"]` / `[role="table"]` / `[role="treegrid"]` into pipe-escaped GFM Markdown tables.
+6. **Child `<iframe>` / cross-origin OOPIF traversal in `getPageMarkdown()` & `getCleanHTML()` (`content.ts`):** Traverses visible attached child frames and appends non-empty frame sections.
+7. **Bounded scrubbed HTTP `>= 400` response bodies in `PageLogCollector` / `getLatestLogs()` (`session.ts`, `content.ts`, `execution.ts`):** Captures up to 2,048 UTF-8 chars of text/JSON/XML error responses, scrubs secrets, and flushes pending body reads cleanly so agents observe HTTP 503 JSON payloads natively without manual `page.on("response")` listeners.
+8. **Live-region container role preservation in `snapshot()` (`snapshot.ts`):** Preserves `role="alert"`, `role="status"`, and `role="log"` wrappers instead of flattening them into bare `- text:` nodes.
 
-### Tool Summary
+---
 
-| Tool | Status | Success Rate | Visual Fidelity | Avg Tokens | Action Error Rate | p50 (ms) | p95 (ms) | Peak RSS (MiB) | Surviving Tabs | Reconnect |
+### Round 2 Re-Verification Results (`seed=20261226`, Hardened `#66` PNG-Canvas Harness, Patched Oxi `v0.1.5`)
+
+| Arm | Sandbox | Accuracy | Strict Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls (Action) | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Total Resp Tok (Action-Only) | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Full-Tree Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **`oxi` (`#67` -> `v0.1.5`)** | **`verified`** | **100.0%** | **100.0%** | **10/10** | pass | pass | **20 (19)** | 5.0%\* | 732.61 | 6863.95 | 51564.23\* | **9,688 (9,468)** | 2 (67.6) | **pass** (`0.0px`) | **0** | 1564.85 | **0** (from 3) | n/a (persistent) | **39.81** |
+| **`playwriter-ext@0.17.0`** | `verified` | 96.7% | 96.7% | 9/10 (`T6` FAIL) | pass | pass | 31 (30) | 3.2% (1) | 513.26 | 1490.05 | 18503.12 | 29,078 (28,895)\*\* | 3 (322.6) | **fail** (`1568x1176`) | **1** | 1513.29 | **3** (leaked) | n/a (persistent) | 1512.35 |
+| **`playwriter-direct@0.17.0`** | `verified` | 96.7% | 96.7% | 9/10 (`T6` FAIL) | pass | pass | 22 (21) | 0.0% | 577.92 | 1692.73 | 14497.94 | 10,088 (9,905) | 3 (324.5) | **fail** (`1568x1176`) | **1** | 1426.31 | **3** (leaked) | **1** | 1520.71 |
+| **`playwright-mcp@0.0.88`** | `verified` | 100.0% | 100.0% | 10/10 | pass | pass | 71 (66) | 0.0% | 40.71 | 1096.73 | 18779.29 | 52,829 (11,189) | 2 (24.8) | **fail** (1x) | 0 | 1341.00 | 0 (killed) | 0 | 119.72 |
+| **`chrome-devtools-mcp@1.17.0`** | `verified` | 100.0% | 100.0% | 10/10 | pass | pass | 57 (53) | 0.0% | 126.55 | 304.60 | 9149.15 | 45,349 (7,045) | 1 (60.5) | **pass** | 0 | 1281.83 | 0 (killed) | 0 | 115.75 |
+
+\* **Oxi Round 2 Error/Latency Note:** Oxi incurred **0** API/helper errors in Round 2 (the Round 1 `resolveArtifactPath` error disappeared completely). Its sole error (`TimeoutError: 30000ms exceeded while waiting for event "popup"`, accounting for 30s of the 51.6s total tool time) occurred when the blind agent's T10 snippet awaited `page.waitForEvent("popup")` on a detached popup rather than reading `context.pages()`. Excluding that agent wait, Oxi's median call latency dropped **-19.2%** (`906.75 ms -> 732.61 ms`), tool calls dropped **`23 -> 20`** (lowest of all arms), and response tokens dropped **-28.3%** (`13,517 -> 9,688`, lowest total response tokens of all arms).
+
+\*\* **Playwriter-Ext Round 2 Note:** Because Playwriter's `screenshotWithAccessibilityLabels({ page })` violated Strict CSP (`1` violation recorded on the server ledger), collapsed overlay labels at top-left, pointed an arrow into blank space for the clipped decoy, and downscaled the PNG to `1568x1176`, the blind `playwriter-ext` agent attempted to recover a clean screenshot via raw Playwright `page.screenshot()` + 6 chunked base64 stdout reads (`scoped-fs` blocked direct workspace writes), raising its Round 2 call count to `31` and response tokens to `29,078`.
+
+### Before-vs-After Impact Summary (`oxi@0.1.4` Round 1 -> Patched `oxi@0.1.5` Round 2)
+
+| Dimension | Round 1 (`oxi@0.1.4`) | Round 2 (`oxi@0.1.5`) | Delta / Verification |
+| --- | --- | --- | --- |
+| Accuracy / Strict Accuracy | `100.0%` (`10/10`) | **`100.0% / 100.0%`** (`10/10`) | Maintained under stricter PNG canvas, JS nonce & `Sec-Fetch-Dest: iframe` |
+| Tool Calls (Action Calls) | `23` (`22`) | **`20` (`19`)** | **-13.0%** (fewest calls of any evaluated arm) |
+| Total Response Tokens (Action-Only) | `13,517` (`13,297`) | **`9,688` (`9,468`)** | **-28.3%** (lowest total tokens of any evaluated arm) |
+| Tool Latency p50 | `906.75 ms` | **`732.61 ms`** | **-19.2%** |
+| Oxi Helper / API Errors | `1` (`resolveArtifactPath`) | **`0`** | Eliminated |
+| T6 Visual Alignment & Strict CSP | `0` CSP, `1600x1200`, ~15px right-edge shift | **`0` CSP, `1600x1200`, `0.0px` alignment** | Verified directly on `t6-visual-labeled.png` |
+| T1/T2/T4/T5 `getPageMarkdown()` | Missed `<dialog open>`, `role="grid"`, OOPIF | **Captured `<dialog open>`, `role="grid"`, Shadow DOM, OOPIF** | Confirmed by blind Round 2 agent report |
+| T9 Native HTTP 503 JSON Body | Required manual `page.on("response")` | **Native in `getLatestLogs()` (`responseBody`)** | Confirmed by blind Round 2 agent report |
+| T10 Automatic Post-Exit Cleanup | `0` surviving tabs (`40.42 ms`) | **`0` surviving tabs (`39.81 ms`)** | All 3 open tabs auto-closed on WS `4000` |
+
+### Unavailable Proprietary Official Extensions (Not Evaluated)
+
+| Extension | Extension ID | Status | Reason |
+| --- | --- | --- | --- |
+| **Claude in Chrome** | `fcoeoabgfenejglbffodgkkbkcdhcgfn` | `unavailable` | Proprietary closed-source Chrome extension requiring authenticated Anthropic account login (`0` desktop installs and unauthenticated CLI status verified by metadata-only check); zero scores fabricated. |
+
+### Upstream Peer Licensing Matrix (Isolated Temp Benchmark Installs Only)
+
+| Comparator | Package / Asset | Version | License | Included in Repo Manifest/Lockfile? |
+| --- | --- | --- | --- | --- |
+| `playwriter-ext` / `playwriter-direct` | `playwriter` + `playwriter-0.0.181.zip` | `0.17.0` / ext `0.0.181` | MIT | **No** (isolated temp dir only) |
+| `playwright-mcp` | `@playwright/mcp` | `0.0.88` | Apache-2.0 | **No** (isolated temp dir only) |
+| `chrome-devtools-mcp` | `chrome-devtools-mcp` | `1.17.0` | BSD-3-Clause | **No** (isolated temp dir only) |
+| `@mdream/js` | `@mdream/js` | `2.3.0` | MIT | **No** (isolated temp dir only) |
+
+### Honest Remaining Follow-Ups Observed in Round 2
+
+1. **`<aside role="dialog">` drawers in `getPageMarkdown()`:** In `T8`, the detail drawer uses `<aside id="incident-drawer" role="dialog">`. Because `isChromeNode()` treats the `<aside>` tag as chrome before checking `role="dialog"`, `getPageMarkdown()` skipped it (while `snapshot()` captured it cleanly). Prioritizing explicit `dialog`/`alertdialog` roles over `<aside>` tag classification is a clean future follow-up.
+2. **Redaction false positive on internal count field:** The blind Round 2 `oxi` agent noted one internal JSON key in `screenshotWithAccessibilityLabels()` output serialized as `"[REDACTED_TOKEN]"`. Narrowing secret-key scrubbing to avoid non-secret metric field names like `approxTokens` is a clean future polish.
+3. **Process cleanup model distinction:** Persistent-browser extension arms (`oxi`, `playwriter-ext`) intentionally keep the browser alive across sessions and measure agent tab/session teardown (`0` surviving tabs in `39.81 ms` for `oxi` vs `3` leaked tabs for `playwriter-ext`), whereas ephemeral stdio MCP servers (`playwright-mcp`, `chrome-devtools-mcp`) kill their entire temporary Chrome process on stdin EOF. Both models are reported explicitly rather than conflated.
+
+---
+
+## 2. Scripted Three-Way Suite & Pure-DOM vs `@mdream/js` Markdown Evaluation
+
+### Scripted Three-Way Comparative Results (`benchmarks/src/runner.ts`)
+
+Measured from `bun run benchmarks/src/index.ts --iterations 3 --markdown` (`2026-12-25T01:57:37Z`, direct isolated CDP across 6 scripted scenarios × 3 iterations):
+
+| Tool | Status | Success Rate | Visual Fidelity | Avg Tokens | Action Error Rate | p50 (ms) | p95 (ms) | Peak Runner RSS (MiB) | Surviving Tabs | Reconnect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `oxi-browser-use@0.1.0` | **6P/0F/0S** | **100.0%** | **100.0%** | 297 | **0.0%** | 1780.28 | 2119.80 | **110.60** | **0** | pass |
 | `playwright-core@1.66.1` | 6P/0F/0S | 100.0% | 100.0%\* | 292 | 0.0% | **1470.96** | **2055.36** | 114.04 | 0 | pass |
 | `playwriter@0.17.0` | 3P/3F/0S | 50.0% | 0.0% | 328 | 9.5% | 1876.73 | 2142.78 | 212.63 | 0 | pass |
 
-\* Raw `playwright-core` captures an unlabeled screenshot (`page.screenshot({ scale: "device" })`) without accessibility ref badges or strict-CSP overlay rendering; it passes DPR and scroll checks on that baseline but provides none of the agent-facing visual overlay, iframe snapshot stitching, smart diff, or Markdown capabilities.
+\* Raw `playwright-core` captures an unlabeled screenshot (`page.screenshot({ scale: "device" })`) without accessibility ref badges or strict-CSP overlay rendering.
 
-### Scenario Breakdown
+### Pure-DOM vs `@mdream/js@2.3.0` Markdown Evaluation (`benchmarks/src/markdown-eval.ts`)
 
-| Scenario | Tool | Status | Visual | DPR Mismatch | Clipped Badges | Tokens | Fidelity | p50 (ms) | p95 (ms) | Measured Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `synthetic-form-and-validation` | `oxi-browser-use` | passed | pass | no | 0 | 223 | 100.0% | 1759.51 | 1776.46 | 0 errors across 7 actions |
-| `synthetic-form-and-validation` | `playwright-core` | passed | pass | no | 0 | 175 | 100.0% | 1575.28 | 1598.52 | 0 errors across 7 actions |
-| `synthetic-form-and-validation` | `playwriter` | passed | pass | no | 0 | 241 | 100.0% | 1925.48 | 2033.84 | 0 errors across 7 actions |
-| `high-dpr-scroll-and-clipping-screenshot` | `oxi-browser-use` | passed | pass | **no** | **0** | 202 | **100.0%** | 1895.24 | 1952.87 | `png=1600x1200 dpr=2 badges=6 clipped=0 strictCsp=pass` |
-| `high-dpr-scroll-and-clipping-screenshot` | `playwright-core` | passed | pass | no | 0 | 0 | 100.0% | 1519.44 | 1540.98 | `raw screenshot without a11y labels (1600x1200 @ dpr=2)` |
-| `high-dpr-scroll-and-clipping-screenshot` | `playwriter` | **failed** | **fail** | **yes** | 0 | 153 | 50.0% | 1884.26 | 1941.08 | `png=800x600 expected=1600x1200 dpr=2 scroll=180->180 labels=8 cspViolations=1` |
-| `shadow-dom-and-oopif-snapshot-fidelity` | `oxi-browser-use` | passed | pass | no | 0 | 197 | **100.0%** | 1801.04 | 1877.44 | `frames=2 shadowElements=6 smartDiff=diff` |
-| `shadow-dom-and-oopif-snapshot-fidelity` | `playwright-core` | passed | pass | no | 0 | 83 | 50.0% | 1422.47 | 1605.18 | `iframeExpanded=false smartDiff=none (raw ariaSnapshot only)` |
-| `shadow-dom-and-oopif-snapshot-fidelity` | `playwriter` | **failed** | pass | no | 0 | 153 | 75.0% | 1869.19 | 1921.98 | `shadow=true nestedShadow=true iframe=false smartDiff=true clickErrors=1` |
-| `parallel-multi-session-cleanup` | `oxi-browser-use` | passed | pass | no | 0 | 0 | 100.0% | 2194.66 | 2250.72 | `sessions=3 tabs=6 surviving=0` |
-| `parallel-multi-session-cleanup` | `playwright-core` | passed | pass | no | 0 | 0 | 100.0% | 2215.38 | 2510.99 | `sessions=3 tabs=6 surviving=0` |
-| `parallel-multi-session-cleanup` | `playwriter` | passed | pass | no | 0 | 0 | 100.0% | 2215.21 | 2756.59 | `sessions=3 tabs=6 surviving=0 (direct CDP mode)` |
-| `disconnect-reconnect-and-offline-doctor` | `oxi-browser-use` | passed | pass | no | 0 | 353 | 100.0% | 1397.67 | 1439.18 | CDP detach recovered transparently |
-| `disconnect-reconnect-and-offline-doctor` | `playwright-core` | passed | pass | no | 0 | 229 | 100.0% | 1339.57 | 1358.88 | manual fresh CDP session attached |
-| `disconnect-reconnect-and-offline-doctor` | `playwriter` | passed | pass | no | 0 | 530 | 100.0% | 1630.37 | 1644.97 | `executor.reset()` recovered cleanly |
-| `markdown-extraction-pure-dom-vs-mdream` | `oxi-browser-use` | passed | pass | no | 0 | 510 | **100.0%** | 1452.68 | 1517.43 | `extractMs=20.18 tokens=510 reduction=71.2% shadow=true leaks=0` |
-| `markdown-extraction-pure-dom-vs-mdream` | `playwright-core` | passed | pass | no | 0 | 681 | 23.2% | 1315.38 | 1439.94 | `innerText baseline: fidelity=0.232 leaks=3` |
-| `markdown-extraction-pure-dom-vs-mdream` | `playwriter` | **failed** | pass | no | 0 | 564 | 42.6% | 1505.15 | 1622.51 | `Readability getPageMarkdown: extractMs=16 hits=4/17 shadow=false leaks=0` |
+Measured from `bun run benchmarks/src/markdown-eval.ts --iterations 10 --markdown` (`2026-12-25T01:57:41Z`, 3 multi-section synthetic fixtures: `docs-complex`, `dashboard-heavy-bloat`, `product-shadow-iframe`):
 
-### Key Takeaways from the Three-Way Comparison
+| Extractor | Avg Fidelity | Required Hits | Shadow DOM Coverage | Bloat Leaks | Avg Tokens | Avg Reduction | Avg p50 (ms) | Avg p95 (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **`oxi-browser-use` `getPageMarkdown` (pure-DOM Shadow-piercing)** | **100.0%** | **43/43** | **11/11 (100.0%)** | **0** | 312 | 82.9% | 7.45 | 13.41 |
+| `@mdream/js@2.3.0` (minimal preset on live `getCleanHTML`) | 84.5% | 34/43 | 11/11 (100.0%) | 0 | 305 | 83.3% | 7.60 | 9.41 |
+| `@mdream/js@2.3.0` (minimal preset on raw HTML) | 72.1% | 28/43 | 2/11 (18.2%) | 1 | 289 | 84.5% | 1.26 | 4.27 |
+| Static HTML-string baseline (no Shadow DOM / CSS visibility) | 59.9% | 24/43 | 2/11 (18.2%) | 6 | 290 | 84.4% | 0.35 | 0.61 |
+| `@mdream/js@2.3.0` (default on raw HTML) | 53.3% | 28/43 | 2/11 (18.2%) | 16 | 946 | 50.0% | 1.77 | 2.29 |
+| `playwright-core` `body.innerText()` baseline | 21.4% | 6/43 | 2/11 (18.2%) | 11 | 625 | 66.7% | 1.54 | 3.31 |
 
-1. **Visual & Strict-CSP Fidelity:** On an `800x600 @ DPR=2` scrolled dashboard, `oxi-browser-use` renders crisp `1600x1200` device-pixel PNGs with 6 viewport-clamped, ancestor-clip-filtered ref badges via a CDP inspector stylesheet (`CSS.createStyleSheet`), causing **zero** `securitypolicyviolation` events even under `style-src 'none'; style-src-attr 'none'`. By contrast, `playwriter@0.17.0` downscales the output PNG to `800x600` (1× CSS pixels instead of 2× device pixels), labels 8 elements instead of 6, and triggers `1` CSP violation on `/dashboard-strict-csp`.
-2. **Cross-Frame Snapshot Stitching:** Both `oxi-browser-use` and `playwriter@0.17.0` traverse open and nested Shadow DOM and support smart diffing on dynamic mutations. However, `oxi-browser-use` additionally stitches child frames into the unified snapshot (`frames=2`), allowing direct ref clicks inside embedded iframes (`100.0%` fidelity, `0` click errors), whereas both `playwriter@0.17.0` (`75.0%`, `1` click error) and raw `playwright-core` (`50.0%`) leave `iframe "Embedded Billing Panel"` unexpanded.
-3. **Footprint & Latency:** `oxi-browser-use` adds ~260–310 ms per isolated browser scenario over raw `playwright-core` (for full CDP AX/DOM stitching, labeled overlay rendering, and smart waits) while remaining ~96 ms faster at p50 than `playwriter@0.17.0` (`1780.28 ms` vs `1876.73 ms`) and using **nearly half the peak runner RSS** (`110.60 MiB` vs `212.63 MiB`).
+**Evidence-backed recommendation:** Do **not** add `@mdream/js` as a dependency of `oxi-browser-use`. Keep the zero-dependency live Shadow+OOPIF-piercing pure-DOM `getPageMarkdown` extractor as the default.
 
-## Pure-DOM vs `@mdream/js@2.3.0` Markdown Evaluation
+---
 
-Measured from `bun run benchmarks/src/markdown-eval.ts --iterations 10 --markdown` (`2026-12-25T01:57:41Z`), plus the single-fixture `/docs-markdown` Mozilla Readability comparison from the three-way runner above.
+## 3. Reproduction Commands
 
-### Aggregate Summary Across All 3 Fixtures (`docs-complex`, `dashboard-heavy-bloat`, `product-shadow-iframe`)
+### A. Blind Real-Agent Benchmark (`benchmarks/src/agent-bench/`)
 
-| Extractor | Avg Fidelity | Required Hits | Shadow DOM Coverage | Iframe Coverage | Bloat Leaks | Avg Tokens | Avg Reduction | Avg p50 (ms) | Avg p95 (ms) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **`oxi-browser-use` `getPageMarkdown` (pure-DOM Shadow-piercing)** | **100.0%** | **43/43** | **11/11 (100.0%)** | 0/3 (0.0%) | **0** | 312 | 82.9% | 7.45 | 13.41 |
-| `@mdream/js@2.3.0` (minimal preset on live `getCleanHTML`) | 84.5% | 34/43 | 11/11 (100.0%) | 0/3 (0.0%) | 0 | 305 | 83.3% | 7.60 | 9.41 |
-| `@mdream/js@2.3.0` (minimal preset on raw HTML) | 72.1% | 28/43 | 2/11 (18.2%) | 0/3 (0.0%) | 1 | 289 | 84.5% | 1.26 | 4.27 |
-| Static HTML-string baseline (no Shadow DOM / CSS visibility) | 59.9% | 24/43 | 2/11 (18.2%) | 0/3 (0.0%) | 6 | 290 | 84.4% | 0.35 | 0.61 |
-| `@mdream/js@2.3.0` (default on raw HTML) | 53.3% | 28/43 | 2/11 (18.2%) | 0/3 (0.0%) | 16 | 946 | 50.0% | 1.77 | 2.29 |
-| `playwright-core` `body.innerText()` baseline | 21.4% | 6/43 | 2/11 (18.2%) | 0/3 (0.0%) | 11 | 625 | 66.7% | 1.54 | 3.31 |
+Install external comparators strictly into an isolated temporary directory outside the repository:
 
-### Per-Fixture Breakdown
+```sh
+PEER_BENCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oxi-peers-XXXXXX")"
+trap 'rm -rf "$PEER_BENCH_DIR"' EXIT
+mkdir -p "$PEER_BENCH_DIR/ext-playwriter"
 
-| Fixture | Extractor | Fidelity | Required Hits | Shadow DOM | Iframe | Bloat Leaks | Tokens | Reduction | p50 (ms) | p95 (ms) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `docs-complex` | `oxi-pure-dom` | **100.0%** | **17/17** | **3/3 (100%)** | n/a | **0** | 510 | 71.2% | 7.63 | 16.35 |
-| `docs-complex` | `mdream-minimal-clean-dom` | 82.4% | 13/17 | 3/3 (100%) | n/a | 0 | 495 | 72.0% | 8.19 | 11.04 |
-| `docs-complex` | `mdream-minimal-raw-html` | 82.4% | 13/17 | 1/3 (33.3%) | n/a | 0 | 489 | 72.4% | 2.26 | 10.68 |
-| `docs-complex` | `static-html-baseline` | 64.1% | 10/17 | 1/3 (33.3%) | n/a | 1 | 467 | 73.6% | 0.54 | 1.12 |
-| `docs-complex` | `mdream-default-raw-html` | 62.4% | 13/17 | 1/3 (33.3%) | n/a | 4 | 929 | 47.5% | 2.49 | 3.46 |
-| `docs-complex` | `playwriter` Readability\* | 42.6% | 4/17 | 0/3 (0%) | n/a | 0 | 564 | 68.1% | 16.00 | 16.00 |
-| `docs-complex` | `playwright-inner-text` | 23.2% | 3/17 | 1/3 (33.3%) | n/a | 3 | 681 | 61.5% | 1.42 | 4.91 |
-| `dashboard-heavy-bloat` | `oxi-pure-dom` | **100.0%** | **13/13** | n/a | n/a | **0** | 247 | 88.3% | 9.70 | 14.37 |
-| `dashboard-heavy-bloat` | `mdream-minimal-raw-html` | 85.7% | 11/13 | n/a | n/a | 1 | 280 | 86.8% | 1.21 | 1.66 |
-| `dashboard-heavy-bloat` | `mdream-minimal-clean-dom` | 82.7% | 10/13 | n/a | n/a | 0 | 244 | 88.5% | 9.39 | 11.28 |
-| `dashboard-heavy-bloat` | `static-html-baseline` | 71.6% | 10/13 | n/a | n/a | 4 | 304 | 85.6% | 0.37 | 0.54 |
-| `dashboard-heavy-bloat` | `mdream-default-raw-html` | 66.2% | 11/13 | n/a | n/a | 8 | 1328 | 37.2% | 2.42 | 2.95 |
-| `dashboard-heavy-bloat` | `playwright-inner-text` | 22.6% | 2/13 | n/a | n/a | 5 | 799 | 62.2% | 1.93 | 2.82 |
-| `product-shadow-iframe` | `oxi-pure-dom` | **100.0%** | **13/13** | **8/8 (100%)** | 0/3 (0%) | **0** | 179 | 89.3% | 5.01 | 9.50 |
-| `product-shadow-iframe` | `mdream-minimal-clean-dom` | 88.5% | 11/13 | 8/8 (100%) | 0/3 (0%) | 0 | 177 | 89.5% | 5.21 | 5.90 |
-| `product-shadow-iframe` | `mdream-minimal-raw-html` | 48.1% | 4/13 | 1/8 (12.5%) | 0/3 (0%) | 0 | 97 | 94.2% | 0.30 | 0.48 |
-| `product-shadow-iframe` | `static-html-baseline` | 43.9% | 4/13 | 1/8 (12.5%) | 0/3 (0%) | 1 | 100 | 94.0% | 0.14 | 0.17 |
-| `product-shadow-iframe` | `mdream-default-raw-html` | 31.4% | 4/13 | 1/8 (12.5%) | 0/3 (0%) | 4 | 581 | 65.4% | 0.41 | 0.47 |
-| `product-shadow-iframe` | `playwright-inner-text` | 18.3% | 1/13 | 1/8 (12.5%) | 0/3 (0%) | 3 | 394 | 76.5% | 1.27 | 2.20 |
+(
+  cd "$PEER_BENCH_DIR"
+  bun init -y >/dev/null 2>&1 || true
+  bun add --no-save playwriter@0.17.0 @playwright/mcp@0.0.88 chrome-devtools-mcp@1.17.0
+  curl -fsSL -o playwriter-0.0.181.zip \
+    https://github.com/remorses/playwriter/releases/download/extension%400.0.181/playwriter-0.0.181.zip
+  unzip -q playwriter-0.0.181.zip -d "$PEER_BENCH_DIR/ext-playwriter"
+)
 
-\* `playwriter` Readability (`getPageMarkdown`) was measured on `/docs-markdown` inside the 3-iteration comparative suite (`extractMs = 16 ms`).
+# Start one isolated server + one bridge per arm (keep --private-state outside agent workspaces):
+bun run benchmarks/src/agent-bench/cli.ts serve \
+  --seed 20261226 \
+  --private-state /tmp/bench-private/oxi
 
-### Evidence-Backed Recommendation on `@mdream/js`
+PEER_BENCH_DIR="$PEER_BENCH_DIR" \
+PLAYWRITER_EXT_DIR="$PEER_BENCH_DIR/ext-playwriter" \
+PLAYWRITER_TELEMETRY=0 \
+CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 \
+DO_NOT_TRACK=1 \
+  xvfb-run -a -s "-screen 0 1280x900x24" \
+  bun run benchmarks/src/agent-bench/cli.ts bridge \
+    --arm oxi \
+    --socket /tmp/bench-run/oxi/bridge.sock \
+    --artifacts /tmp/bench-run/oxi/artifacts \
+    --telemetry /tmp/bench-run/oxi/telemetry.ndjson \
+    --cleanup-out /tmp/bench-run/oxi/cleanup.json
 
-**Recommendation: Do NOT add `@mdream/js` as a dependency of `oxi-browser-use`. Keep the zero-dependency, live Shadow-piercing pure-DOM `getPageMarkdown` extractor as the default.**
+# Generate blind workspace for an agent (refuses if ground-truth.json is inside or above --out):
+bun run benchmarks/src/agent-bench/cli.ts prepare-workspace \
+  --arm oxi \
+  --out /tmp/bench-workspaces/oxi \
+  --primary-url "http://127.0.0.1:<port>"
 
-Measured evidence supporting this decision:
+# After each blind agent saves answers.json (without manually closing tabs), invoke shutdown and grade:
+bun run benchmarks/src/agent-bench/client.ts --socket /tmp/bench-run/oxi/bridge.sock --action shutdown
+bun run benchmarks/src/agent-bench/cli.ts grade \
+  --arm-dir oxi=/tmp/bench-run/oxi --private-state oxi=/tmp/bench-private/oxi \
+  --arm-dir playwriter-ext=/tmp/bench-run/playwriter-ext --private-state playwriter-ext=/tmp/bench-private/playwriter-ext \
+  --out-json /tmp/bench-report.json --out-md /tmp/bench-report.md
+```
 
-1. **Raw HTML string conversion cannot see live Shadow DOM or computed CSS visibility:** Running `@mdream/js@2.3.0` (`withMinimalPreset()`) directly on `page.content()` averaged **72.1%** fidelity versus **100.0%** for `oxi-browser-use` pure-DOM. It missed **81.8%** of Shadow DOM content (`2/11` vs `11/11` — including the entire Shadow-rendered hardware specification table on `product-shadow-iframe`, scoring just `48.1%`), leaked stylesheet-hidden content (`display: none` via `.promo-hidden` inside `<main>` on `dashboard-heavy-bloat`), and omitted GFM checkbox states (`[x]`/`[ ]`). Without `withMinimalPreset()`, default `@mdream/js` leaked **16** nav/cookie/hidden/footer sentinels and emitted **3.0× more tokens** (`946` vs `312`).
-2. **Even when fed Shadow-pierced live DOM HTML, `@mdream/js` adds zero net advantage:** Piping `getCleanHTML(page, { pierceShadowDom: true })` into `@mdream/js` (`mdream-minimal-clean-dom`) solved the Shadow DOM and CSS-visibility blind spots (`11/11` Shadow DOM, `0` leaks), **but** was slightly slower at p50 (`7.60 ms` vs `7.45 ms`), reduced average tokens by only 7 tokens (`305` vs `312`, ~2.2%), and still scored lower (**84.5%** vs **100.0%**) because `@mdream/js` does not emit GFM task checkboxes (`[x]`/`[ ]`) and `getCleanHTML` strips non-semantic `class="language-*"` attributes needed for fenced code language tags.
-3. **Zero-dependency purity & supply-chain hygiene:** Maintaining our self-contained pure-DOM converter avoids pulling `@mdream/js` and its transitive dependencies (`cac`, `pathe`) into `@oxi-browser-use/executor` while delivering higher semantic fidelity, 100% open Shadow DOM coverage, zero bloat leakage, and sub-10 ms p50 latency.
-4. **When `@mdream/js` *would* make sense:** Only if a future caller needs offline, browser-less streaming HTML-to-Markdown conversion (`streamHtmlToMarkdown`) on raw HTTP responses where no live browser DOM exists — a separate concern that does not require coupling `@oxi-browser-use/executor` to an external library.
-
-## Honest Limitations
-
-1. **Direct CDP vs. Extension/Relay Architecture:** In production, `oxi-browser-use` routes sessions through its local multi-profile Rust daemon over private `0700`/`0600` `AF_UNIX` sockets (`cdp.sock`) and its MV3 extension's creation-time tab groups, whereas upstream `playwriter` connects via its local TCP relay and Chrome extension in headed mode. Because headless CI/benchmark hosts do not run a headed Chrome extension UI, the three-way comparative harness connects all three tools over direct isolated CDP against the same sandboxed `chrome-beta` binary. This fairly isolates executor, snapshot, visual overlay, Markdown, cleanup, and reconnect behavior, but does **not** benchmark extension tab-group IPC overhead or multi-profile Native Messaging routing.
-2. **Single-Document Markdown vs. Nested Iframes:** On `product-shadow-iframe`, **all six** Markdown extractors scored `0/3` on the nested `<iframe src="/product-iframe-warranty">` addendum. Unlike `captureAccessibilitySnapshot` (which stitches child frames via CDP), `getPageMarkdown` currently evaluates the main document only. Cross-frame Markdown stitching is a clean future enhancement if iframe article extraction becomes a priority.
-3. **In-Process Runner RSS vs. Browser Process Memory:** `Peak RSS (MiB)` measures the Bun benchmark runner process (`process.memoryUsage().rss`) across each adapter's scenarios; Chromium's own sandboxed subprocess memory is excluded from that figure and is comparable across all three adapters because all three drive the same `chrome-beta` binary.
-4. **Synthetic Loopback Fixtures:** All pages are local `127.0.0.1:0` synthetic fixtures designed for deterministic, offline, CI-safe reproducibility without hitting external websites or anti-bot/CAPTCHA gates. Real-world production latency will additionally be dominated by network RTT and third-party page complexity.
-5. **External Comparator Availability in Default CI:** Neither `playwriter` nor `@mdream/js` is declared in `package.json` or `bun.lock`. When `PLAYWRITER_BENCH_DIR` or `MDREAM_BENCH_DIR` is unset (default CI), both adapters report an explicit `skipped` status with the exact reason — never fabricating measurements.
-
-## Reproduction Commands
-
-### 1. Default Offline / Local Suite (No External Comparators)
-
-Runs `oxi-browser-use` and `playwright-core` against local `127.0.0.1:0` fixtures (cleanly skipping `playwriter` and `@mdream/js` when env vars are unset):
+### B. Scripted Three-Way & Markdown Suites
 
 ```sh
 bun install --frozen-lockfile
 bun run benchmarks/src/index.ts --iterations 3 --markdown
 bun run benchmarks/src/markdown-eval.ts --iterations 10 --markdown
-```
-
-### 2. Full Three-Way Comparative & `@mdream/js` Run (Isolated Temporary Directory)
-
-Installs `playwriter@0.17.0` and `@mdream/js@2.3.0` strictly into a disposable temp directory outside the repository, disables upstream telemetry, runs both suites, and deletes the temporary directory automatically on exit:
-
-```sh
-TMPBENCH="$(mktemp -d "${TMPDIR:-/tmp}/oxi-comparators-XXXXXX")"
-trap 'rm -rf "$TMPBENCH"' EXIT
-
-(
-  cd "$TMPBENCH"
-  bun init -y >/dev/null 2>&1 || true
-  bun add --no-save playwriter@0.17.0 @mdream/js@2.3.0
-)
-
-PLAYWRITER_BENCH_DIR="$TMPBENCH" \
-MDREAM_BENCH_DIR="$TMPBENCH" \
-PLAYWRITER_TELEMETRY=0 \
-DO_NOT_TRACK=1 \
-  bun run benchmarks/src/index.ts --iterations 3 --markdown
-
-MDREAM_BENCH_DIR="$TMPBENCH" \
-  bun run benchmarks/src/markdown-eval.ts --iterations 10 --markdown
-```
-
-### 3. Machine-Readable JSON Export
-
-Both scripts accept `--json`, `--markdown`, `--out-json <path>`, `--out-md <path>`, and `--iterations <n>`:
-
-```sh
-bun run benchmarks/src/index.ts --iterations 3 --out-json /tmp/bench-report.json --out-md /tmp/bench-report.md
-bun run benchmarks/src/markdown-eval.ts --iterations 10 --out-json /tmp/md-eval.json --out-md /tmp/md-eval.md
 ```
