@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use oxi_browser_use_client::ClientError;
 use oxi_browser_use_contract::Refusal;
 use oxi_browser_use_transport::TransportError;
 use thiserror::Error;
@@ -52,6 +53,16 @@ impl HostError {
             other => Refusal::InvalidConfiguration {
                 detail: other.to_string(),
             },
+        }
+    }
+}
+
+impl From<ClientError> for HostError {
+    fn from(err: ClientError) -> Self {
+        match err {
+            ClientError::Transport(err) => Self::Transport(err),
+            ClientError::Refused(refusal) => Self::Refused(refusal),
+            other => Self::Invalid(other.to_string()),
         }
     }
 }

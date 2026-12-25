@@ -19,6 +19,8 @@ pub fn check_cdp_method_allowed(method: &str) -> Result<(), Refusal> {
             "getTargetInfo"
                 | "setAutoAttach"
                 | "attachToTarget"
+                // Answered by the relay with an emulated browser; never sent to the real one.
+                | "attachToBrowserTarget"
                 | "detachFromTarget"
                 | "createTarget"
                 | "closeTarget"

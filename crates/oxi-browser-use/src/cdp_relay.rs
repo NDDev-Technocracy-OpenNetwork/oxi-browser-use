@@ -134,6 +134,10 @@ pub struct RelayEngine {
     options: RelayOptions,
     tabs: BTreeMap<i64, RelayTab>,
     sessions: BTreeMap<String, Upstream>,
+    /// Emulated browser sessions, through which Playwright attaches its additional CDP sessions.
+    browser_sessions: BTreeSet<String>,
+    /// Session that attached another one and receives its lifecycle events; absent for the root.
+    parents: HashMap<String, String>,
     children: HashMap<String, ChildTarget>,
     runtime: HashMap<Upstream, RuntimeState>,
     pending: HashMap<u64, PendingCommand>,
@@ -161,6 +165,8 @@ impl RelayEngine {
             options,
             tabs,
             sessions: BTreeMap::new(),
+            browser_sessions: BTreeSet::new(),
+            parents: HashMap::new(),
             children: HashMap::new(),
             runtime: HashMap::new(),
             pending: HashMap::new(),
@@ -203,6 +209,9 @@ impl RelayEngine {
             now,
         };
         match &command.session {
+            Some(sid) if self.browser_sessions.contains(sid) => {
+                self.browser_command(command, method, &mut out);
+            }
             Some(sid) => match self.sessions.get(sid).cloned() {
                 Some(upstream) => self.session_command(command, upstream, method, &mut out),
                 None => out.push(reply_error(
@@ -244,7 +253,8 @@ impl RelayEngine {
         RelayOutput::ToExecutor(reply)
     }
 
-    /// Commands without a session address the browser, which is emulated over owned tabs.
+    /// Commands of the root or a browser session address the browser, which is emulated over owned
+    /// tabs.
     fn browser_command(&mut self, command: Command, method: &str, out: &mut Vec<RelayOutput>) {
         match method {
             "Browser.getVersion" => out.push(command.reply(browser_version())),
@@ -386,9 +396,14 @@ impl RelayEngine {
                     }
                 }
             }
+            "Target.attachToBrowserTarget" if upstream.is_none() => {
+                let sid = self.next_session_id();
+                self.browser_sessions.insert(sid.clone());
+                out.push(command.reply(json!({"sessionId": sid})));
+            }
             "Target.attachToTarget" => match owned {
                 Some(tab_id) => {
-                    let sid = self.attach(tab_id, out);
+                    let sid = self.attach(tab_id, command.session.as_deref(), out);
                     out.push(command.reply(json!({"sessionId": sid})));
                 }
                 None => out.push(self.refused(&command.id, command.session, method, &foreign)),
@@ -401,6 +416,11 @@ impl RelayEngine {
                     .or(command.session.as_deref())
                     .unwrap_or_default()
                     .to_owned();
+                if self.browser_sessions.remove(&sid) {
+                    self.detach_children(&sid, out);
+                    out.push(command.reply(json!({})));
+                    return;
+                }
                 match self.sessions.get(&sid).cloned() {
                     // Children belong to the browser's own flat session tree.
                     Some(Upstream {
@@ -526,9 +546,19 @@ impl RelayEngine {
         }
     }
 
-    fn attach(&mut self, tab_id: i64, out: &mut Vec<RelayOutput>) -> String {
+    fn next_session_id(&mut self) -> String {
         let sid = format!("{}-{}", self.options.session_id, self.next_session);
         self.next_session += 1;
+        sid
+    }
+
+    /// Attach a tab. Only the session that asked for it is told: an executor would take the same
+    /// event on its root session for another page.
+    fn attach(&mut self, tab_id: i64, parent: Option<&str>, out: &mut Vec<RelayOutput>) -> String {
+        let sid = self.next_session_id();
+        if let Some(parent) = parent {
+            self.parents.insert(sid.clone(), parent.to_owned());
+        }
         self.sessions.insert(
             sid.clone(),
             Upstream {
@@ -537,7 +567,7 @@ impl RelayEngine {
             },
         );
         out.push(event(
-            None,
+            parent,
             "Target.attachedToTarget",
             &json!({
                 "sessionId": sid,
@@ -557,11 +587,26 @@ impl RelayEngine {
             .tabs
             .get(&upstream.tab_id)
             .map(|tab| tab.info.target_id.clone());
+        let parent = self.parents.remove(sid);
         out.push(event(
-            None,
+            parent.as_deref(),
             "Target.detachedFromTarget",
             &json!({"sessionId": sid, "targetId": target_id}),
         ));
+        self.detach_children(sid, out);
+    }
+
+    /// Sessions end together with the one that attached them.
+    fn detach_children(&mut self, parent: &str, out: &mut Vec<RelayOutput>) {
+        let attached: Vec<String> = self
+            .parents
+            .iter()
+            .filter(|(_, own)| *own == parent)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in attached {
+            self.detach(&sid, out);
+        }
     }
 
     /// Process one input of the browser.
@@ -611,7 +656,7 @@ impl RelayEngine {
             .values()
             .any(|upstream| upstream.tab_id == tab_id);
         if self.auto_attach && known && !attached {
-            self.attach(tab_id, out);
+            self.attach(tab_id, None, out);
         }
     }
 
@@ -629,8 +674,9 @@ impl RelayEngine {
             .collect();
         for sid in gone {
             self.sessions.remove(&sid);
+            let parent = self.parents.remove(&sid);
             out.push(event(
-                None,
+                parent.as_deref(),
                 "Target.detachedFromTarget",
                 &json!({"sessionId": sid, "targetId": tab.info.target_id}),
             ));
@@ -1598,6 +1644,51 @@ mod tests {
         // Page commands without a session are refused as well.
         let outputs = send(&mut engine, json!({"id": 6, "method": "Runtime.evaluate"}));
         assert!(browser_commands(&outputs).is_empty());
+    }
+
+    #[test]
+    fn browser_sessions_attach_tabs_without_involving_the_root_session() {
+        let mut engine = engine();
+        let open = json!({"id": 1, "method": "Target.attachToBrowserTarget"});
+        let outputs = send(&mut engine, open);
+        assert!(browser_commands(&outputs).is_empty());
+        let browser = executor_messages(&outputs)[0]["result"]["sessionId"].clone();
+        let command = |method: &str, params: Value| json!({"id": 2, "sessionId": browser, "method": method, "params": params});
+        let attach_tab = command("Target.attachToTarget", json!({"targetId": "T1"}));
+        let foreign = command("Target.attachToTarget", json!({"targetId": "USER"}));
+        let outputs = send(&mut engine, foreign);
+        assert_eq!(
+            error_data(&outputs).as_deref(),
+            Some("cookie_policy_blocked")
+        );
+
+        // Attach and detach are reported to the browser session only.
+        let messages = executor_messages(&send(&mut engine, attach_tab.clone()));
+        assert_eq!(messages[0]["method"], "Target.attachedToTarget");
+        assert_eq!(messages[0]["sessionId"], browser);
+        let page = messages[1]["result"]["sessionId"].clone();
+        let evaluate = json!({"id": 3, "sessionId": page, "method": "Runtime.evaluate"});
+        assert_eq!(
+            browser_commands(&send(&mut engine, evaluate.clone())).len(),
+            1
+        );
+        let detach = command("Target.detachFromTarget", json!({"sessionId": page}));
+        let messages = executor_messages(&send(&mut engine, detach));
+        assert_eq!(messages[0]["method"], "Target.detachedFromTarget");
+        assert_eq!(messages[0]["sessionId"], browser);
+        assert!(browser_commands(&send(&mut engine, evaluate)).is_empty());
+
+        // Sessions attached through a browser session end with it.
+        let page =
+            executor_messages(&send(&mut engine, attach_tab))[1]["result"]["sessionId"].clone();
+        let close =
+            json!({"id": 4, "method": "Target.detachFromTarget", "params": {"sessionId": browser}});
+        send(&mut engine, close);
+        for session in [&page, &browser] {
+            let late = json!({"id": 5, "sessionId": session, "method": "Browser.getVersion"});
+            let messages = executor_messages(&send(&mut engine, late));
+            assert_eq!(messages[0]["error"]["code"], -32001);
+        }
     }
 
     #[test]

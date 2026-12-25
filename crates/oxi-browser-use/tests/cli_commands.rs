@@ -1,5 +1,6 @@
 //! Tests of the installed binary in an isolated home directory.
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -56,19 +57,95 @@ impl Home {
     }
 
     fn daemon(&self) -> Daemon {
+        self.serve(&["daemon"], &["status"])
+    }
+
+    /// Start a server and wait until `probe` succeeds.
+    fn serve(&self, args: &[&str], probe: &[&str]) -> Daemon {
         let child = self
-            .command(&["daemon"])
+            .command(args)
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("start daemon");
+            .expect("start server");
         let daemon = Daemon(child);
         for _ in 0..200 {
-            if self.run(&["status"]).status.success() {
+            if self.run(probe).status.success() {
                 return daemon;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("daemon did not start");
+        panic!("{args:?} did not start");
+    }
+
+    /// Run with `input` on stdin, which then ends.
+    fn pipe(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run binary");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("write stdin");
+        drop(stdin);
+        child.wait_with_output().expect("output")
+    }
+
+    /// Write a fleet whose devices are the own daemon and the same one behind a fake `ssh`.
+    fn fleet(&self) -> String {
+        // Runs the remote command in a local shell, as `sshd` would.
+        let script = self.root.join("ssh.txt");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        )
+        .expect("write ssh");
+        // A child creates the executable, see `update_swaps_restarts_and_rolls_back`.
+        let ssh = self.root.join("ssh");
+        let installed = Command::new("install")
+            .args(["-m", "700"])
+            .args([&script, &ssh])
+            .status();
+        assert!(installed.expect("install").success());
+
+        let config = self.root.join("cfg/config.toml");
+        self.private(&config, "device = \"spoke\"\n");
+        let fleet = self.root.join("fleet.toml");
+        let text = format!(
+            r#"
+[fleet]
+local_device = "hub"
+
+[[fleet.devices]]
+device_id = "spoke"
+[fleet.devices.transport]
+kind = "ssh_stdio"
+ssh_alias = "spoke"
+ssh_binary = "{ssh}"
+remote_cli = "{binary}"
+
+[[fleet.devices]]
+device_id = "asleep"
+sleeping = true
+[fleet.devices.transport]
+kind = "local_unix"
+socket_path = "/nonexistent/daemon.sock"
+
+[caller_policy]
+owned_hosts = ["hub"]
+"#,
+            ssh = ssh.display(),
+            binary = self.binary.display(),
+        );
+        self.private(&fleet, &text);
+        fleet.to_str().expect("path").to_owned()
+    }
+
+    fn private(&self, path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, text).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     }
 
     fn manifest(&self, linux: &str, macos: &str) -> PathBuf {
@@ -216,6 +293,305 @@ fn daemon_answers_every_query_command() {
     assert_eq!(ownership["error"]["code"], "browser_unavailable");
     let revoke: Vec<&str> = ["--json", "revoke"].into_iter().chain(profile).collect();
     assert_eq!(home.json(&revoke)["drained_sessions"], 0);
+}
+
+fn states(status: &Value) -> Vec<(&str, &str)> {
+    status["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .map(|target| {
+            (
+                target["target"]["device"].as_str().expect("device"),
+                target["state"].as_str().expect("state"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn local_flag_answers_one_request_on_stdio() {
+    let home = Home::new("rpc");
+    let query = "{\"type\":\"list_targets\"}\n";
+    let offline = home.pipe(&["--local"], query);
+    assert!(!offline.status.success());
+    assert!(offline.stdout.is_empty());
+    // The calling transport recognizes a stopped daemon by this text.
+    let reason = String::from_utf8_lossy(&offline.stderr).to_lowercase();
+    assert!(reason.contains("no such file or directory"), "{reason}");
+
+    let _daemon = home.daemon();
+    let answer = |input: &str| -> Value {
+        let output = home.pipe(&["--json", "--local"], input);
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.iter().filter(|byte| **byte == b'\n').count(),
+            1
+        );
+        serde_json::from_slice(&output.stdout).expect("JSON")
+    };
+    assert_eq!(answer(query)["targets"], serde_json::json!([]));
+    // Host-local requests are not reachable from another device.
+    for refused in ["{\"type\":\"list_sessions\"}\n", "nonsense\n"] {
+        assert_eq!(
+            answer(refused)["code"],
+            "invalid_configuration",
+            "{refused}"
+        );
+    }
+    assert!(!home.pipe(&["--local"], "").status.success());
+    assert_eq!(
+        home.json(&["--json", "--local", "status"])["type"],
+        "status"
+    );
+}
+
+#[test]
+fn fleet_flag_forwards_to_the_named_device() {
+    let home = Home::new("flt");
+    let fleet = home.fleet();
+    let run = |args: &[&str]| {
+        let args: Vec<&str> = ["--json", "--fleet", &fleet]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        home.json(&args)
+    };
+    assert_eq!(
+        states(&run(&["status"])),
+        [("asleep", "device_sleeping"), ("spoke", "daemon_stopped")]
+    );
+    let _daemon = home.daemon();
+    // The daemon answers now and has no browser yet.
+    assert_eq!(
+        states(&run(&["targets", "list"])),
+        [("asleep", "device_sleeping")]
+    );
+    assert_eq!(states(&run(&["status", "--device", "spoke"])), []);
+
+    let digest = "0".repeat(64);
+    let profile = ["--browser", "chrome-beta", "--profile", "p"];
+    let on = |command: &[&str], device: &str| {
+        let args: Vec<&str> = command
+            .iter()
+            .copied()
+            .chain(profile)
+            .chain(["--device", device])
+            .collect();
+        run(&args)
+    };
+    // `profile_not_connected` and `session_not_found` come from the daemon behind the tunnel.
+    let message = |reply: &Value| reply["error"]["message"].as_str().unwrap_or("").to_owned();
+    assert!(message(&on(&["session", "new"], "spoke")).contains("profile_not_connected"));
+    let close = ["session", "close", "abc", "--digest", &digest];
+    assert!(message(&on(&close, "spoke")).contains("session_not_found"));
+    assert_eq!(on(&["revoke"], "spoke")["drained_sessions"], 0);
+    assert_eq!(
+        on(&["session", "new"], "asleep")["error"]["code"],
+        "device_sleeping"
+    );
+    assert_eq!(
+        on(&["revoke"], "typo")["error"]["code"],
+        "invalid_configuration"
+    );
+    // Without `--device` the target is this machine, which this fleet does not reach.
+    let new: Vec<&str> = ["session", "new"].into_iter().chain(profile).collect();
+    assert!(message(&run(&new)).contains("hub"));
+    // Requests outside the public contract are refused instead of reaching the wrong daemon.
+    assert!(message(&run(&["session", "list"])).contains("--fleet"));
+    assert!(message(&on(&["session", "new", "--cdp"], "spoke")).contains("--fleet"));
+}
+
+#[test]
+fn unusable_route_flags_are_rejected() {
+    let home = Home::new("flg");
+    let fleet = home.fleet();
+    for args in [
+        vec!["--fleet", &fleet, "--local", "status"],
+        vec!["--fleet", &fleet, "--socket", "/tmp/x", "status"],
+        vec!["--local", "--fleet", &fleet],
+        vec!["--local", "router"],
+        vec!["--socket", "/tmp/x", "doctor"],
+        vec!["--fleet", "/nonexistent", "status"],
+        vec!["router"],
+        vec![],
+    ] {
+        let output = home.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
+    }
+    // The caller policy is trusted only as a private file.
+    std::fs::set_permissions(&fleet, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let output = home.run(&["--fleet", &fleet, "status"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("0600"));
+}
+
+#[test]
+fn router_serves_the_fleet_on_a_private_socket() {
+    let home = Home::new("rtr");
+    let fleet = home.fleet();
+    let _daemon = home.daemon();
+    let socket = home.root.join("hub/router.sock");
+    let path = socket.to_str().expect("path").to_owned();
+    let serve = ["router", "--fleet", &fleet, "--socket", &path];
+    let mut router = home.serve(&serve, &["status", "--socket", &path]);
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+    };
+    assert_eq!(mode(&socket) & 0o777, 0o600);
+    assert_eq!(mode(socket.parent().expect("parent")) & 0o777, 0o700);
+
+    let status = home.json(&["--json", "--socket", &path, "targets", "list"]);
+    assert_eq!(states(&status), [("asleep", "device_sleeping")]);
+    // The caller is the configured device `spoke`, which the policy does not own.
+    let open = [
+        "--json",
+        "--socket",
+        &path,
+        "session",
+        "new",
+        "--browser",
+        "chrome-beta",
+        "--profile",
+        "p",
+        "--device",
+        "spoke",
+    ];
+    assert_eq!(home.json(&open)["error"]["code"], "unauthorized_caller");
+    // A second router must not take the socket away.
+    assert!(!home.run(&serve).status.success());
+    assert!(home.run(&["status", "--socket", &path]).status.success());
+
+    let pid = router.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg(&pid)
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert!(router.0.wait().expect("wait").success());
+    assert!(!socket.exists());
+}
+
+#[test]
+fn mcp_serves_local_and_fleet_targets_on_stdio() {
+    let home = Home::new("mcp");
+    let fleet = home.fleet();
+    let _daemon = home.daemon();
+    let call = |id: u32, name: &str, arguments: Value| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+    };
+    let target = serde_json::json!({"device": "spoke", "browser": "chrome-beta", "profile": "p"});
+    let input: String = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        call(2, "targets_list", serde_json::json!({})),
+        call(
+            3,
+            "session_new",
+            serde_json::json!({"target": target, "session_label": "x"}),
+        ),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect();
+    for (args, sleeping) in [
+        (vec!["mcp"], false),
+        (vec!["mcp", "--fleet", fleet.as_str()], true),
+    ] {
+        let output = home.pipe(&args, &input);
+        assert!(output.status.success(), "{args:?}");
+        let replies: Vec<Value> = String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(
+            replies[0]["result"]["serverInfo"]["name"],
+            "oxi-browser-use"
+        );
+        assert_eq!(replies[1].to_string().contains("device_sleeping"), sleeping);
+        // Authorized with the default caller and answered by the daemon.
+        assert!(
+            replies[2].to_string().contains("profile_not_connected"),
+            "{replies:?}"
+        );
+    }
+}
+
+/// The browser is the parent process of its native host, also behind a wrapper script.
+#[cfg(target_os = "linux")]
+#[test]
+fn bridge_reports_the_channel_of_its_parent_browser() {
+    let home = Home::new("chn");
+    let _daemon = home.daemon();
+    let install = [
+        "install",
+        "--browser",
+        "chrome-beta",
+        "--extension-id",
+        EXTENSION,
+    ];
+    assert!(home.run(&install).status.success());
+    let browsers = ["chrome-beta", "chrome-unstable", "chrome"];
+    for (index, directory) in browsers.into_iter().enumerate() {
+        let browser = home.root.join("opt/google").join(directory).join("chrome");
+        std::fs::create_dir_all(browser.parent().expect("parent")).expect("directory");
+        // A shell under the path of the browser starts the host and stays its parent.
+        let copied = Command::new("cp").arg("/bin/sh").arg(&browser).status();
+        assert!(copied.expect("cp").success());
+        let hello = serde_json::json!({
+            "type": "hello", "protocol_version": 1, "extension_version": "0.1.0",
+            "install_id": format!("i{index}"), "browser_channel": "chrome",
+            "profile_key": directory, "capabilities": [],
+        })
+        .to_string();
+        let direct = "\"$0\" \"$1\"; exit $?";
+        let wrapped = "/bin/sh -c '\"$0\" \"$1\"; exit $?' \"$0\" \"$1\"; exit $?";
+        let mut child = Command::new(&browser)
+            .args(["-c", if index == 0 { wrapped } else { direct }])
+            .arg(&home.binary)
+            .arg(format!("chrome-extension://{EXTENSION}/"))
+            .envs(
+                home.command(&[])
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start browser");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let length = u32::try_from(hello.len()).expect("length").to_ne_bytes();
+        stdin.write_all(&length).expect("length");
+        stdin.write_all(hello.as_bytes()).expect("hello");
+        let expected = ["chrome-beta", "chrome-dev", "chrome"][index];
+        let mut found = Value::Null;
+        for _ in 0..200 {
+            let status = home.json(&["--json", "status"]);
+            found = status["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .find(|target| target["target"]["profile"] == directory)
+                .map_or(Value::Null, |target| target["target"]["browser"].clone());
+            if !found.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(found, expected, "{directory}");
+        drop(stdin);
+        child.wait().expect("wait");
+    }
 }
 
 #[test]

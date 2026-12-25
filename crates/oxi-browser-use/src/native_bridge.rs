@@ -16,6 +16,7 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use crate::admission::{ExtensionId, admit_origin};
+use crate::channel::resolve_channel;
 use crate::error::{HostError, unavailable};
 use crate::link::write_frame;
 use crate::paths::{HostPaths, random_hex};
@@ -53,9 +54,10 @@ where
 {
     let extension_id = admit_origin(origin, &paths.admission_file())?;
     let mut from_extension = from_extension;
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut from_extension))
+    let mut hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut from_extension))
         .await
         .map_err(|_| HostError::Invalid("extension sent no hello".into()))??;
+    hello.set_channel(resolve_channel(hello.validate()?))?;
     let stream = connect_daemon(&paths.daemon_socket(), start).await?;
     relay(stream, &extension_id, hello, from_extension, to_extension).await
 }
