@@ -31,7 +31,8 @@ use tokio::io::BufReader;
 use tokio::sync::Semaphore;
 
 pub use telemetry_adapter::{
-    BoundedTelemetrySink, OtlpMetadataRecord, OtlpResourceMetadata, sanitize_bounded_label,
+    BoundedTelemetrySink, OTLP_JSON_CONTENT_TYPE, OTLP_PROTOBUF_CONTENT_TYPE, OtlpMetadataRecord,
+    OtlpResourceMetadata, sanitize_bounded_label,
 };
 
 /// Default control-plane RPC deadline.

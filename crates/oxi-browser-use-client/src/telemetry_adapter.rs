@@ -1,8 +1,9 @@
-//! Metadata-only bridge from [`TelemetryObserver`] to OpenTelemetry OTLP/JSON logs.
+//! Metadata-only bridge from [`TelemetryObserver`] to OpenTelemetry OTLP/HTTP logs.
 //!
 //! [`BoundedTelemetrySink`] buffers sanitized events in memory. The embedder drains them as
-//! OTLP/JSON bytes and sends those to its own collector. This module performs no network
-//! I/O, spawns no tasks, and installs no tracing subscriber.
+//! OTLP/HTTP binary Protocol Buffers (`application/x-protobuf`, default) or OTLP/JSON
+//! (`application/json`, compatibility) bytes and sends those to its own `/v1/logs` collector.
+//! This module performs no network I/O, spawns no tasks, and installs no tracing subscriber.
 //!
 //! Every string passes [`sanitize_bounded_label`] before it is stored, allowing bounded
 //! operational identifiers (`[A-Za-z0-9._-]`, `<= 64` bytes) such as device IDs, channel
@@ -17,10 +18,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
+use opentelemetry_proto::tonic::resource::v1::Resource;
 use oxi_browser_use_contract::{BrowserChannel, TelemetryMode};
+use prost::Message as _;
 use serde_json::{Value, json};
 
 use crate::{MAX_TELEMETRY_LABEL_BYTES, TelemetryEvent, TelemetryObserver, TelemetryOutcome};
+
+/// HTTP `Content-Type` header value for OTLP/HTTP binary Protocol Buffers (`/v1/logs`).
+pub const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+
+/// HTTP `Content-Type` header value for OTLP/HTTP JSON (`/v1/logs`).
+pub const OTLP_JSON_CONTENT_TYPE: &str = "application/json";
 
 /// Replacement for every label that fails [`sanitize_bounded_label`].
 pub const REDACTED_LABEL: &str = "redacted";
@@ -182,6 +194,24 @@ impl OtlpResourceMetadata {
         self
     }
 
+    /// Return the sanitized `service.name` resource attribute.
+    #[must_use]
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    /// Return the sanitized `service.version` resource attribute.
+    #[must_use]
+    pub fn service_version(&self) -> &str {
+        &self.service_version
+    }
+
+    /// Return the sanitized optional `device.id` resource attribute.
+    #[must_use]
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
+    }
+
     fn to_otlp(&self) -> Value {
         let mut attributes = vec![
             string_attribute("service.name", &self.service_name),
@@ -191,6 +221,21 @@ impl OtlpResourceMetadata {
             attributes.push(string_attribute("device.id", device_id));
         }
         json!({ "attributes": attributes })
+    }
+
+    fn to_otlp_proto(&self) -> Resource {
+        let mut attributes = vec![
+            proto_string_attribute("service.name", &self.service_name),
+            proto_string_attribute("service.version", &self.service_version),
+        ];
+        if let Some(device_id) = &self.device_id {
+            attributes.push(proto_string_attribute("device.id", device_id));
+        }
+        Resource {
+            attributes,
+            dropped_attributes_count: 0,
+            entity_refs: Vec::new(),
+        }
     }
 }
 
@@ -236,15 +281,17 @@ impl OtlpMetadataRecord {
         &self.event
     }
 
+    /// Return the Unix timestamp in nanoseconds when the event was observed (`0` if unknown).
+    #[must_use]
+    pub const fn time_unix_nano(&self) -> u64 {
+        self.time_unix_nano
+    }
+
     /// Encode this record as an OTLP/JSON `LogRecord`.
     #[must_use]
     pub fn to_otlp_log_record(&self) -> Value {
         let event = &self.event;
-        let (severity_number, severity_text, outcome) = match event.outcome {
-            TelemetryOutcome::Ok => (9, "INFO", "ok"),
-            TelemetryOutcome::Refused => (13, "WARN", "refused"),
-            TelemetryOutcome::Error => (17, "ERROR", "error"),
-        };
+        let (severity_number, severity_text, outcome) = outcome_metadata(event.outcome);
         let mut attributes = vec![
             string_attribute("event_name", &event.event_name),
             string_attribute("outcome", outcome),
@@ -272,7 +319,7 @@ impl OtlpMetadataRecord {
         json!({
             "timeUnixNano": time,
             "observedTimeUnixNano": time,
-            "severityNumber": severity_number,
+            "severityNumber": severity_number as i32,
             "severityText": severity_text,
             "eventName": event.event_name,
             "body": { "stringValue": event.event_name },
@@ -280,10 +327,76 @@ impl OtlpMetadataRecord {
         })
     }
 
+    fn to_otlp_proto_log_record(&self) -> LogRecord {
+        let event = &self.event;
+        let (severity_number, severity_text, outcome) = outcome_metadata(event.outcome);
+        let mut attributes = vec![
+            proto_string_attribute("event_name", &event.event_name),
+            proto_string_attribute("outcome", outcome),
+            proto_int_attribute("duration_ms", event.duration_ms),
+        ];
+        let labels = [
+            ("device_id", event.device_id.as_deref()),
+            ("browser_channel", event.browser_channel.map(channel_label)),
+            ("refusal_code", event.refusal_code.as_deref()),
+        ];
+        attributes.extend(
+            labels
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| proto_string_attribute(key, value))),
+        );
+        let counts = [
+            ("tab_count", event.tab_count),
+            ("session_count", event.session_count),
+        ];
+        attributes.extend(counts.into_iter().filter_map(|(key, count)| {
+            count.map(|count| proto_int_attribute(key, u64::try_from(count).unwrap_or(u64::MAX)))
+        }));
+        LogRecord {
+            time_unix_nano: self.time_unix_nano,
+            observed_time_unix_nano: self.time_unix_nano,
+            severity_number: severity_number as i32,
+            severity_text: severity_text.to_owned(),
+            body: Some(proto_string_value(&event.event_name)),
+            attributes,
+            dropped_attributes_count: 0,
+            flags: 0,
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            event_name: event.event_name.clone(),
+        }
+    }
+
+    /// Encode `records` as one OTLP/HTTP binary protobuf `ExportLogsServiceRequest`.
+    ///
+    /// Send the bytes to the `/v1/logs` endpoint of an OTLP/HTTP collector with content type
+    /// [`OTLP_PROTOBUF_CONTENT_TYPE`] (`application/x-protobuf`).
+    #[must_use]
+    pub fn encode_otlp_protobuf(resource: &OtlpResourceMetadata, records: &[Self]) -> Vec<u8> {
+        let log_records = records.iter().map(Self::to_otlp_proto_log_record).collect();
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(resource.to_otlp_proto()),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: SCOPE_NAME.to_owned(),
+                        version: CRATE_VERSION.to_owned(),
+                        attributes: Vec::new(),
+                        dropped_attributes_count: 0,
+                    }),
+                    log_records,
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        request.encode_to_vec()
+    }
+
     /// Encode `records` as one OTLP/JSON `ExportLogsServiceRequest`.
     ///
     /// Send the bytes to the `/v1/logs` endpoint of an OTLP/HTTP collector with content type
-    /// `application/json`.
+    /// [`OTLP_JSON_CONTENT_TYPE`] (`application/json`).
     pub fn encode_batch(
         resource: &OtlpResourceMetadata,
         records: &[Self],
@@ -301,14 +414,51 @@ impl OtlpMetadataRecord {
     }
 }
 
+const fn outcome_metadata(
+    outcome: TelemetryOutcome,
+) -> (SeverityNumber, &'static str, &'static str) {
+    match outcome {
+        TelemetryOutcome::Ok => (SeverityNumber::Info, "INFO", "ok"),
+        TelemetryOutcome::Refused => (SeverityNumber::Warn, "WARN", "refused"),
+        TelemetryOutcome::Error => (SeverityNumber::Error, "ERROR", "error"),
+    }
+}
+
+/// OTLP integers are signed, so larger values saturate.
+fn saturate_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 fn string_attribute(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
 }
 
-/// OTLP integers are signed, so larger values saturate.
 fn int_attribute(key: &str, value: u64) -> Value {
-    let value = i64::try_from(value).unwrap_or(i64::MAX);
-    json!({ "key": key, "value": { "intValue": value.to_string() } })
+    json!({ "key": key, "value": { "intValue": saturate_i64(value).to_string() } })
+}
+
+fn proto_string_value(value: &str) -> AnyValue {
+    AnyValue {
+        value: Some(any_value::Value::StringValue(value.to_owned())),
+    }
+}
+
+fn proto_string_attribute(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(proto_string_value(value)),
+        key_strindex: 0,
+    }
+}
+
+fn proto_int_attribute(key: &str, value: u64) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::IntValue(saturate_i64(value))),
+        }),
+        key_strindex: 0,
+    }
 }
 
 const fn channel_label(channel: BrowserChannel) -> &'static str {
@@ -419,9 +569,26 @@ impl BoundedTelemetrySink {
         std::mem::take(&mut self.lock().records).into()
     }
 
+    /// Take all buffered records as one OTLP/HTTP binary protobuf batch, or `None` if there are
+    /// none.
+    ///
+    /// Send the bytes to the `/v1/logs` endpoint of an OTLP/HTTP collector with content type
+    /// [`OTLP_PROTOBUF_CONTENT_TYPE`] (`application/x-protobuf`). The records leave the buffer,
+    /// so the caller decides whether to retry a failed upload.
+    #[must_use]
+    pub fn drain_otlp_protobuf(&self, resource: &OtlpResourceMetadata) -> Option<Vec<u8>> {
+        let records = self.drain();
+        if records.is_empty() {
+            return None;
+        }
+        Some(OtlpMetadataRecord::encode_otlp_protobuf(resource, &records))
+    }
+
     /// Take all buffered records as one OTLP/JSON batch, or `None` if there are none.
     ///
-    /// The records leave the buffer, so the caller decides whether to retry a failed upload.
+    /// Send the bytes to the `/v1/logs` endpoint of an OTLP/HTTP collector with content type
+    /// [`OTLP_JSON_CONTENT_TYPE`] (`application/json`). The records leave the buffer, so the
+    /// caller decides whether to retry a failed upload.
     pub fn drain_otlp_json(
         &self,
         resource: &OtlpResourceMetadata,
@@ -537,5 +704,192 @@ mod tests {
             let wire = serde_json::to_value(channel).expect("serialize channel");
             assert_eq!(wire, channel_label(channel));
         }
+    }
+
+    #[test]
+    fn content_types_and_typed_getters_expose_sanitized_metadata() {
+        assert_eq!(OTLP_PROTOBUF_CONTENT_TYPE, "application/x-protobuf");
+        assert_eq!(OTLP_JSON_CONTENT_TYPE, "application/json");
+
+        let default_resource = OtlpResourceMetadata::default();
+        assert_eq!(default_resource.service_name(), "oxi-browser-use");
+        assert_eq!(default_resource.service_version(), CRATE_VERSION);
+        assert_eq!(default_resource.device_id(), None);
+
+        let custom = OtlpResourceMetadata::new("fleet-cli", "1.2.3").with_device_id("hub-1");
+        assert_eq!(custom.service_name(), "fleet-cli");
+        assert_eq!(custom.service_version(), "1.2.3");
+        assert_eq!(custom.device_id(), Some("hub-1"));
+
+        let hostile = OtlpResourceMetadata::new("https://evil.example", "10.0.0.1")
+            .with_device_id("2001:db8::1");
+        assert_eq!(hostile.service_name(), REDACTED_LABEL);
+        assert_eq!(hostile.service_version(), REDACTED_LABEL);
+        assert_eq!(hostile.device_id(), Some(REDACTED_LABEL));
+
+        let record = OtlpMetadataRecord::from_event(
+            &TelemetryEvent::new("status", TelemetryOutcome::Ok, 7),
+            1_700_000_000_000_000_009,
+        );
+        assert_eq!(record.time_unix_nano(), 1_700_000_000_000_000_009);
+    }
+
+    #[test]
+    fn encode_otlp_protobuf_roundtrips_all_outcomes_and_saturation() {
+        let resource = OtlpResourceMetadata::new("fleet-cli", "1.2.3").with_device_id("hub");
+        let records = [
+            OtlpMetadataRecord::from_event(
+                &TelemetryEvent::new("open_session", TelemetryOutcome::Ok, 12)
+                    .with_device_id(Some("spoke-a"))
+                    .with_browser_channel(Some(BrowserChannel::ChromeBeta))
+                    .with_tab_count(Some(1))
+                    .with_session_count(Some(2)),
+                100,
+            ),
+            OtlpMetadataRecord::from_event(
+                &TelemetryEvent::new("close_session", TelemetryOutcome::Refused, u64::MAX)
+                    .with_device_id(Some("spoke-b"))
+                    .with_browser_channel(Some(BrowserChannel::Brave))
+                    .with_refusal_code(Some("cookie_policy_blocked"))
+                    .with_tab_count(Some(usize::MAX)),
+                200,
+            ),
+            OtlpMetadataRecord::from_event(
+                &TelemetryEvent::new(
+                    "revoke",
+                    TelemetryOutcome::Error,
+                    (i64::MAX as u64).saturating_add(1),
+                )
+                .with_session_count(Some(usize::MAX)),
+                300,
+            ),
+        ];
+
+        let bytes = OtlpMetadataRecord::encode_otlp_protobuf(&resource, &records);
+        let decoded =
+            ExportLogsServiceRequest::decode(bytes.as_slice()).expect("decode protobuf batch");
+        assert_eq!(decoded.resource_logs.len(), 1);
+        let resource_logs = &decoded.resource_logs[0];
+        let decoded_resource = resource_logs.resource.as_ref().expect("resource present");
+        assert_eq!(
+            decoded_resource.attributes,
+            vec![
+                proto_string_attribute("service.name", "fleet-cli"),
+                proto_string_attribute("service.version", "1.2.3"),
+                proto_string_attribute("device.id", "hub"),
+            ]
+        );
+        assert_eq!(resource_logs.scope_logs.len(), 1);
+        let scope_logs = &resource_logs.scope_logs[0];
+        let scope = scope_logs.scope.as_ref().expect("scope present");
+        assert_eq!(scope.name, SCOPE_NAME);
+        assert_eq!(scope.version, CRATE_VERSION);
+        assert_eq!(scope_logs.log_records.len(), 3);
+
+        let first = &scope_logs.log_records[0];
+        assert_eq!(first.time_unix_nano, 100);
+        assert_eq!(first.observed_time_unix_nano, 100);
+        assert_eq!(first.severity_number, 9);
+        assert_eq!(first.severity_text, "INFO");
+        assert_eq!(first.event_name, "open_session");
+        assert_eq!(first.body, Some(proto_string_value("open_session")));
+        assert_eq!(
+            first.attributes,
+            vec![
+                proto_string_attribute("event_name", "open_session"),
+                proto_string_attribute("outcome", "ok"),
+                proto_int_attribute("duration_ms", 12),
+                proto_string_attribute("device_id", "spoke-a"),
+                proto_string_attribute("browser_channel", "chrome-beta"),
+                proto_int_attribute("tab_count", 1),
+                proto_int_attribute("session_count", 2),
+            ]
+        );
+
+        let second = &scope_logs.log_records[1];
+        assert_eq!(second.time_unix_nano, 200);
+        assert_eq!(second.observed_time_unix_nano, 200);
+        assert_eq!(second.severity_number, 13);
+        assert_eq!(second.severity_text, "WARN");
+        assert_eq!(second.event_name, "close_session");
+        assert_eq!(second.body, Some(proto_string_value("close_session")));
+        assert_eq!(
+            second.attributes,
+            vec![
+                proto_string_attribute("event_name", "close_session"),
+                proto_string_attribute("outcome", "refused"),
+                KeyValue {
+                    key: "duration_ms".to_owned(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::IntValue(i64::MAX)),
+                    }),
+                    key_strindex: 0,
+                },
+                proto_string_attribute("device_id", "spoke-b"),
+                proto_string_attribute("browser_channel", "brave"),
+                proto_string_attribute("refusal_code", "cookie_policy_blocked"),
+                KeyValue {
+                    key: "tab_count".to_owned(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::IntValue(i64::MAX)),
+                    }),
+                    key_strindex: 0,
+                },
+            ]
+        );
+
+        let third = &scope_logs.log_records[2];
+        assert_eq!(third.time_unix_nano, 300);
+        assert_eq!(third.observed_time_unix_nano, 300);
+        assert_eq!(third.severity_number, 17);
+        assert_eq!(third.severity_text, "ERROR");
+        assert_eq!(third.event_name, "revoke");
+        assert_eq!(third.body, Some(proto_string_value("revoke")));
+        assert_eq!(
+            third.attributes,
+            vec![
+                proto_string_attribute("event_name", "revoke"),
+                proto_string_attribute("outcome", "error"),
+                KeyValue {
+                    key: "duration_ms".to_owned(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::IntValue(i64::MAX)),
+                    }),
+                    key_strindex: 0,
+                },
+                KeyValue {
+                    key: "session_count".to_owned(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::IntValue(i64::MAX)),
+                    }),
+                    key_strindex: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_otlp_protobuf_handles_empty_records_and_optional_device_id() {
+        let resource = OtlpResourceMetadata::new("oxi-browser-use", "0.1.1");
+        let bytes = OtlpMetadataRecord::encode_otlp_protobuf(&resource, &[]);
+        let decoded = ExportLogsServiceRequest::decode(bytes.as_slice())
+            .expect("decode empty protobuf batch");
+        assert_eq!(decoded.resource_logs.len(), 1);
+        let decoded_resource = decoded.resource_logs[0]
+            .resource
+            .as_ref()
+            .expect("resource present");
+        assert_eq!(
+            decoded_resource.attributes,
+            vec![
+                proto_string_attribute("service.name", "oxi-browser-use"),
+                proto_string_attribute("service.version", "0.1.1"),
+            ]
+        );
+        assert!(
+            decoded.resource_logs[0].scope_logs[0]
+                .log_records
+                .is_empty()
+        );
     }
 }
