@@ -14,10 +14,12 @@ import {
   CONSENT_REVISION,
   checkCdpAllowed,
   isRestrictedUrl,
+  isSameSite,
   isUrlProtected,
   overlaySettings,
   parseManagedSettings,
   parseOwnerSettings,
+  urlHost,
 } from "./policy.ts";
 import type { PopupState } from "./popup.ts";
 import type {
@@ -75,8 +77,35 @@ export type ConnectionState =
 interface ChildTarget {
   readonly tabId: number;
   readonly targetId: string;
+  /** Child session that announced this one. Unset below the page itself. */
+  readonly parentId: string | undefined;
+  /** Host of its document, or an empty string while unknown. */
+  host: string;
   /** Child session of a protected or foreign page. Nothing from it reaches the host. */
   blocked: boolean;
+}
+
+/** Navigation of a frame that the debugger announced. */
+interface FrameNavigation {
+  readonly frameId: unknown;
+  readonly url: string;
+  /** Known only once the document committed. */
+  readonly parentId: unknown;
+  /** The document already runs in the process of the reporting target. */
+  readonly committed: boolean;
+}
+
+function frameNavigation(method: string, params: JsonObject): FrameNavigation | undefined {
+  const { frame, request } = params;
+  if (method === "Page.frameNavigated" && isObject(frame) && typeof frame.url === "string") {
+    return { frameId: frame.id, url: frame.url, parentId: frame.parentId, committed: true };
+  }
+  const isDocument =
+    (method === "Network.requestWillBeSent" && params.type === "Document") ||
+    (method === "Fetch.requestPaused" && params.resourceType === "Document");
+  return isDocument && isObject(request) && typeof request.url === "string"
+    ? { frameId: params.frameId, url: request.url, parentId: undefined, committed: false }
+    : undefined;
 }
 
 /** The brand is all an extension can see; the host knows the release channel from its parent. */
@@ -118,6 +147,10 @@ export class ExtensionController {
   private readonly pageUrls = new Map<number, string>();
   private readonly targetIds = new Map<number, string>();
   private readonly children = new Map<string, ChildTarget>();
+  /** Host of each frame as last committed, by tab and by the frame ID of `webNavigation`. */
+  private readonly frameHosts = new Map<number, Map<number, string>>();
+  /** Agent tabs on their way from a protected page to a blank one. The host sees them as closed. */
+  private readonly isolated = new Set<number>();
   /** Tabs whose debugging the owner stopped, or that could not be restored. */
   private readonly stopped = new Set<number>();
   private tabEvents: Promise<void> = Promise.resolve();
@@ -142,6 +175,7 @@ export class ExtensionController {
     this.groups = new GroupRegistry(api, {
       onAdopted: (sessionId, tab) => {
         this.reportTab(sessionId, "created", tab);
+        this.isolateIfHidden(tab.id ?? -1, tab.url, tab.pendingUrl);
       },
       onReleased: (sessionId, tabId) => {
         this.tabReleased(sessionId, tabId);
@@ -197,6 +231,14 @@ export class ExtensionController {
     const later = (task: () => unknown): void => {
       this.initialized.then(task).catch(logFailure);
     };
+    /** For navigations: a protected page can commit while a queued task still waits. */
+    const now = (task: () => void): void => {
+      if (this.loaded) {
+        task();
+      } else {
+        later(task);
+      }
+    };
 
     // Chrome runs the service worker after a browser start or an update only if it listens to
     // these events. Starting it is all they are needed for.
@@ -227,13 +269,24 @@ export class ExtensionController {
     api.tabGroups.onRemoved.addListener((group) => {
       later(() => this.groups.groupRemoved(group.id));
     });
-    api.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
-      later(() => this.groups.adopt(sourceTabId, tabId));
+    api.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId, url }) => {
+      later(async () => {
+        await this.groups.adopt(sourceTabId, tabId);
+        // Its navigation started before the tab had an owner.
+        if (this.groups.sessionOf(tabId) !== undefined) {
+          this.isolateIfHidden(tabId, url);
+        }
+      });
+    });
+    api.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+      now(() => {
+        this.frameNavigates(tabId, frameId, url);
+      });
     });
     api.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
-      if (frameId === 0 && this.pageUrls.has(tabId)) {
-        this.pageUrls.set(tabId, url);
-      }
+      now(() => {
+        this.frameCommitted(tabId, frameId, url);
+      });
     });
     api.webNavigation.onCompleted.addListener(({ tabId, frameId }) => {
       if (frameId === 0) {
@@ -354,6 +407,7 @@ export class ExtensionController {
     }
     const before = this.settings.telemetryMode;
     this.settings = overlaySettings(this.owner, this.managed, this.hostPolicy);
+    this.isolateHidden();
     if (!this.settings.allowed) {
       await this.stop(this.settings.consented ? "paused" : "consent_required");
       await this.call(this.api.alarms.clear(RECONNECT_ALARM));
@@ -558,6 +612,7 @@ export class ExtensionController {
     this.hostPolicy = policy;
     // Applied before the next message, so no command can slip past a newly protected domain.
     this.settings = overlaySettings(this.owner, this.managed, policy);
+    this.isolateHidden();
     this.setState(policy.enabled ? "ready" : "host_disabled");
     if (!policy.enabled) {
       this.supervisor.detachAll().catch(logFailure);
@@ -721,12 +776,11 @@ export class ExtensionController {
       await this.handoffs.clear(tabId);
       return { success: await this.groups.closeTab(sessionId, tabId) };
     }
-    if (this.stopped.has(tabId)) {
-      throw new ExtensionError("browser_unavailable", "debugging of this tab was stopped");
-    }
+    this.requireDebuggable(tabId);
     if (!this.pageUrls.has(tabId)) {
       await this.describeTab(tabId);
       this.requireAccess(sessionId, tabId);
+      this.requireDebuggable(tabId);
     }
     checkCdpAllowed(method, params, {
       tabUrl: this.pageUrls.get(tabId) ?? "",
@@ -741,6 +795,8 @@ export class ExtensionController {
     }
     if (method === "Page.navigateToHistoryEntry") {
       await this.checkHistoryEntry(tabId, params.entryId);
+      this.requireAccess(sessionId, tabId);
+      this.requireDebuggable(tabId);
     }
     return this.supervisor.send(tabId, cdpSessionId, method, params);
   }
@@ -748,6 +804,16 @@ export class ExtensionController {
   private requireAccess(sessionId: string, tabId: number): void {
     if (!this.groups.owns(sessionId, tabId) && !this.personal.allows(sessionId, tabId)) {
       throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
+    }
+  }
+
+  /** Sending a command attaches the debugger again, so this also guards isolated tabs. */
+  private requireDebuggable(tabId: number): void {
+    if (this.isolated.has(tabId)) {
+      throw new ExtensionError("protected_domain", "the tab is leaving a protected page");
+    }
+    if (this.stopped.has(tabId)) {
+      throw new ExtensionError("browser_unavailable", "debugging of this tab was stopped");
     }
   }
 
@@ -781,25 +847,20 @@ export class ExtensionController {
     if (tabId === undefined || sessionId === undefined || !this.enabled) {
       return;
     }
+    // Events that were already on their way when the debugger was detached.
+    if (this.isolated.has(tabId)) {
+      return;
+    }
     const child = childId === undefined ? undefined : this.children.get(childId);
     if (childId !== undefined && (child === undefined || child.blocked)) {
       return;
     }
-    if (method === "Page.frameNavigated" && isObject(params.frame)) {
-      const { id, parentId, url } = params.frame;
-      if (typeof url === "string") {
-        if (child === undefined && parentId === undefined) {
-          this.pageUrls.set(tabId, url);
-        } else if (
-          childId !== undefined &&
-          child !== undefined &&
-          child.targetId === id &&
-          this.isHidden(url)
-        ) {
-          this.hideChild(tabId, childId, child);
-          return;
-        }
-      }
+    const navigation = frameNavigation(method, params);
+    if (navigation !== undefined && this.navigationAnnounced(source, tabId, navigation)) {
+      return;
+    }
+    if (this.passHiddenRequest(source, method, params)) {
+      return;
     }
     if (method === "Target.attachedToTarget" && !this.childAttached(source, params)) {
       return;
@@ -808,6 +869,7 @@ export class ExtensionController {
       const ended = String(params.sessionId);
       const known = this.children.get(ended);
       this.children.delete(ended);
+      this.supervisor.forgetChild(tabId, ended);
       if (known === undefined || known.blocked) {
         return;
       }
@@ -831,24 +893,210 @@ export class ExtensionController {
     if (parent.tabId === undefined || typeof sessionId !== "string" || !isObject(targetInfo)) {
       return false;
     }
-    const child = {
+    const url = String(targetInfo.url ?? "");
+    const hidden = this.isHidden(url);
+    this.children.set(sessionId, {
       tabId: parent.tabId,
       targetId: String(targetInfo.targetId),
-      blocked: false,
-    };
-    this.children.set(sessionId, child);
-    if (this.isHidden(String(targetInfo.url ?? ""))) {
-      this.hideChild(parent.tabId, sessionId, child);
+      parentId: parent.sessionId,
+      host: urlHost(url),
+      blocked: hidden,
+    });
+    if (hidden) {
+      this.supervisor.isolateChild(parent.tabId, sessionId, parent.sessionId);
+    }
+    return !hidden;
+  }
+
+  /** End access to a child target that the agent already knows, and to everything below it. */
+  private hideChild(sessionId: string, child: ChildTarget): void {
+    if (child.blocked) {
+      return;
+    }
+    child.blocked = true;
+    for (const [nestedId, nested] of this.children) {
+      if (nested.parentId === sessionId) {
+        this.hideChild(nestedId, nested);
+      }
+    }
+    const { tabId, targetId, parentId } = child;
+    this.supervisor.isolateChild(tabId, sessionId, parentId);
+    const owner = this.sessionOf(tabId);
+    if (owner !== undefined) {
+      this.send({
+        type: "cdp_event",
+        session_id: owner,
+        tab_id: tabId,
+        ...(parentId === undefined ? {} : { cdp_session_id: parentId }),
+        method: "Target.detachedFromTarget",
+        params: { sessionId, targetId },
+      });
+    }
+  }
+
+  // Protected pages
+
+  /** `webNavigation` reports the start of every navigation, before a document exists. */
+  private frameNavigates(tabId: number, frameId: number, url: string): void {
+    if (!this.isHidden(url)) {
+      return;
+    }
+    if (frameId === 0) {
+      this.isolate(tabId);
+    } else {
+      this.hideSubframe(tabId, url, this.frameHosts.get(tabId)?.get(frameId) ?? "");
+    }
+  }
+
+  private frameCommitted(tabId: number, frameId: number, url: string): void {
+    if (this.sessionOf(tabId) === undefined) {
+      return;
+    }
+    if (frameId === 0) {
+      this.frameHosts.delete(tabId);
+      if (this.pageUrls.has(tabId)) {
+        this.pageUrls.set(tabId, url);
+      }
+    }
+    // Catches server redirects, whose destination was unknown when the navigation started.
+    this.frameNavigates(tabId, frameId, url);
+    const hosts = this.frameHosts.get(tabId) ?? new Map<number, string>();
+    this.frameHosts.set(tabId, hosts.set(frameId, urlHost(url)));
+    if (frameId === 0 && !this.isHidden(url)) {
+      this.endIsolation(tabId, url);
+    }
+  }
+
+  /** Act on a navigation seen by the debugger. Returns true when the agent must not see it. */
+  private navigationAnnounced(
+    source: Debuggee,
+    tabId: number,
+    { frameId, url, parentId, committed }: FrameNavigation,
+  ): boolean {
+    const { sessionId } = source;
+    const child = sessionId === undefined ? undefined : this.children.get(sessionId);
+    // The main frame has the ID of its target. Without a known ID, assume the stricter case.
+    const isRoot =
+      child === undefined && committed
+        ? parentId === undefined
+        : frameId === (child?.targetId ?? this.targetIds.get(tabId) ?? frameId);
+    if (committed && isRoot) {
+      if (child === undefined) {
+        this.pageUrls.set(tabId, url);
+      } else {
+        child.host = urlHost(url);
+      }
+    }
+    if (!this.isHidden(url)) {
       return false;
     }
+    // A subframe that commits inside a target shares its process, and with it every script.
+    if (!isRoot && !committed) {
+      this.hideSubframe(tabId, url, "");
+    } else if (sessionId === undefined || child === undefined) {
+      this.isolate(tabId);
+    } else {
+      this.hideChild(sessionId, child);
+    }
+    return (
+      this.sessionOf(tabId) === undefined || this.isolated.has(tabId) || child?.blocked === true
+    );
+  }
+
+  /**
+   * A subframe is heading for a protected page. Site isolation gives it a process of its own, out
+   * of reach for scripts of the page, unless both belong to one site: then the whole tab has to go.
+   */
+  private hideSubframe(tabId: number, url: string, previousHost: string): void {
+    const host = urlHost(url);
+    if (isSameSite(host, urlHost(this.pageUrls.get(tabId) ?? ""))) {
+      this.isolate(tabId);
+      return;
+    }
+    for (const [sessionId, child] of this.children) {
+      // The frame IDs of `webNavigation` and CDP differ, so the target is found by its host.
+      const isFrame = previousHost !== "" && (child.host === previousHost || child.host === "");
+      if (child.tabId === tabId && (isFrame || isSameSite(host, child.host))) {
+        this.hideChild(sessionId, child);
+      }
+    }
+  }
+
+  /** The agent must not answer or alter requests to a protected page, so they continue as they are. */
+  private passHiddenRequest(source: Debuggee, method: string, params: JsonObject): boolean {
+    const { request, requestId } = params;
+    const isAuth = method === "Fetch.authRequired";
+    if (
+      (!isAuth && method !== "Fetch.requestPaused") ||
+      !isObject(request) ||
+      !this.isHidden(String(request.url))
+    ) {
+      return false;
+    }
+    const answer = isAuth
+      ? this.api.debugger.sendCommand(source, "Fetch.continueWithAuth", {
+          requestId,
+          authChallengeResponse: { response: "Default" },
+        })
+      : this.api.debugger.sendCommand(source, "Fetch.continueRequest", { requestId });
+    answer.catch(() => undefined);
     return true;
   }
 
-  /** Let the frame run undisturbed, since auto-attach may have paused it. */
-  private hideChild(tabId: number, sessionId: string, child: ChildTarget): void {
-    child.blocked = true;
-    const resume = "Runtime.runIfWaitingForDebugger";
-    this.api.debugger.sendCommand({ tabId, sessionId }, resume, {}).catch(() => undefined);
+  /** Tabs may already show a page that has just become protected. */
+  private isolateHidden(): void {
+    for (const [tabId, url] of this.pageUrls) {
+      this.isolateIfHidden(tabId, url);
+    }
+  }
+
+  private isolateIfHidden(tabId: number, ...urls: (string | undefined)[]): void {
+    if (!this.isolated.has(tabId) && urls.some((url) => url !== undefined && this.isHidden(url))) {
+      this.isolate(tabId);
+    }
+  }
+
+  /**
+   * Keep a protected page out of reach. Scripts, bindings, and interceptions that the agent planted
+   * are removed, the debugger is detached, and an agent tab turns back to a blank page. A tab that
+   * the owner shared is only withdrawn: where it navigates is the owner's business.
+   */
+  private isolate(tabId: number): void {
+    const sessionId = this.groups.sessionOf(tabId);
+    if (sessionId === undefined) {
+      if (this.personal.sharedTabId === tabId) {
+        this.supervisor.isolate(tabId).catch(logFailure);
+        this.personal
+          .revoke()
+          .then(() => {
+            this.broadcast();
+          })
+          .catch(logFailure);
+      }
+      return;
+    }
+    const known = this.isolated.has(tabId);
+    this.isolated.add(tabId);
+    this.forgetChildren(tabId);
+    this.supervisor.isolate(tabId).catch(logFailure);
+    this.api.tabs
+      .update(tabId, { url: "about:blank" })
+      // A tab that cannot be led away must not stay.
+      .catch(() => this.groups.closeTab(sessionId, tabId))
+      .catch(logFailure);
+    if (!known) {
+      // Fails the commands that wait for this page. Its return is announced as a new page.
+      this.reportRemoved(sessionId, tabId);
+    }
+  }
+
+  private endIsolation(tabId: number, url: string): void {
+    const sessionId = this.groups.sessionOf(tabId);
+    const wasIsolated = this.isolated.delete(tabId);
+    if (wasIsolated && sessionId !== undefined && this.groups.owns(sessionId, tabId)) {
+      this.pageUrls.set(tabId, url);
+      void this.reportLiveTab(sessionId, "created", tabId);
+    }
   }
 
   private forgetChildren(tabId: number): void {
@@ -900,7 +1148,7 @@ export class ExtensionController {
         this.targetIds.set(tabId, targetId);
       }
     }
-    const hidden = this.isHidden(url);
+    const hidden = this.isHidden(url) || this.isolated.has(tabId);
     return {
       tab_id: tabId,
       target_id: targetId,
@@ -914,6 +1162,10 @@ export class ExtensionController {
     this.tabEvents = this.tabEvents
       .then(async () => {
         const info = await this.describeTab(tab.id ?? -1, tab);
+        // For the host an isolated tab is closed until its return is announced.
+        if (this.isolated.has(info.tab_id)) {
+          return;
+        }
         this.send({ type: "tab_event", session_id: sessionId, event, tab: info });
       })
       .catch(logFailure);
@@ -932,9 +1184,13 @@ export class ExtensionController {
   }
 
   private tabReleased(sessionId: string, tabId: number): void {
-    const tab = { tab_id: tabId, target_id: this.targetIds.get(tabId) ?? "", url: "", title: "" };
     this.supervisor.detach(tabId).catch(logFailure);
+    this.reportRemoved(sessionId, tabId);
     this.forgetTab(tabId);
+  }
+
+  private reportRemoved(sessionId: string, tabId: number): void {
+    const tab = { tab_id: tabId, target_id: this.targetIds.get(tabId) ?? "", url: "", title: "" };
     this.tabEvents = this.tabEvents.then(() => {
       this.send({ type: "tab_event", session_id: sessionId, event: "removed", tab });
     });
@@ -944,6 +1200,8 @@ export class ExtensionController {
     this.pageUrls.delete(tabId);
     this.targetIds.delete(tabId);
     this.stopped.delete(tabId);
+    this.isolated.delete(tabId);
+    this.frameHosts.delete(tabId);
     this.forgetChildren(tabId);
   }
 
@@ -955,17 +1213,13 @@ export class ExtensionController {
     if (change.groupId !== undefined) {
       await this.groups.regrouped(tabId);
     }
+    this.isolateIfHidden(tabId, change.url);
     const sessionId = this.sessionOf(tabId);
     if (sessionId !== undefined && (change.url !== undefined || change.title !== undefined)) {
       this.reportTab(sessionId, "updated", tab);
     }
-    if (this.personal.sharedTabId === tabId) {
-      if (change.url !== undefined && this.isHidden(change.url)) {
-        await this.personal.revoke();
-        this.broadcast();
-      } else if (change.status !== undefined) {
-        await this.personal.showIndicator(tabId);
-      }
+    if (this.personal.sharedTabId === tabId && change.status !== undefined) {
+      await this.personal.showIndicator(tabId);
     }
   }
 

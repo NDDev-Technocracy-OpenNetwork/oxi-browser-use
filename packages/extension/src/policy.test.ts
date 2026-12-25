@@ -6,6 +6,7 @@ import {
   checkCdpAllowed,
   isDomainProtected,
   isRestrictedUrl,
+  isSameSite,
   isUrlProtected,
   overlaySettings,
   parseManagedSettings,
@@ -38,6 +39,27 @@ describe("URL checks", () => {
     expect(isUrlProtected("https://пример.рф/a", list)).toBe(true);
     expect(isUrlProtected("blob:https://bank.example/1-2", list)).toBe(true);
   });
+});
+
+test("treats hosts that may share a process as one site", () => {
+  for (const [first, second] of [
+    ["bank.example", "bank.example"],
+    ["app.corp.example", "login.corp.example"],
+    ["a.shop.co.uk", "shop.co.uk"],
+    ["localhost", "localhost"],
+    ["127.0.0.1", "127.0.0.1"],
+  ] as const) {
+    expect(isSameSite(first, second)).toBe(true);
+  }
+  for (const [first, second] of [
+    ["bank.example", "shop.example"],
+    ["shop.co.uk", "bank.co.uk"],
+    ["127.0.0.1", "10.0.0.1"],
+    ["localhost", "127.0.0.1"],
+    ["", ""],
+  ] as const) {
+    expect(isSameSite(first, second)).toBe(false);
+  }
 });
 
 describe("checkCdpAllowed", () => {
@@ -82,6 +104,109 @@ describe("checkCdpAllowed", () => {
     expect(check("Network.setCookies", { cookies: [{ url: "https://bank.example/" }] })).toThrow(
       "protected",
     );
+  });
+
+  test("allows only harmless inspection in the Storage domain", () => {
+    for (const command of ["getStorageKey", "getStorageKeyForFrame", "getUsageAndQuota"]) {
+      expect(check(`Storage.${command}`)).not.toThrow();
+    }
+    for (const command of [
+      "clearCookies",
+      "clearDataForStorageKey",
+      "clearSharedStorageEntries",
+      "clearTrustTokens",
+      "deleteSharedStorageEntry",
+      "deleteStorageBucket",
+      "getCookies",
+      "getTrustTokens",
+      "overrideQuotaForOrigin",
+      "resetSharedStorageBudget",
+      "runBounceTrackingMitigations",
+      "setCookies",
+      "setInterestGroupTracking",
+      "setSharedStorageEntry",
+      "trackCacheStorageForOrigin",
+      "getstoragekey",
+      "commandOfTheFuture",
+      "",
+    ]) {
+      expect(check(`Storage.${command}`)).toThrow("blocked CDP operation");
+    }
+  });
+
+  describe("cookie changes", () => {
+    const tabUrl = "https://app.shop.co.uk:8443/cart";
+    const changes = (cookie: object, page = tabUrl) =>
+      ["Network.setCookie", "Network.deleteCookies", "Network.setCookies"].map((method) => {
+        const params = method === "Network.setCookies" ? { cookies: [cookie] } : { ...cookie };
+        return check(method, params, { tabUrl: page });
+      });
+
+    test("work for the host of the page and its parents only", () => {
+      for (const cookie of [
+        { url: "https://app.shop.co.uk/other" },
+        { domain: "app.shop.co.uk" },
+        { domain: ".Shop.co.uk" },
+        { url: tabUrl, domain: "shop.co.uk" },
+      ]) {
+        for (const change of changes(cookie)) {
+          expect(change).not.toThrow();
+        }
+        for (const page of ["", "about:blank", "data:text/html,x", "file:///tmp/a.html"]) {
+          for (const change of changes(cookie, page)) {
+            expect(change).toThrow("blocked CDP operation");
+          }
+        }
+      }
+      for (const cookie of [
+        {},
+        { url: "https://mail.example/" },
+        { url: "https://shop.co.uk/" },
+        { url: "file://app.shop.co.uk/" },
+        { url: "app.shop.co.uk" },
+        { url: 1 },
+        { url: null, domain: "shop.co.uk" },
+        { url: tabUrl, domain: "mail.example" },
+        { url: "https://mail.example/", domain: "shop.co.uk" },
+        { domain: "other.shop.co.uk" },
+        { domain: "hop.co.uk" },
+        { domain: "co.uk" },
+        { domain: ".uk" },
+        { domain: "" },
+        { domain: "." },
+        { domain: "..shop.co.uk" },
+        { domain: ["shop.co.uk"] },
+      ]) {
+        for (const change of changes(cookie)) {
+          expect(change).toThrow("blocked CDP operation");
+        }
+      }
+    });
+
+    test("work on hosts without parents, but never on protected ones", () => {
+      for (const [page, domain] of [
+        ["http://localhost:3000/", "localhost"],
+        ["http://127.0.0.1/", "127.0.0.1"],
+      ] as const) {
+        for (const change of changes({ domain }, page)) {
+          expect(change).not.toThrow();
+        }
+      }
+      for (const change of changes({ domain: "0.0.1" }, "http://127.0.0.1/")) {
+        expect(change).toThrow("blocked CDP operation");
+      }
+      for (const change of changes({ domain: "bank.example" }, "https://bank.example/")) {
+        expect(change).toThrow("protected");
+      }
+    });
+
+    test("fail when one cookie of a list is foreign or malformed", () => {
+      const own = { url: tabUrl };
+      for (const cookies of [undefined, {}, [own, 1], [own, { url: "https://mail.example/" }]]) {
+        const params = cookies === undefined ? {} : { cookies };
+        expect(check("Network.setCookies", params, { tabUrl })).toThrow("blocked CDP operation");
+      }
+    });
   });
 
   test("allows nothing but leaving on a protected page", () => {

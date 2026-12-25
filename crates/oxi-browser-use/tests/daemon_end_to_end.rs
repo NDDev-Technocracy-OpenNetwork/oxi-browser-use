@@ -614,6 +614,24 @@ async fn blocked_commands_never_reach_the_browser() {
         ("Network.getAllCookies", json!({})),
         ("Network.clearBrowserCache", json!({})),
         ("Storage.getCookies", json!({})),
+        ("Storage.runBounceTrackingMitigations", json!({})),
+        (
+            "Storage.clearDataForOrigin",
+            json!({"origin": "https://a.example"}),
+        ),
+        // The tab shows https://a.example/.
+        (
+            "Network.setCookie",
+            json!({"name": "n", "value": "v", "url": "https://mail.example/"}),
+        ),
+        (
+            "Network.setCookies",
+            json!({"cookies": [{"name": "n", "value": "v", "domain": "mail.example"}]}),
+        ),
+        (
+            "Network.deleteCookies",
+            json!({"name": "n", "domain": "example"}),
+        ),
         ("Browser.close", json!({})),
         ("Target.getTargets", json!({})),
         ("Target.closeTarget", json!({"targetId": "T1"})),

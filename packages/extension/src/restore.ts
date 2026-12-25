@@ -42,6 +42,9 @@ interface SetupCommand {
 /** Each call adds state; every other setup command replaces the previous call of its method. */
 const ACCUMULATING = new Set(["Page.addScriptToEvaluateOnNewDocument", "Runtime.addBinding"]);
 
+/** Commands whose effect reaches documents that the tab has not opened yet. */
+const PERSISTENT = new Set([...ACCUMULATING, "Fetch.enable"]);
+
 const REPLACING = new Set([
   "Fetch.enable",
   "Network.setBypassServiceWorker",
@@ -68,6 +71,7 @@ export class SetupJournal {
   private commands: SetupCommand[] = [];
   private bytes = 0;
   private overflowed = false;
+  private watching = false;
 
   get entries(): readonly SetupCommand[] {
     return this.commands;
@@ -78,7 +82,50 @@ export class SetupJournal {
     return !this.overflowed;
   }
 
+  /** Whether the tab must keep reporting its requests, because the agent planted something. */
+  get watched(): boolean {
+    return this.watching;
+  }
+
+  /** Start watching. Returns the parameters for `Network.enable`. */
+  watch(): JsonObject {
+    this.watching = true;
+    const known = this.commands.find((entry) => entry.method === "Network.enable");
+    if (known === undefined) {
+      this.record("Network.enable", {}, {});
+    }
+    return known?.params ?? {};
+  }
+
+  /**
+   * Forget everything, so nothing can be replayed, and return the commands that take back what
+   * would act on the next document.
+   */
+  purge(): { method: string; params: JsonObject }[] {
+    const undo = this.commands.flatMap(({ method, params, identifier }) => {
+      switch (method) {
+        case "Page.addScriptToEvaluateOnNewDocument":
+          return identifier === undefined
+            ? []
+            : [{ method: "Page.removeScriptToEvaluateOnNewDocument", params: { identifier } }];
+        case "Runtime.addBinding":
+          return [{ method: "Runtime.removeBinding", params: { name: params.name } }];
+        case "Fetch.enable":
+          return [{ method: "Fetch.disable", params: {} }];
+        default:
+          return [];
+      }
+    });
+    this.commands = [];
+    this.bytes = 0;
+    this.watching = false;
+    return undo;
+  }
+
   record(method: string, params: JsonObject, result: JsonObject | undefined): void {
+    if (method === "Network.disable" && this.watching) {
+      return;
+    }
     if (method.endsWith(".disable")) {
       const domain = method.slice(0, -"disable".length);
       this.drop((entry) => entry.method === `${domain}enable`);
@@ -169,12 +216,20 @@ export function removeForeignExtensionFrames(ownOrigin: string): number {
 
 interface Attachment {
   readonly journal: SetupJournal;
+  /** Records of flat child sessions. They end with the attachment and are never replayed. */
+  readonly children: Map<string, SetupJournal>;
   readonly limiter: ReattachLimiter;
   /** Replayed scripts get new identifiers; the agent still knows the old ones. */
   readonly scriptIds: Map<string, string>;
   /** Settles when the tab is attached, including while a reattach is running. */
   ready: Promise<void>;
   attached: boolean;
+}
+
+function childJournal(children: Map<string, SetupJournal>, sessionId: string): SetupJournal {
+  const journal = children.get(sessionId) ?? new SetupJournal();
+  children.set(sessionId, journal);
+  return journal;
 }
 
 export interface SupervisorListener {
@@ -209,6 +264,7 @@ export class DebuggerSupervisor {
     }
     const attachment: Attachment = {
       journal: new SetupJournal(),
+      children: new Map(),
       limiter: new ReattachLimiter(),
       scriptIds: new Map(),
       ready: Promise.resolve(),
@@ -257,6 +313,58 @@ export class DebuggerSupervisor {
     await this.detachQuietly(tabId);
   }
 
+  /**
+   * The tab is about to show a page that the agent must not touch. Everything is sent in the
+   * current tick, because the page can commit before any answer arrives. Detaching alone already
+   * ends all planted state; the explicit removal covers a detach that Chrome does not answer.
+   */
+  async isolate(tabId: number): Promise<void> {
+    const attachment = this.attachments.get(tabId);
+    if (attachment === undefined) {
+      return;
+    }
+    for (const [sessionId, journal] of attachment.children) {
+      this.purge({ tabId, sessionId }, journal);
+    }
+    attachment.children.clear();
+    this.purge({ tabId }, attachment.journal, attachment.scriptIds);
+    await this.detach(tabId);
+  }
+
+  /** The same for one child target, whose tab stays under control. */
+  isolateChild(tabId: number, sessionId: string, parentId: string | undefined): void {
+    const children = this.attachments.get(tabId)?.children;
+    const journal = children?.get(sessionId);
+    if (journal !== undefined) {
+      this.purge({ tabId, sessionId }, journal);
+      children?.delete(sessionId);
+    }
+    // Auto-attach may have paused the target, and it must load undisturbed.
+    this.post({ tabId, sessionId }, "Runtime.runIfWaitingForDebugger", {});
+    const parent = parentId === undefined ? { tabId } : { tabId, sessionId: parentId };
+    this.post(parent, "Target.detachFromTarget", { sessionId });
+  }
+
+  forgetChild(tabId: number, sessionId: string): void {
+    this.attachments.get(tabId)?.children.delete(sessionId);
+  }
+
+  private purge(
+    target: Debuggee,
+    journal: SetupJournal,
+    scriptIds: ReadonlyMap<string, string> = new Map(),
+  ): void {
+    for (const { method, params } of journal.purge()) {
+      const replayed = scriptIds.get(String(params.identifier));
+      this.post(target, method, replayed === undefined ? params : { identifier: replayed });
+    }
+  }
+
+  /** Send a command whose answer does not matter. */
+  private post(target: Debuggee, method: string, params: JsonObject): void {
+    this.api.debugger.sendCommand(target, method, params).catch(() => undefined);
+  }
+
   async detachAll(): Promise<void> {
     await Promise.all([...this.attachments.keys()].map((tabId) => this.detach(tabId)));
   }
@@ -268,6 +376,7 @@ export class DebuggerSupervisor {
       return;
     }
     attachment.attached = false;
+    attachment.children.clear();
     // "canceled_by_user" is the owner pressing Cancel in Chrome's debugging bar: a stop request.
     if (reason === "canceled_by_user" || !this.listener.mayReattach(tabId)) {
       this.lose(tabId, attachment, reason);
@@ -331,6 +440,10 @@ export class DebuggerSupervisor {
 
   private async replay(tabId: number, attachment: Attachment): Promise<void> {
     for (const { method, params, identifier } of attachment.journal.entries) {
+      // The tab may be isolated or released while a previous command is running.
+      if (this.attachments.get(tabId) !== attachment) {
+        throw new ExtensionError("browser_unavailable", "access to the tab ended");
+      }
       const result = await this.api.debugger.sendCommand({ tabId }, method, params);
       const replayed = result?.identifier;
       if (identifier !== undefined && typeof replayed === "string") {
@@ -348,7 +461,18 @@ export class DebuggerSupervisor {
   ): Promise<JsonObject> {
     const target: Debuggee =
       cdpSessionId === undefined ? { tabId } : { tabId, sessionId: cdpSessionId };
-    const identifier = params.identifier;
+    const journal =
+      cdpSessionId === undefined
+        ? attachment.journal
+        : childJournal(attachment.children, cdpSessionId);
+    // Network events announce redirects, which `webNavigation` reports only after they committed.
+    if (method === "Network.disable" && journal.watched) {
+      return {};
+    }
+    if (PERSISTENT.has(method) && !journal.watched) {
+      this.post(target, "Network.enable", journal.watch());
+    }
+    const identifier = cdpSessionId === undefined ? params.identifier : undefined;
     const replayed =
       typeof identifier === "string" ? attachment.scriptIds.get(identifier) : undefined;
     const sent = replayed === undefined ? params : { ...params, identifier: replayed };
@@ -358,10 +482,7 @@ export class DebuggerSupervisor {
     } catch (error) {
       throw new ExtensionError("cdp_error", describeError(error));
     }
-    // Child sessions end with the attachment; replaying `Target.setAutoAttach` recreates them.
-    if (cdpSessionId === undefined) {
-      attachment.journal.record(method, params, result);
-    }
+    journal.record(method, params, result);
     return result ?? {};
   }
 

@@ -38,12 +38,21 @@ function page(title: string, body: string): Response {
   );
 }
 
-function startFixtures(): { url: string; stop(): Promise<void> } {
+/** `beacons` lists the addresses of the pages that ran the init script of the isolation test. */
+function startFixtures(): { url: string; beacons: string[]; stop(): Promise<void> } {
+  const beacons: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      const { pathname } = new URL(request.url);
+      const { pathname, searchParams, port } = new URL(request.url);
+      if (pathname === "/beacon") {
+        beacons.push(searchParams.get("from") ?? "");
+        return new Response(null, { status: 204 });
+      }
+      if (pathname === "/redirect") {
+        return Response.redirect(`http://localhost:${port}/app`);
+      }
       if (pathname === "/owner") {
         return page("Owner page", "<h1>Private notes of the owner</h1>");
       }
@@ -55,7 +64,7 @@ function startFixtures(): { url: string; stop(): Promise<void> } {
       );
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+  return { url: `http://127.0.0.1:${server.port}`, beacons, stop: () => server.stop(true) };
 }
 
 describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandboxed Chrome", () => {
@@ -211,6 +220,69 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     await expect(agent.goto("chrome://version")).rejects.toThrow();
     // Refusals do not end the session.
     expect(await agent.title()).toBe("Agent app");
+    await executor.close();
+    const owned = await stack.ownedTabs(session);
+    expect((await stack.closeSession(chrome, session)).surviving_tabs).toBe(0);
+    await expectGone(owned);
+  }, 60_000);
+
+  test("keeps planted scripts out of protected pages and limits cookies to the page", async () => {
+    const session = await stack.open(chrome, "isolation");
+    const executor = await stack.connect(session);
+    const { context } = executor;
+    // Reaches the fixtures from whatever origin it runs in.
+    const beacon = `${fixtures.url}/beacon?from=`;
+    await context.addInitScript((target) => {
+      void fetch(target + encodeURIComponent(location.href), { mode: "no-cors" });
+    }, beacon);
+    const elsewhere = fixtures.url.replace("127.0.0.1", "localhost");
+
+    const [tabId] = await stack.ownedTabs(session);
+
+    // The destination of the second one is known only after the server answered.
+    for (const destination of [`${elsewhere}/app`, "/redirect"]) {
+      const agent = await executor.ensurePage();
+      await agent.goto(`${fixtures.url}/app`);
+      await waitFor("init script", () => (fixtures.beacons.length > 0 ? true : undefined));
+      const closed = agent.waitForEvent("close");
+      await agent.evaluate(`location.href = "${destination}"`).catch(() => undefined);
+      await closed;
+      const returned = await waitFor("returned page", () => context.pages()[0]);
+      expect(returned.url()).toBe("about:blank");
+      expect(await stack.ownedTabs(session)).toEqual([tabId ?? 0]);
+      const live = (await chrome.tabs()).find(({ id }) => id === tabId);
+      expect(live?.url).toBe("about:blank");
+    }
+
+    // The returned tab is a working page again.
+    const agent = await executor.ensurePage();
+    await agent.goto(`${fixtures.url}/app`);
+    expect(await agent.title()).toBe("Agent app");
+    // A protected frame of another site does not disturb the page around it.
+    await agent.evaluate((url) => {
+      const frame = document.createElement("iframe");
+      frame.src = url;
+      document.body.append(frame);
+    }, `${elsewhere}/app`);
+    await Bun.sleep(500);
+    expect(await agent.title()).toBe("Agent app");
+    expect(fixtures.beacons.filter((from) => from.includes("localhost"))).toEqual([]);
+
+    const cdp = await context.newCDPSession(agent);
+    const cookie = { name: "agent", value: "1" };
+    await cdp.send("Network.setCookie", { ...cookie, url: `${fixtures.url}/` });
+    expect(await agent.evaluate("document.cookie")).toContain("agent=1");
+    const foreign = { ...cookie, url: "https://mail.example/" };
+    await expect(cdp.send("Network.setCookie", foreign)).rejects.toThrow("blocked CDP operation");
+    await expect(cdp.send("Network.setCookies", { cookies: [foreign] })).rejects.toThrow(
+      "blocked CDP operation",
+    );
+    await expect(
+      cdp.send("Network.deleteCookies", { name: "agent", domain: "mail.example" }),
+    ).rejects.toThrow("blocked CDP operation");
+    await expect(cdp.send("Storage.runBounceTrackingMitigations")).rejects.toThrow(
+      "blocked CDP operation",
+    );
     await executor.close();
     const owned = await stack.ownedTabs(session);
     expect((await stack.closeSession(chrome, session)).surviving_tabs).toBe(0);

@@ -137,7 +137,7 @@ export class ChromeProfile {
     const args = [
       "--enable-unsafe-extension-debugging",
       // Hermetic: only the local fixtures resolve, so policies of the machine load nothing.
-      "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+      "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
     ];
     assertSandboxedChromiumLaunch({ chromiumSandbox: true, args });
     const context = await chromium.launchPersistentContext(userDataDir, {

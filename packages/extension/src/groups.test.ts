@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { GroupRegistry, sha256Hex } from "./groups.ts";
+import { GroupRegistry, sha256Hex, TOMBSTONE_TTL_MS } from "./groups.ts";
 import type { OwnershipProof } from "./protocol.ts";
 import { FakeChrome, settle } from "./testing/fake-chrome.ts";
 
@@ -17,16 +17,22 @@ describe("tab ownership", () => {
   let released: number[];
   let adopted: number[];
   let registry: GroupRegistry;
+  let now: number;
 
   function createRegistry(): GroupRegistry {
-    return new GroupRegistry(chrome.api, {
-      onAdopted: (_session, tab) => adopted.push(tab.id ?? -1),
-      onReleased: (_session, tabId) => released.push(tabId),
-      onReplaced: () => undefined,
-    });
+    return new GroupRegistry(
+      chrome.api,
+      {
+        onAdopted: (_session, tab) => adopted.push(tab.id ?? -1),
+        onReleased: (_session, tabId) => released.push(tabId),
+        onReplaced: () => undefined,
+      },
+      () => now,
+    );
   }
 
   beforeEach(async () => {
+    now = 0;
     chrome = new FakeChrome();
     released = [];
     adopted = [];
@@ -71,15 +77,111 @@ describe("tab ownership", () => {
     expect(chrome.ghosts).toEqual([]);
   });
 
-  test("closing single tabs ungroups only the last one", async () => {
+  test("ungroups every single tab before it removes it", async () => {
     await registry.open(await proofFor("s1"), "t", "blue");
     const [first = -1] = registry.tabIds("s1");
     const { id: second = -1 } = await registry.createTab("s1", "https://example.com/");
     chrome.log.length = 0;
     expect(await registry.closeTab("s1", second)).toBe(true);
     expect(await registry.closeTab("s1", first)).toBe(true);
-    expect(chrome.log).toEqual([`remove:${second}`, `ungroup:${first}`, `remove:${first}`]);
+    expect(chrome.log).toEqual([
+      `ungroup:${second}`,
+      `remove:${second}`,
+      `ungroup:${first}`,
+      `remove:${first}`,
+    ]);
     expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("leaves no ghost when the other tab vanishes while one is being closed", async () => {
+    await registry.open(await proofFor("s1"), "t", "blue");
+    const [first = -1] = registry.tabIds("s1");
+    const { id: second = -1 } = await registry.createTab("s1", "https://example.com/");
+    const { remove } = chrome.api.tabs;
+    chrome.api.tabs.remove = async (ids) => {
+      // The owner drags the other tab out of the group at the last moment.
+      chrome.api.tabs.remove = remove;
+      await chrome.api.tabs.ungroup([first]);
+      await remove(ids);
+    };
+    expect(await registry.closeTab("s1", second)).toBe(true);
+    expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("keeps a tab that Chrome does not ungroup instead of leaving a ghost", async () => {
+    await registry.open(await proofFor("s1"), "t", "blue");
+    const [tab = -1] = registry.tabIds("s1");
+    chrome.ungroupFailures = 5;
+    expect(registry.closeTab("s1", tab)).rejects.toThrow("dragging");
+    await settle(600);
+    expect(chrome.liveTabIds()).toEqual([tab]);
+    expect(registry.owns("s1", tab)).toBe(true);
+  });
+
+  test("a closing session refuses commands before its tabs are released", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [tab = -1] = registry.tabIds("s1");
+    const owned: boolean[] = [];
+    await registry.close(proof, false, async () => {
+      owned.push(registry.owns("s1", tab));
+    });
+    expect(owned).toEqual([false]);
+  });
+
+  test("closes popups that Chrome reports during or after the end of their session", async () => {
+    const proof = await proofFor("s1");
+    const { groupId } = await registry.open(proof, "t", "blue");
+    const [source = -1] = registry.tabIds("s1");
+    const userTab = chrome.openUserTab("https://mail.example/");
+    const during = chrome.openUserTab("https://example.com/during");
+    let adoption: Promise<void> | undefined;
+    await registry.close(proof, false, async () => {
+      adoption = registry.adopt(source, during);
+    });
+    await adoption;
+    expect(registry.activeCount).toBe(0);
+
+    // Chrome puts a tab into the group of its opener.
+    chrome.groups.set(groupId, { id: groupId, windowId: 1, title: "", color: "blue" });
+    const after = chrome.openUserTab("https://example.com/after", groupId);
+    now = TOMBSTONE_TTL_MS - 1;
+    await registry.adopt(source, after);
+    // A popup of the popup is no safer.
+    const nested = chrome.openUserTab("https://example.com/nested");
+    await registry.adopt(after, nested);
+    expect(chrome.liveTabIds()).toEqual([userTab]);
+    expect(chrome.ghosts).toEqual([]);
+    expect(adopted).toEqual([]);
+  });
+
+  test("closes popups while a stuck tab keeps its session closing", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [stuck = -1] = registry.tabIds("s1");
+    chrome.stuckTabs.add(stuck);
+    await registry.close(proof, false, noDetach);
+    now = TOMBSTONE_TTL_MS * 2;
+    await registry.adopt(stuck, chrome.openUserTab("https://example.com/popup"));
+    expect(chrome.liveTabIds()).toEqual([stuck]);
+  });
+
+  test("leaves popups alone after the tombstone expired or the tabs went to the owner", async () => {
+    const closed = await proofFor("s1");
+    await registry.open(closed, "t", "blue");
+    const [first = -1] = registry.tabIds("s1");
+    await registry.close(closed, false, noDetach);
+    now = TOMBSTONE_TTL_MS;
+    const late = chrome.openUserTab("https://example.com/late");
+    await registry.adopt(first, late);
+
+    const kept = await proofFor("s2");
+    await registry.open(kept, "t", "blue");
+    const [second = -1] = registry.tabIds("s2");
+    await registry.close(kept, true, noDetach);
+    const own = chrome.openUserTab("https://example.com/own");
+    await registry.adopt(second, own);
+    expect(chrome.liveTabIds()).toEqual([late, second, own]);
   });
 
   test("reports tabs that Chrome did not close and lets a retry finish", async () => {

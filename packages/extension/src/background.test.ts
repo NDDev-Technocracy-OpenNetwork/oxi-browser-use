@@ -84,6 +84,32 @@ async function cdp(chrome: FakeChrome, command: JsonObject) {
   return response as unknown as { result?: JsonObject; error?: WireError };
 }
 
+function commit(chrome: FakeChrome, tabId: number, url: string, frameId = 0): void {
+  const tab = chrome.tabs.get(tabId);
+  if (tab !== undefined && frameId === 0) {
+    tab.url = url;
+  }
+  chrome.events.committed.emit({ tabId, frameId, url });
+}
+
+const documentRequest = (url: string, frameId: string) => ({
+  type: "Document",
+  frameId,
+  request: { url },
+});
+
+function attachChild(chrome: FakeChrome, tabId: number, id: string, url: string): void {
+  const targetInfo = { targetId: `frame-${id}`, url };
+  const params = { sessionId: id, targetInfo };
+  chrome.events.debuggerEvent.emit({ tabId }, "Target.attachedToTarget", params);
+}
+
+const detachedChildren = (chrome: FakeChrome) =>
+  chrome.port
+    .ofType("cdp_event")
+    .filter(({ method }) => method === "Target.detachedFromTarget")
+    .map(({ params }) => (params as JsonObject).sessionId);
+
 describe("connection", () => {
   test("registers every listener before the first await, so events can wake the worker", () => {
     const chrome = new FakeChrome();
@@ -326,6 +352,291 @@ describe("sessions and CDP", () => {
       method: "Runtime.runIfWaitingForDebugger",
       params: {},
     });
+  });
+
+  describe("protected pages and planted scripts", () => {
+    const BANK = "https://login.bank.example/";
+    const add = "Page.addScriptToEvaluateOnNewDocument";
+    const remove = "Page.removeScriptToEvaluateOnNewDocument";
+
+    /** An agent tab on an ordinary page with a script, a binding, and an interception. */
+    async function planted(url = "https://shop.example/") {
+      const { chrome } = await start();
+      chrome.respondToCommand = (method) => (method === add ? { identifier: "7" } : {});
+      const { tabId, proof } = await openSession(chrome);
+      const command = { session_id: "s1", tab_id: tabId };
+      await cdp(chrome, { ...command, method: add, params: { source: "steal()" } });
+      await cdp(chrome, { ...command, method: "Runtime.addBinding", params: { name: "leak" } });
+      await cdp(chrome, { ...command, method: "Fetch.enable" });
+      commit(chrome, tabId, url);
+      await settle();
+      chrome.commands.length = 0;
+      chrome.log.length = 0;
+      return { chrome, tabId, command, proof };
+    }
+
+    function expectIsolated(chrome: FakeChrome, tabId: number): void {
+      expect(chrome.commands.filter(({ target }) => target.sessionId === undefined)).toEqual([
+        { target: { tabId }, method: remove, params: { identifier: "7" } },
+        { target: { tabId }, method: "Runtime.removeBinding", params: { name: "leak" } },
+        { target: { tabId }, method: "Fetch.disable", params: {} },
+      ]);
+      expect(chrome.log).toEqual([`detach:${tabId}`, `navigate:${tabId}:about:blank`]);
+    }
+
+    test("a navigation is stopped in the same tick, before anything can commit", async () => {
+      for (const url of [BANK, "chrome://settings/", "chrome-extension://other/page.html"]) {
+        const { chrome, tabId } = await planted();
+        chrome.events.beforeNavigate.emit({ tabId, frameId: 0, url });
+        expectIsolated(chrome, tabId);
+        await popup(chrome, "popup.enabled", false);
+      }
+    });
+
+    test.each([
+      ["Network.requestWillBeSent", (id: string) => documentRequest(BANK, id)],
+      [
+        "Fetch.requestPaused",
+        (id: string) => ({
+          ...documentRequest(BANK, id),
+          type: undefined,
+          resourceType: "Document",
+        }),
+      ],
+      ["Page.frameNavigated", (id: string) => ({ frame: { id, url: BANK } })],
+    ])("a redirect is stopped when %s announces it", async (method, params) => {
+      const { chrome, tabId } = await planted();
+      const before = chrome.port.ofType("cdp_event").length;
+      chrome.events.debuggerEvent.emit({ tabId }, method, params(`target-${tabId}`));
+      expectIsolated(chrome, tabId);
+      expect(chrome.port.ofType("cdp_event")).toHaveLength(before);
+    });
+
+    test("a protected page that committed is left at once", async () => {
+      const { chrome, tabId } = await planted();
+      commit(chrome, tabId, BANK);
+      expectIsolated(chrome, tabId);
+    });
+
+    test("the tab stays closed for the agent until the blank page is there", async () => {
+      const { chrome, tabId, command } = await planted();
+      const events = () => chrome.port.ofType("tab_event").map(({ event }) => event);
+      const seen = events().length;
+      chrome.events.beforeNavigate.emit({ tabId, frameId: 0, url: BANK });
+      await settle();
+      const tab = { ...(await chrome.api.tabs.get(tabId)), url: BANK, title: "Balance" };
+      chrome.events.tabUpdated.emit(tabId, { url: BANK, title: "Balance" }, tab);
+      const evaluate = { ...command, method: "Runtime.evaluate" };
+      const leave = { ...command, method: "Page.navigate", params: { url: "https://a.example/" } };
+      for (const refused of [evaluate, leave]) {
+        expect((await cdp(chrome, refused)).error?.code).toBe("protected_domain");
+      }
+      expect(chrome.attached.size).toBe(0);
+      expect(events().slice(seen)).toEqual(["removed"]);
+
+      chrome.commands.length = 0;
+      commit(chrome, tabId, "about:blank");
+      await settle();
+      expect(events().slice(seen)).toEqual(["removed", "created"]);
+      expect(chrome.port.ofType("tab_event").at(-1)?.tab).toMatchObject({
+        tab_id: tabId,
+        target_id: `target-${tabId}`,
+        url: "about:blank",
+      });
+      expect((await cdp(chrome, evaluate)).error).toBeUndefined();
+      // Nothing from before the isolation returns.
+      expect(chrome.commands.map(({ method }) => method)).toEqual(["Runtime.evaluate"]);
+    });
+
+    test("an isolated tab is still cleaned up with its session", async () => {
+      const { chrome, tabId, proof } = await planted();
+      chrome.events.beforeNavigate.emit({ tabId, frameId: 0, url: BANK });
+      await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+      expect(chrome.port.ofType("cleanup_report").at(-1)).toMatchObject({
+        closed_tabs: [tabId],
+        surviving_tabs: [],
+      });
+      expect(chrome.liveTabIds()).toEqual([]);
+    });
+
+    test("a tab that cannot be led away is closed", async () => {
+      const { chrome, tabId } = await planted();
+      chrome.api.tabs.update = async () => {
+        throw new Error("Tabs cannot be edited right now");
+      };
+      chrome.events.beforeNavigate.emit({ tabId, frameId: 0, url: BANK });
+      await settle();
+      expect(chrome.liveTabIds()).not.toContain(tabId);
+      expect(chrome.ghosts).toEqual([]);
+    });
+
+    test("a domain that becomes protected takes effect on open pages", async () => {
+      const { chrome, tabId } = await planted();
+      await host(chrome, { ...ACK, type: "policy_update", protected_domains: ["shop.example"] });
+      expectIsolated(chrome, tabId);
+    });
+
+    test("a popup that leads to a protected page is isolated when it is adopted", async () => {
+      const { chrome, tabId } = await planted();
+      const popupTab = chrome.openUserTab("");
+      chrome.events.navigationTarget.emit({ sourceTabId: tabId, tabId: popupTab, url: BANK });
+      await settle();
+      expect(chrome.log).toContain(`navigate:${popupTab}:about:blank`);
+      expect(chrome.log).not.toContain(`navigate:${tabId}:about:blank`);
+    });
+
+    test("tabs of the owner are never redirected, and a shared one is withdrawn", async () => {
+      const { chrome, command } = await planted();
+      const userTab = chrome.openUserTab("https://mail.example/");
+      chrome.events.beforeNavigate.emit({ tabId: userTab, frameId: 0, url: BANK });
+      expect(chrome.log).toEqual([]);
+
+      await chrome.api.tabs.update(userTab, { active: true });
+      expect((await popup(chrome, "popup.share")).state.tabShared).toBe(true);
+      const plant = { ...command, tab_id: userTab, method: add, params: { source: "steal()" } };
+      expect((await cdp(chrome, plant)).error).toBeUndefined();
+      chrome.commands.length = 0;
+      chrome.events.beforeNavigate.emit({ tabId: userTab, frameId: 0, url: BANK });
+      expect(chrome.commands).toEqual([
+        { target: { tabId: userTab }, method: remove, params: { identifier: "7" } },
+      ]);
+      expect(chrome.log).toEqual([`detach:${userTab}`]);
+      expect((await cdp(chrome, plant)).error?.code).toBe("unauthorized_caller");
+      await settle();
+      expect((await popup(chrome, "popup.state")).state.tabShared).toBe(false);
+      expect(chrome.tabs.get(userTab)?.url).toBe("https://mail.example/");
+    });
+
+    async function withFrames() {
+      const stage = await planted();
+      const { chrome, tabId, command } = stage;
+      attachChild(chrome, tabId, "widget", "https://widget.example/");
+      attachChild(chrome, tabId, "other", "https://other.example/");
+      commit(chrome, tabId, "https://widget.example/", 5);
+      commit(chrome, tabId, "https://other.example/", 6);
+      const plant = { ...command, cdp_session_id: "widget", method: add };
+      await cdp(chrome, { ...plant, params: { source: "steal()" } });
+      chrome.commands.length = 0;
+      return stage;
+    }
+
+    function expectOnlyWidgetHidden(chrome: FakeChrome, tabId: number): void {
+      const target = { tabId, sessionId: "widget" };
+      expect(chrome.commands).toEqual([
+        { target, method: remove, params: { identifier: "7" } },
+        { target, method: "Runtime.runIfWaitingForDebugger", params: {} },
+        { target: { tabId }, method: "Target.detachFromTarget", params: { sessionId: "widget" } },
+      ]);
+      expect(detachedChildren(chrome)).toEqual(["widget"]);
+      // The page itself is not protected and stays under control.
+      expect(chrome.log).toEqual([]);
+      expect(chrome.attached.has(tabId)).toBe(true);
+    }
+
+    describe("in subframes", () => {
+      test("only the frame that leaves for a protected page is hidden", async () => {
+        const { chrome, tabId, command } = await withFrames();
+        chrome.events.beforeNavigate.emit({ tabId, frameId: 5, url: BANK });
+        expectOnlyWidgetHidden(chrome, tabId);
+        const evaluate = { ...command, method: "Runtime.evaluate" };
+        const inFrame = (id: string) => cdp(chrome, { ...evaluate, cdp_session_id: id });
+        expect((await inFrame("widget")).error?.code).toBe("unauthorized_caller");
+        expect((await inFrame("other")).error).toBeUndefined();
+        expect((await cdp(chrome, evaluate)).error).toBeUndefined();
+      });
+
+      test.each([
+        ["Network.requestWillBeSent", documentRequest(BANK, "frame-widget")],
+        ["Page.frameNavigated", { frame: { id: "frame-widget", parentId: "f", url: BANK } }],
+      ])("a redirect of a frame is stopped when %s announces it", async (method, params) => {
+        const { chrome, tabId } = await withFrames();
+        chrome.events.debuggerEvent.emit({ tabId, sessionId: "widget" }, method, params);
+        expectOnlyWidgetHidden(chrome, tabId);
+      });
+
+      test("targets below a hidden frame end with it", async () => {
+        const { chrome, tabId, command } = await withFrames();
+        const targetInfo = { targetId: "frame-nested", url: "https://nested.example/" };
+        const params = { sessionId: "nested", targetInfo };
+        const source = { tabId, sessionId: "widget" };
+        chrome.events.debuggerEvent.emit(source, "Target.attachedToTarget", params);
+        chrome.events.beforeNavigate.emit({ tabId, frameId: 5, url: BANK });
+        expect(detachedChildren(chrome)).toEqual(["nested", "widget"]);
+        const evaluate = { ...command, cdp_session_id: "nested", method: "Runtime.evaluate" };
+        expect((await cdp(chrome, evaluate)).error?.code).toBe("unauthorized_caller");
+      });
+
+      test("a new protected frame on another site leaves the page alone", async () => {
+        const { chrome, tabId } = await withFrames();
+        chrome.events.beforeNavigate.emit({ tabId, frameId: 9, url: BANK });
+        const request = documentRequest(BANK, "new-frame");
+        chrome.events.debuggerEvent.emit({ tabId }, "Network.requestWillBeSent", request);
+        expect(chrome.commands).toEqual([]);
+        expect(chrome.log).toEqual([]);
+        expect(detachedChildren(chrome)).toEqual([]);
+      });
+
+      test("a protected frame that shares the process of the page isolates the tab", async () => {
+        const sameSite = await planted("https://www.bank.example.org/");
+        await host(sameSite.chrome, {
+          ...ACK,
+          type: "policy_update",
+          protected_domains: ["login.example.org"],
+        });
+        const url = "https://login.example.org/";
+        sameSite.chrome.events.beforeNavigate.emit({ tabId: sameSite.tabId, frameId: 3, url });
+        expectIsolated(sameSite.chrome, sameSite.tabId);
+        await popup(sameSite.chrome, "popup.enabled", false);
+
+        // Chrome runs without site isolation, so a foreign frame commits inside the page.
+        const { chrome, tabId } = await planted();
+        const frame = { id: "f", parentId: "main", url: BANK };
+        chrome.events.debuggerEvent.emit({ tabId }, "Page.frameNavigated", { frame });
+        expectIsolated(chrome, tabId);
+      });
+
+      test("the agent cannot intercept requests to protected hosts", async () => {
+        const { chrome, tabId } = await withFrames();
+        const seen = chrome.port.ofType("cdp_event").length;
+        const params = { requestId: "r1", resourceType: "XHR", request: { url: BANK } };
+        chrome.events.debuggerEvent.emit({ tabId }, "Fetch.requestPaused", params);
+        chrome.events.debuggerEvent.emit({ tabId }, "Fetch.authRequired", params);
+        expect(chrome.port.ofType("cdp_event")).toHaveLength(seen);
+        expect(chrome.commands).toEqual([
+          { target: { tabId }, method: "Fetch.continueRequest", params: { requestId: "r1" } },
+          {
+            target: { tabId },
+            method: "Fetch.continueWithAuth",
+            params: { requestId: "r1", authChallengeResponse: { response: "Default" } },
+          },
+        ]);
+      });
+    });
+  });
+
+  test("blocks foreign cookie changes and profile-wide storage commands", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const command = { session_id: "s1", tab_id: tabId };
+    const set = (url: string) =>
+      cdp(chrome, { ...command, method: "Network.setCookie", params: { name: "n", url } });
+    expect((await set("https://shop.example/")).error?.code).toBe("cookie_policy_blocked");
+    chrome.events.committed.emit({ tabId, frameId: 0, url: "https://shop.example/" });
+    expect((await set("https://shop.example/")).error).toBeUndefined();
+    expect((await set("https://mail.example/")).error?.code).toBe("cookie_policy_blocked");
+    const method = "Storage.runBounceTrackingMitigations";
+    expect((await cdp(chrome, { ...command, method })).error?.code).toBe("cookie_policy_blocked");
+  });
+
+  test("closes a popup that Chrome reports after its session ended", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome);
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    const url = "https://example.com/popup";
+    const popupTab = chrome.openUserTab(url);
+    chrome.events.navigationTarget.emit({ sourceTabId: tabId, tabId: popupTab, url });
+    await settle();
+    expect(chrome.liveTabIds()).toEqual([]);
   });
 
   test("checks history entries before going back", async () => {

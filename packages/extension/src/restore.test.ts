@@ -69,6 +69,9 @@ describe("ReattachLimiter", () => {
   });
 });
 
+const sent = (chrome: FakeChrome) =>
+  chrome.commands.map(({ target, method, params }) => [target.sessionId, method, params]);
+
 describe("DebuggerSupervisor", () => {
   let chrome: FakeChrome;
   let tab: number;
@@ -113,8 +116,11 @@ describe("DebuggerSupervisor", () => {
   test("maps script identifiers that change during a replay", async () => {
     let next = 0;
     chrome.respondToCommand = (method) => {
+      if (method !== "Page.addScriptToEvaluateOnNewDocument") {
+        return {};
+      }
       next += 1;
-      return method === "Page.addScriptToEvaluateOnNewDocument" ? { identifier: String(next) } : {};
+      return { identifier: String(next) };
     };
     const add = "Page.addScriptToEvaluateOnNewDocument";
     expect(await supervisor.send(tab, undefined, add, { source: "a" })).toEqual({
@@ -124,9 +130,105 @@ describe("DebuggerSupervisor", () => {
     const remove = "Page.removeScriptToEvaluateOnNewDocument";
     await supervisor.send(tab, undefined, remove, { identifier: "1" });
     expect(chrome.commands.at(-1)?.params).toEqual({ identifier: "2" });
+    chrome.commands.length = 0;
     dropAttachment("target_closed");
     await settle();
-    expect(chrome.commands.at(-1)?.method).toBe(remove);
+    expect(chrome.commands.map(({ method }) => method)).toEqual(["Network.enable"]);
+  });
+
+  describe("isolation", () => {
+    const add = "Page.addScriptToEvaluateOnNewDocument";
+    const remove = "Page.removeScriptToEvaluateOnNewDocument";
+
+    beforeEach(() => {
+      let next = 0;
+      chrome.respondToCommand = (method) => {
+        next += method === add ? 1 : 0;
+        return method === add ? { identifier: `script-${next}` } : {};
+      };
+    });
+
+    test("takes back everything planted and replays nothing", async () => {
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      await supervisor.send(tab, undefined, add, { source: "b" });
+      await supervisor.send(tab, undefined, remove, { identifier: "script-1" });
+      await supervisor.send(tab, undefined, "Runtime.addBinding", { name: "leak" });
+      await supervisor.send(tab, undefined, "Fetch.enable", { patterns: [] });
+      await supervisor.send(tab, "child", add, { source: "c" });
+      chrome.commands.length = 0;
+      chrome.log.length = 0;
+
+      const done = supervisor.isolate(tab);
+      // Nothing waits for an answer: the protected page may commit in the meantime.
+      expect(sent(chrome)).toEqual([
+        ["child", remove, { identifier: "script-3" }],
+        [undefined, remove, { identifier: "script-2" }],
+        [undefined, "Runtime.removeBinding", { name: "leak" }],
+        [undefined, "Fetch.disable", {}],
+      ]);
+      expect(chrome.log).toEqual([`detach:${tab}`]);
+      expect(supervisor.isAttached(tab)).toBe(false);
+      await done;
+
+      chrome.commands.length = 0;
+      await supervisor.send(tab, undefined, "Page.enable", {});
+      expect(sent(chrome)).toEqual([[undefined, "Page.enable", {}]]);
+    });
+
+    test("removes scripts under the identifiers of their replay", async () => {
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      dropAttachment("target_closed");
+      await settle();
+      chrome.commands.length = 0;
+      await supervisor.isolate(tab);
+      expect(sent(chrome)).toEqual([[undefined, remove, { identifier: "script-2" }]]);
+    });
+
+    test("stops a replay that is running", async () => {
+      await supervisor.send(tab, undefined, "Page.enable", {});
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      chrome.commands.length = 0;
+      const { sendCommand } = chrome.api.debugger;
+      chrome.api.debugger.sendCommand = (target, method, params) => {
+        if (method === "Page.enable") {
+          void supervisor.isolate(tab);
+          chrome.attached.add(tab);
+        }
+        return sendCommand(target, method, params);
+      };
+      dropAttachment("target_closed");
+      await settle();
+      expect(chrome.commands.map(({ method }) => method)).not.toContain(add);
+      expect(chrome.attached.size).toBe(0);
+    });
+
+    test("ends one child target and keeps the tab", async () => {
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      await supervisor.send(tab, "child", add, { source: "b" });
+      chrome.commands.length = 0;
+      supervisor.isolateChild(tab, "child", undefined);
+      expect(sent(chrome)).toEqual([
+        ["child", remove, { identifier: "script-2" }],
+        ["child", "Runtime.runIfWaitingForDebugger", {}],
+        [undefined, "Target.detachFromTarget", { sessionId: "child" }],
+      ]);
+      expect(supervisor.isAttached(tab)).toBe(true);
+    });
+
+    test("keeps request events on while something is planted, to notice redirects", async () => {
+      const methods = () => chrome.commands.map(({ method }) => method);
+      await supervisor.send(tab, undefined, "Network.enable", {});
+      await supervisor.send(tab, undefined, "Network.disable", {});
+      expect(methods()).toEqual(["Network.enable", "Network.disable"]);
+      chrome.commands.length = 0;
+      await supervisor.send(tab, undefined, add, { source: "a" });
+      await supervisor.send(tab, undefined, "Network.disable", {});
+      expect(methods()).toEqual(["Network.enable", add]);
+      chrome.commands.length = 0;
+      dropAttachment("target_closed");
+      await settle();
+      expect(methods().toSorted()).toEqual(["Network.enable", add]);
+    });
   });
 
   test("gives up after five failed attempts", async () => {

@@ -18,6 +18,8 @@ const API_TIMEOUT_MS = 5_000;
 const REMOVE_TIMEOUT_MS = 3_000;
 const RETRIES = 5;
 const RETRY_DELAY_MS = 100;
+/** How long a removed tab is remembered. Chrome reports the popups of a page asynchronously. */
+export const TOMBSTONE_TTL_MS = 15_000;
 const GROUP_COLORS = "grey blue red yellow green pink purple cyan orange".split(" ");
 
 interface OwnedTab {
@@ -33,7 +35,7 @@ interface SessionGroup {
   readonly color: string;
   groupId: number;
   tabs: OwnedTab[];
-  /** Set once cleanup started: its tabs are already outside the group. */
+  /** Set once cleanup started: no command, popup, or regrouping can use the session any more. */
   closing: boolean;
 }
 
@@ -111,10 +113,14 @@ export class GroupRegistry {
   private anchors: GroupAnchor[] = [];
   private review: ReviewGroup[] = [];
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly now: () => number;
+  /** Removed agent tabs and when to forget them. A popup of such a tab has no session to join. */
+  private readonly recentlyClosedTabs = new Map<number, number>();
 
-  constructor(api: ChromeApi, listener: GroupListener) {
+  constructor(api: ChromeApi, listener: GroupListener, now: () => number = Date.now) {
     this.api = api;
     this.listener = listener;
+    this.now = now;
   }
 
   get activeCount(): number {
@@ -228,14 +234,13 @@ export class GroupRegistry {
       if (tab === undefined) {
         throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
       }
+      // Always, not only for the last tab: another tab can leave the group at any moment, and
+      // removing the last grouped tab would leave a ghost in Chrome's saved tab groups.
       if (tab.grouped) {
-        const members = await this.call(this.api.tabs.query({ groupId: session.groupId }));
-        if (members.every((member) => member.id === tabId)) {
-          await this.ungroup([tabId]);
-          tab.grouped = false;
-        }
+        await this.ungroup([tabId]);
+        tab.grouped = false;
+        await this.save();
       }
-      session.tabs = session.tabs.map((entry) => (entry.id === tabId ? tab : entry));
       const survivors = await this.removeTabs([tabId]);
       session.tabs = session.tabs.filter((entry) => entry.id !== tabId || survivors.length > 0);
       await this.save();
@@ -257,6 +262,8 @@ export class GroupRegistry {
       if (session === undefined) {
         return this.report(proof, [], await this.unproven(proof));
       }
+      // Before the first await: from here on no command can reach the tabs again.
+      session.closing = true;
       const owned = await this.liveTabs(session);
       await beforeClose(owned.map((tab) => tab.id));
       if (keepTabs) {
@@ -302,13 +309,19 @@ export class GroupRegistry {
   /** A page in `sourceTabId` opened `tabId`. Chrome reports only page-initiated tabs this way. */
   adopt(sourceTabId: number, tabId: number): Promise<void> {
     return this.exclusive(async () => {
-      const owner = this.sessionOf(sourceTabId);
-      const session = owner === undefined ? undefined : this.sessions.get(owner);
-      if (session === undefined || this.sessionOf(tabId) !== undefined) {
+      if (this.sessionOf(tabId) !== undefined) {
+        return;
+      }
+      const session = this.sessions.get(this.sessionOf(sourceTabId) ?? "");
+      if (session === undefined) {
+        // The session ended before Chrome reported the popup, so nothing else would close it.
+        if ((this.recentlyClosedTabs.get(sourceTabId) ?? 0) > this.now()) {
+          await this.discard(tabId);
+        }
         return;
       }
       if (session.closing || session.tabs.length >= MAX_TABS_PER_SESSION) {
-        await this.removeTabs([tabId]);
+        await this.discard(tabId);
         return;
       }
       const entry: OwnedTab = { id: tabId, grouped: false };
@@ -468,6 +481,7 @@ export class GroupRegistry {
 
   /** Ungroup, then remove, then read back. Returns the owned tabs that still exist. */
   private async removeOwned(session: SessionGroup): Promise<number[]> {
+    session.closing = true;
     session.tabs = await this.liveTabs(session);
     const grouped = session.tabs.filter((tab) => tab.grouped);
     // Removing the last tab of a group leaves a ghost in Chrome's saved tab groups. A tab whose
@@ -480,7 +494,6 @@ export class GroupRegistry {
     for (const tab of grouped) {
       tab.grouped = false;
     }
-    session.closing = true;
     await this.save();
     const survivors = await this.removeTabs(session.tabs.map((tab) => tab.id));
     session.tabs = session.tabs.filter((tab) => survivors.includes(tab.id));
@@ -505,7 +518,17 @@ export class GroupRegistry {
     }
   }
 
+  /** Close a popup that no session may keep. It can have inherited the group of its opener. */
+  private async discard(tabId: number): Promise<void> {
+    const tab = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
+    if (tab !== undefined && tab.groupId !== NO_GROUP) {
+      await this.ungroup([tabId]).catch(() => undefined);
+    }
+    await this.removeTabs([tabId]);
+  }
+
   private async removeTabs(tabIds: number[]): Promise<number[]> {
+    this.bury(tabIds);
     // One call per tab: Chrome stops a batch at the first tab that no longer exists.
     await Promise.allSettled(
       tabIds.map((id) => withTimeout(this.api.tabs.remove([id]), REMOVE_TIMEOUT_MS, "tab removal")),
@@ -517,6 +540,18 @@ export class GroupRegistry {
         return survivors;
       }
       await delay(RETRY_DELAY_MS);
+    }
+  }
+
+  private bury(tabIds: number[]): void {
+    const now = this.now();
+    for (const [tabId, expiry] of this.recentlyClosedTabs) {
+      if (expiry <= now) {
+        this.recentlyClosedTabs.delete(tabId);
+      }
+    }
+    for (const tabId of tabIds) {
+      this.recentlyClosedTabs.set(tabId, now + TOMBSTONE_TTL_MS);
     }
   }
 
