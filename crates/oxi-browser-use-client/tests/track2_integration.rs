@@ -2053,6 +2053,7 @@ async fn router_session_login_enforces_caller_policy_strips_token_and_emits_tele
         session_id: opened.session_id.clone(),
         recovery_digest: opened.recovery_digest.clone(),
         allowed_origin: "https://app.example".to_owned(),
+        allowed_auth_origins: vec![],
         login_url: "https://app.example/login".to_owned(),
         authenticated_url_prefix: "/dashboard".to_owned(),
         tab_id: None,

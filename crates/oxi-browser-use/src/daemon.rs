@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use oxi_browser_use_contract::{
-    AuthorizedLoginOutcome, AuthorizedLoginRequest, CleanupReport, MAX_OWNER_TAB_AUDIT_ENTRIES,
-    MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, PROTOCOL_VERSION,
-    Refusal, Reply, Request, RoutineConsentGrant, TargetRef, TargetStatus, TaskIdentity,
-    TelemetryMode,
+    AuthorizedLoginOutcome, AuthorizedLoginRequest, CleanupReport, MAX_ALLOWED_AUTH_ORIGINS,
+    MAX_OWNER_TAB_AUDIT_ENTRIES, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease,
+    OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request, RoutineConsentGrant, TargetRef,
+    TargetStatus, TaskIdentity, TelemetryMode,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, read_json_line,
@@ -1800,8 +1800,13 @@ impl Inner {
             });
         }
         request.validate()?;
-        let (canonical_origin, canonical_login_url, canonical_auth_prefix, grants) =
-            canonicalize_login_scope(&request, &self.options.config.settings.protected_domains)?;
+        let (
+            canonical_origin,
+            canonical_auth_origins,
+            canonical_login_url,
+            canonical_auth_prefix,
+            grants,
+        ) = canonicalize_login_scope(&request, &self.options.config.settings.protected_domains)?;
 
         let entry = self.proven_session(&request.session_id, &request.recovery_digest)?;
         if !self.matches(&entry.key, &request.target) {
@@ -1844,6 +1849,7 @@ impl Inner {
 
         let params = SessionLoginParams {
             allowed_origin: canonical_origin,
+            allowed_auth_origins: canonical_auth_origins,
             login_url: canonical_login_url,
             authenticated_url_prefix: canonical_auth_prefix,
             tab_id: request.tab_id,
@@ -2341,6 +2347,11 @@ fn canonicalize_owner_tab_scope(
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(Refusal::ProtectedDomain);
     }
+    if parsed.host_str().is_none_or(|host| host.contains('*')) {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "allowed_origin must not contain wildcards".to_owned(),
+        });
+    }
     if !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -2399,10 +2410,18 @@ fn canonicalize_owner_tab_scope(
     Ok((canonical_origin, canonical_prefix))
 }
 
+type CanonicalLoginScope = (
+    String,
+    Vec<String>,
+    String,
+    String,
+    Vec<RoutineConsentGrant>,
+);
+
 fn canonicalize_login_scope(
     request: &AuthorizedLoginRequest,
     protected_domains: &[String],
-) -> Result<(String, String, String, Vec<RoutineConsentGrant>), Refusal> {
+) -> Result<CanonicalLoginScope, Refusal> {
     let (canonical_origin, canonical_prefix) = canonicalize_owner_tab_scope(
         &request.allowed_origin,
         Some(request.authenticated_url_prefix.as_str()),
@@ -2411,6 +2430,34 @@ fn canonicalize_login_scope(
     let canonical_auth_prefix = canonical_prefix.ok_or_else(|| Refusal::InvalidConfiguration {
         detail: "authenticated_url_prefix is required".to_owned(),
     })?;
+    if request.allowed_auth_origins.len() > MAX_ALLOWED_AUTH_ORIGINS {
+        return Err(Refusal::InvalidConfiguration {
+            detail: format!(
+                "allowed_auth_origins must contain at most {MAX_ALLOWED_AUTH_ORIGINS} origins"
+            ),
+        });
+    }
+    let mut canonical_auth_origins = Vec::with_capacity(request.allowed_auth_origins.len());
+    for raw_hop in &request.allowed_auth_origins {
+        let (hop_origin, _) = canonicalize_owner_tab_scope(raw_hop, None, protected_domains)?;
+        if hop_origin == canonical_origin {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "allowed_auth_origins must not duplicate allowed_origin".to_owned(),
+            });
+        }
+        if canonical_auth_origins
+            .iter()
+            .any(|seen| seen == &hop_origin)
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "allowed_auth_origins must not contain duplicate origins".to_owned(),
+            });
+        }
+        canonical_auth_origins.push(hop_origin);
+    }
+    let is_approved_origin = |candidate: &str| {
+        candidate == canonical_origin || canonical_auth_origins.iter().any(|hop| hop == candidate)
+    };
     let trimmed_login = request.login_url.trim();
     check_navigation_url(trimmed_login, protected_domains)?;
     let parsed_login = Url::parse(trimmed_login).map_err(|_| Refusal::InvalidConfiguration {
@@ -2424,18 +2471,21 @@ fn canonicalize_login_scope(
             detail: "login_url must not contain credentials".to_owned(),
         });
     }
-    if parsed_login.origin().ascii_serialization() != canonical_origin {
+    let login_origin = parsed_login.origin().ascii_serialization();
+    if !is_approved_origin(&login_origin) {
         return Err(Refusal::InvalidConfiguration {
-            detail: "login_url origin must match allowed_origin".to_owned(),
+            detail: "login_url origin must match allowed_origin or allowed_auth_origins".to_owned(),
         });
     }
     let mut grants = Vec::with_capacity(request.allowed_routine_consents.len());
     for grant in &request.allowed_routine_consents {
         let (grant_origin, _) =
             canonicalize_owner_tab_scope(&grant.origin, None, protected_domains)?;
-        if grant_origin != canonical_origin {
+        if !is_approved_origin(&grant_origin) {
             return Err(Refusal::InvalidConfiguration {
-                detail: "routine consent grant origin must match allowed_origin".to_owned(),
+                detail:
+                    "routine consent grant origin must match allowed_origin or allowed_auth_origins"
+                        .to_owned(),
             });
         }
         grants.push(RoutineConsentGrant {
@@ -2448,6 +2498,7 @@ fn canonicalize_login_scope(
     }
     Ok((
         canonical_origin,
+        canonical_auth_origins,
         parsed_login.as_str().to_owned(),
         canonical_auth_prefix,
         grants,
@@ -2564,5 +2615,85 @@ mod tests {
         assert!(entry.cdp_barrier(Some(202)).is_none());
         assert!(!entry.is_cdp_event_blocked(101));
         assert!(!entry.is_cdp_event_blocked(202));
+    }
+
+    #[test]
+    fn canonicalize_login_scope_enforces_bounded_auth_origins_and_protected_domains() {
+        let base = AuthorizedLoginRequest {
+            target: TargetRef {
+                device: "local".to_owned(),
+                browser: BrowserChannel::ChromeBeta,
+                profile: "Default".to_owned(),
+            },
+            session_id: "sess-1".to_owned(),
+            recovery_digest: "a".repeat(64),
+            allowed_origin: "https://app.example:443".to_owned(),
+            allowed_auth_origins: vec!["https://accounts.example:443".to_owned()],
+            login_url: "https://accounts.example/reauth".to_owned(),
+            authenticated_url_prefix: "/dashboard".to_owned(),
+            tab_id: None,
+            account_hint: None,
+            purpose: "Cross-origin reauth".to_owned(),
+            allowed_routine_consents: vec![],
+            timeout_ms: 15_000,
+        };
+        let protected = vec!["bank.example".to_owned()];
+
+        let (origin, hops, login_url, prefix, grants) =
+            canonicalize_login_scope(&base, &protected).expect("valid cross-origin scope");
+        assert_eq!(origin, "https://app.example");
+        assert_eq!(hops, vec!["https://accounts.example".to_owned()]);
+        assert_eq!(login_url, "https://accounts.example/reauth");
+        assert_eq!(prefix, "https://app.example/dashboard");
+        assert!(grants.is_empty());
+
+        // Protected domain inside allowed_auth_origins fails closed with ProtectedDomain
+        let protected_hop = AuthorizedLoginRequest {
+            allowed_auth_origins: vec!["https://login.bank.example".to_owned()],
+            login_url: "https://app.example/login".to_owned(),
+            ..base.clone()
+        };
+        assert_eq!(
+            canonicalize_login_scope(&protected_hop, &protected),
+            Err(Refusal::ProtectedDomain)
+        );
+
+        // Wildcard hop fails closed
+        let wildcard_hop = AuthorizedLoginRequest {
+            allowed_auth_origins: vec!["https://*.accounts.example".to_owned()],
+            login_url: "https://app.example/login".to_owned(),
+            ..base.clone()
+        };
+        assert!(matches!(
+            canonicalize_login_scope(&wildcard_hop, &protected),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        // authenticated_url_prefix on an IdP hop fails closed
+        let hop_prefix = AuthorizedLoginRequest {
+            authenticated_url_prefix: "https://accounts.example/done".to_owned(),
+            ..base.clone()
+        };
+        assert!(matches!(
+            canonicalize_login_scope(&hop_prefix, &protected),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        // >4 auth origins rejected
+        let too_many = AuthorizedLoginRequest {
+            allowed_auth_origins: vec![
+                "https://idp1.example".to_owned(),
+                "https://idp2.example".to_owned(),
+                "https://idp3.example".to_owned(),
+                "https://idp4.example".to_owned(),
+                "https://idp5.example".to_owned(),
+            ],
+            login_url: "https://app.example/login".to_owned(),
+            ..base
+        };
+        assert!(matches!(
+            canonicalize_login_scope(&too_many, &protected),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
     }
 }

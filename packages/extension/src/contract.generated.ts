@@ -13,6 +13,7 @@ export const DEFAULT_LOGIN_TIMEOUT_MS = 15000;
 export const MIN_LOGIN_TIMEOUT_MS = 1000;
 export const MAX_LOGIN_TIMEOUT_MS = 60000;
 export const MAX_ACCOUNT_HINT_CHARS = 128;
+export const MAX_ALLOWED_AUTH_ORIGINS = 4;
 export const MAX_ROUTINE_CONSENT_GRANTS = 4;
 export const MAX_ROUTINE_CONSENT_LABEL_CHARS = 64;
 export const MAX_ROUTINE_CONSENT_PROMPT_CHARS = 120;
@@ -572,7 +573,8 @@ export type RoutineConsentDecision = "allow" | "dismiss";
 
 export type RoutineConsentGrant = {
 /**
- * Exact canonical `http://` or `https://` origin (must equal `AuthorizedLoginRequest.allowed_origin`).
+ * Exact canonical `http://` or `https://` origin (must equal `AuthorizedLoginRequest.allowed_origin`
+ * or an explicit approved entry in `AuthorizedLoginRequest.allowed_auth_origins`).
  */
 origin: string,
 /**
@@ -610,7 +612,11 @@ recovery_digest: string,
  */
 allowed_origin: string,
 /**
- * Login entry URL sharing `allowed_origin` with no embedded credentials.
+ * Optional explicit canonical `http://` or `https://` intermediate auth origins (max 4, never wildcard).
+ */
+allowed_auth_origins?: Array<string>,
+/**
+ * Login entry URL sharing `allowed_origin` or an explicit `allowed_auth_origins` hop with no embedded credentials.
  */
 login_url: string,
 /**
@@ -1406,7 +1412,11 @@ reclaim_digest: string,
  */
 allowed_origin: string,
 /**
- * Login entry URL sharing `allowed_origin`.
+ * Optional explicit canonical intermediate auth origins (max 4).
+ */
+allowed_auth_origins?: Array<string>,
+/**
+ * Login entry URL sharing `allowed_origin` or an explicit `allowed_auth_origins` hop.
  */
 login_url: string,
 /**

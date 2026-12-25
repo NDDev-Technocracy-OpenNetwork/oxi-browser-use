@@ -22,14 +22,22 @@ import type {
   AuthorizedLoginReport,
   RoutineConsentGrant,
 } from "./contract.generated.ts";
-import { MATERIAL_CONSENT_TERMS } from "./contract.generated.ts";
+import {
+  MATERIAL_CONSENT_TERMS,
+  MAX_ACCOUNT_HINT_CHARS,
+  PURPOSE_SECRET_MARKERS,
+  PURPOSE_SECRET_PREFIXES,
+} from "./contract.generated.ts";
 import {
   clampLoginTimeoutMs,
   containsMaterialConsentTerm,
+  containsSecretPattern,
   isRestrictedUrl,
   isUrlProtected,
+  matchesAnyAllowedOrigin,
   matchesOwnerTabUrl,
   normalizeAuthenticatedUrlPrefix,
+  parseAllowedAuthOrigins,
   parseAllowedOrigin,
   sanitizeFinalUrlMetadata,
   validateAccountHint,
@@ -46,9 +54,13 @@ const ATTACH_TIMEOUT_MS = 5_000;
 const COMMAND_TIMEOUT_MS = 3_000;
 const DETACH_TIMEOUT_MS = 2_000;
 const AUTOFILL_POLL_MS = 2_500;
-const FOCUS_RETRY_POLL_MS = 800;
 const POLL_STEP_MS = 100;
 const POST_ACTION_SETTLE_MS = 150;
+const NATIVE_ACTIVATE_SETTLE_MS = 120;
+const NATIVE_CLICK_SETTLE_MS = 200;
+const NATIVE_KEY_SETTLE_MS = 140;
+const NATIVE_ENTER_SETTLE_MS = 200;
+const NATIVE_ESCAPE_SETTLE_MS = 100;
 
 export interface Point {
   readonly x: number;
@@ -84,12 +96,21 @@ export interface PostHandoffScope {
   readonly normalizedAuthPrefix: string;
 }
 
+export interface ActivePasswordFocusProbe {
+  readonly present: boolean;
+  readonly focused: boolean;
+  readonly autofilled: boolean;
+  readonly readyState: string;
+}
+
 export interface LoginPageProbe {
   readonly readyState: string;
   readonly anyPasswordInputCount: number;
   readonly opaqueIframeCount: number;
   readonly visiblePassword: PasswordFieldProbe | null;
   readonly visibleUsername: UsernameFieldProbe | null;
+  readonly lockedAccountIdentifier: string | null;
+  readonly lockedAccountConflict?: boolean;
   readonly submitButton: Point | null;
   readonly mfaDetected: boolean;
   readonly consentGate: ConsentGateProbe | null;
@@ -145,8 +166,10 @@ export function evaluateConsentGate(
   currentOrigin: string,
   canonicalAllowedOrigin: string,
   grants: readonly RoutineConsentGrant[],
+  allowedAuthOrigins: readonly string[] = [],
 ): ConsentEvaluation {
-  if (currentOrigin !== canonicalAllowedOrigin) {
+  const approvedOrigins = [canonicalAllowedOrigin, ...allowedAuthOrigins];
+  if (!approvedOrigins.includes(currentOrigin)) {
     return { action: "handoff_material", reason: "origin_mismatch" };
   }
   if (containsMaterialConsentTerm(gate.containerText)) {
@@ -164,7 +187,7 @@ export function evaluateConsentGate(
   const candidates: { grant: RoutineConsentGrant; button: ConsentButtonProbe }[] = [];
 
   for (const grant of grants) {
-    if (grant.origin !== canonicalAllowedOrigin || grant.origin !== currentOrigin) {
+    if (grant.origin !== currentOrigin || !approvedOrigins.includes(grant.origin)) {
       continue;
     }
     const expectedPrompt = normalizeVisibleText(grant.expected_prompt_text);
@@ -422,6 +445,25 @@ const CONSENT_CUE_REGEX_SOURCE = `\\b(${[
 export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   ${SAME_ORIGIN_IFRAME_HELPER}
   ${DEEP_HIT_TEST_HELPER}
+  const SECRET_MARKERS = ${JSON.stringify(PURPOSE_SECRET_MARKERS)};
+  const SECRET_PREFIXES = ${JSON.stringify(PURPOSE_SECRET_PREFIXES)};
+  const MAX_HINT_LEN = ${JSON.stringify(MAX_ACCOUNT_HINT_CHARS)};
+  const containsSecretVal = (raw) => {
+    const lower = String(raw || "").trim().toLowerCase();
+    if (SECRET_MARKERS.some((marker) => lower.includes(marker))) return true;
+    for (const token of lower.split(/[\\s=:,;"']+/)) {
+      if (SECRET_PREFIXES.some((prefix) => token.startsWith(prefix))) return true;
+      if (token.length >= 32 && /^[a-z0-9]+$/.test(token)) return true;
+    }
+    return false;
+  };
+  const isSafeAccountIdentifier = (raw) => {
+    if (typeof raw !== "string") return false;
+    const trimmed = raw.replace(/\\s+/g, " ").trim();
+    if (trimmed.length === 0 || Array.from(trimmed).length > MAX_HINT_LEN) return false;
+    if (Array.from(raw).some((ch) => ch < " ")) return false;
+    return !containsSecretVal(trimmed);
+  };
   const isVisible = (el) => {
     if (!el || typeof el.getBoundingClientRect !== "function") return false;
     const style = el.ownerDocument?.defaultView?.getComputedStyle(el);
@@ -431,6 +473,15 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     if (hasZeroOpacityInChain(el)) return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  };
+  const isOffscreen = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return true;
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.left + rect.width <= 0 ||
+      rect.top + rect.height <= 0 ||
+      (rect.width <= 2 && rect.height <= 2)
+    );
   };
   const centerOf = (el, ox, oy) => {
     const r = el.getBoundingClientRect();
@@ -466,6 +517,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     return parts.join(" ").replace(/\\s+/g, " ").trim();
   };
   const buttonLabelOf = (el) => {
+    if (isPasswordInput(el)) return "";
     if (el.tagName === "INPUT") {
       return String(el.getAttribute("value") || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
     }
@@ -477,24 +529,43 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   let anyPasswordInputCount = 0;
   let opaqueIframeCount = 0;
   let visiblePassword = null;
+  let visiblePasswordEl = null;
   let visiblePasswordForm = null;
   let visibleUsername = null;
+  let visibleUsernameEl = null;
+  let visibleUsernameForm = null;
+  let lockedAccountIdentifier = null;
+  let lockedAccountLower = "";
+  let lockedAccountConflict = false;
   let submitButton = null;
   let mfaDetected = false;
   let loginRejected = false;
   let modalConsent = null;
   let pageConsent = null;
 
-  const MFA_INPUT_RE = /\\b(otp|2fa|mfa|totp|one[- ]?time[- ]?code|two[- ]?factor|verification[- ]?code|authenticator|security[- ]?key|passkey|webauthn|biometric|touch[- ]?id|face[- ]?id|captcha)\\b/i;
-  const MFA_TEXT_RE = /\\b(two[- ]?factor|multi[- ]?factor|one[- ]?time[- ]?(code|passcode|password)|verification[- ]?code|authenticator[- ]?app|enter[- ]+(the[- ]+)?(6[- ]?digit|security)[- ]?code|security[- ]?key|passkey|webauthn|biometric|touch[- ]?id|face[- ]?id|verify[- ]+you[- ]+are[- ]+human|complete[- ]+(the[- ]+)?captcha|i'?m[- ]+not[- ]+a[- ]+robot)\\b/i;
-  const CAPTCHA_RE = /recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha|captcha/i;
-  const REJECT_RE = /\\b(invalid (credentials|password|username|email|login)|incorrect (password|username|credentials)|wrong password|authentication failed|login failed|sign[- ]?in failed|account locked|too many attempts)\\b/i;
+  const recordLockedAccount = (raw) => {
+    if (!isSafeAccountIdentifier(raw)) return;
+    const cleaned = raw.replace(/\\s+/g, " ").trim();
+    const lowered = cleaned.toLowerCase();
+    if (lockedAccountIdentifier === null) {
+      lockedAccountIdentifier = cleaned;
+      lockedAccountLower = lowered;
+    } else if (lockedAccountLower !== lowered) {
+      lockedAccountConflict = true;
+    }
+  };
+
+  const MFA_INPUT_RE = /(?<![\\p{L}\\p{N}])(otp|2fa|mfa|totp|one[- ]?time[- ]?code|two[- ]?factor|verification[- ]?code|authenticator|security[- ]?key|passkey|webauthn|biometric|touch[- ]?id|face[- ]?id|captcha|код\\s+подтверждения|одноразов\\p{L}*\\s+код|двухэтапн\\p{L}*|двухфакторн\\p{L}*|ключ\\s+доступа|ключ\\s+безопасности|биометри\\p{L}*|капч\\p{L}*|растау\\s+коды|бір\\s+реттік\\s+код|екі\\s+факторлы|екі\\s+сатылы|кіру\\s+кілті|қауіпсіздік\\s+кілті|биометрия)(?![\\p{L}\\p{N}])/iu;
+  const MFA_TEXT_RE = /(?<![\\p{L}\\p{N}])(two[- ]?factor|multi[- ]?factor|2[- ]?step\\s+verification|one[- ]?time[- ]?(code|passcode|password)|verification[- ]?code|authenticator[- ]?app|enter[- ]+(the[- ]+)?(6[- ]?digit|security)[- ]?code|security[- ]?key|passkey|webauthn|biometric|touch[- ]?id|face[- ]?id|verify[- ]+you[- ]+are[- ]+human|complete[- ]+(the[- ]+)?captcha|i'?m[- ]+not[- ]+a[- ]+robot|двухэтапн\\p{L}*|двухфакторн\\p{L}*|многофакторн\\p{L}*|код\\s+подтверждения|одноразов\\p{L}*\\s+(код|пароль)|ключ\\s+доступа|ключ\\s+безопасности|приложение[- ]+аутентификатор|подтвердите,?\\s+что\\s+вы\\s+не\\s+робот|я\\s+не\\s+робот|екі\\s+факторлы|екі\\s+сатылы|көп\\s+факторлы|растау\\s+коды|бір\\s+реттік\\s+(код|құпия\\s+сөз)|кіру\\s+кілті|қауіпсіздік\\s+кілті|робот\\s+емес\\s+екеніңізді\\s+растаңыз|мен\\s+робот\\s+емеспін)(?![\\p{L}\\p{N}])/iu;
+  const CAPTCHA_RE = /recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha|captcha|капч/iu;
+  const REJECT_RE = /(?<![\\p{L}\\p{N}])(invalid (credentials|password|username|email|login)|incorrect (password|username|credentials)|wrong password|authentication failed|login failed|sign[- ]?in failed|account locked|too many attempts|неверный\\s+пароль|неправильный\\s+пароль|неверные\\s+(данные|учетные\\s+данные|учётные\\s+данные|логин)|ошибка\\s+(входа|аутентификации|авторизации)|не\\s+удалось\\s+войти|повторите\\s+попытку|аккаунт\\s+заблокирован|слишком\\s+много\\s+попыток|қате\\s+құпия\\s+сөз|дұрыс\\s+емес\\s+құпия\\s+сөз|кіру\\s+қатесі|аутентификация\\s+сәтсіз|қайта\\s+көріңіз|аккаунт\\s+бұғатталған|тым\\s+көп\\s+әрекет)(?![\\p{L}\\p{N}])/iu;
   const CONSENT_CUE_RE = new RegExp(${JSON.stringify(CONSENT_CUE_REGEX_SOURCE)}, "i");
   const CONSENT_ATTR_RE = /(consent|authoriz|permission|policy|agreement|approval)/i;
   const CONSENT_BUTTON_RE = /\\b(accept|agree|approve|authorize|authorise|grant|allow access|consent|subscribe|buy now|confirm purchase|confirm billing|confirm payment|stay signed in|trust device)\\b/i;
   const SECRET_INPUT_RE = /\\b(pass(word|wd|code|phrase)?|pwd|secret|token|pin|cvv|cvc|ssn|otp|2fa|mfa|totp|security[-_ ]?code)\\b/i;
   const USER_HINT_RE = /user|email|login|account|identifier|handle/i;
-  const SUBMIT_LABEL_RE = /\\b(sign[- ]?in|log[- ]?in|next|continue|submit|proceed)\\b/i;
+  const SUBMIT_LABEL_RE = /(?<![\\p{L}\\p{N}])(sign[- ]?in|log[- ]?in|next|continue|submit|proceed|verify|confirm|далее|войти|продолжить|подтвердить|отправить|келесі|кіру|жалғастыру|растау)(?![\\p{L}\\p{N}])/iu;
+  const DECOY_BUTTON_RE = /(?<![\\p{L}\\p{N}])(forgot[- ]?password|show[- ]?password|hide[- ]?password|try[- ]?another[- ]?way|use[- ]?another[- ]?account|back|cancel|create[- ]?account|забыли\\s+пароль|показать\\s+пароль|скрыть\\s+пароль|другой\\s+способ|сменить\\s+аккаунт|назад|отмена|создать\\s+аккаунт|құпия\\s+сөзді\\s+ұмыттыңыз\\s+ба|құпия\\s+сөзді\\s+көрсету|басқа\\s+тәсіл|басқа\\s+аккаунт|артқа|бас\\s+тарту)(?![\\p{L}\\p{N}])/iu;
   const isSecretInput = (el, ac) => {
     const attrs = [
       ac,
@@ -508,6 +579,32 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
       SECRET_INPUT_RE.test(attrs) ||
       SECRET_INPUT_RE.test(attrs.replace(/[_-]+/g, " "))
     );
+  };
+
+  const inspectSubmitButton = (btn, ox, oy) => {
+    if (!isVisible(btn) || isOffscreen(btn)) return null;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return null;
+    const label = buttonLabelOf(btn);
+    const ariaLabel = String(btn.getAttribute("aria-label") || "").trim();
+    if (
+      (label !== "" && DECOY_BUTTON_RE.test(label)) ||
+      (ariaLabel !== "" && DECOY_BUTTON_RE.test(ariaLabel))
+    ) {
+      return null;
+    }
+    const pt = centerOf(btn, ox, oy);
+    if (typeof document.elementFromPoint === "function") {
+      const hitResult = deepHitTest(pt.x, pt.y);
+      if (hitResult.blocked || !hitResult.hit || !isSameOrContained(btn, hitResult.hit)) {
+        return null;
+      }
+    }
+    const type = String(btn.getAttribute("type") || "").toLowerCase();
+    const isNativeSubmit = type === "submit" || (btn.tagName === "BUTTON" && type === "");
+    const matchesLabel =
+      (label !== "" && SUBMIT_LABEL_RE.test(label)) ||
+      (ariaLabel !== "" && SUBMIT_LABEL_RE.test(ariaLabel));
+    return { pt, isNativeSubmit, matchesLabel };
   };
 
   const extractButtons = (container, ox, oy) => {
@@ -565,13 +662,25 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
       }
     }
 
+    for (const idEl of root.querySelectorAll("[data-identifier], [data-email]")) {
+      if (!isVisible(idEl) || isPasswordInput(idEl)) continue;
+      if (isSecretInput(idEl, String(idEl.getAttribute("autocomplete") || "").toLowerCase())) {
+        continue;
+      }
+      const attrId = String(
+        idEl.getAttribute("data-identifier") || idEl.getAttribute("data-email") || "",
+      );
+      recordLockedAccount(attrId);
+    }
+
     const rootInputs = root.querySelectorAll("input");
     for (const input of rootInputs) {
       if (isPasswordInput(input)) {
         anyPasswordInputCount += 1;
-        if (visiblePassword === null && isVisible(input)) {
+        if (visiblePassword === null && isVisible(input) && !isOffscreen(input)) {
           const pt = centerOf(input, ox, oy);
           visiblePassword = { autofilled: isAutofilled(input), x: pt.x, y: pt.y };
+          visiblePasswordEl = input;
           visiblePasswordForm = input.form || null;
         }
       }
@@ -579,18 +688,40 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
 
     for (const input of rootInputs) {
       if (isPasswordInput(input)) continue;
-      if (!isVisible(input)) continue;
-      const type = String(input.type || "text").toLowerCase();
+      const type = String(input.type || input.getAttribute("type") || "text").toLowerCase();
+      const ac = String(input.getAttribute("autocomplete") || "").toLowerCase();
+      const secret = isSecretInput(input, ac);
+      const name = String(input.getAttribute("name") || "").toLowerCase();
+      const isHiddenOrOffscreenOrReadonly =
+        type === "hidden" ||
+        !isVisible(input) ||
+        isOffscreen(input) ||
+        input.readOnly === true ||
+        input.getAttribute("aria-hidden") === "true";
+      if (!secret && isHiddenOrOffscreenOrReadonly) {
+        const isLockedUserField =
+          ac.includes("username") ||
+          (type === "email" &&
+            (ac.includes("email") || name === "email" || name === "identifier" || name === "username")) ||
+          (type === "hidden" &&
+            (name === "email" || name === "username" || name === "identifier" || name === "login"));
+        if (isLockedUserField) {
+          const lockedVal = String(input.value || input.getAttribute("value") || "");
+          recordLockedAccount(lockedVal);
+        }
+      }
+      if (!isVisible(input) || isOffscreen(input) || input.getAttribute("aria-hidden") === "true") {
+        continue;
+      }
       if (type === "hidden" || type === "submit" || type === "button" || type === "checkbox" || type === "radio" || type === "file" || type === "reset") {
         continue;
       }
-      const ac = String(input.getAttribute("autocomplete") || "").toLowerCase();
       const desc = labelTextFor(input, root);
       if (ac.includes("one-time-code") || MFA_INPUT_RE.test(desc)) {
         mfaDetected = true;
         continue;
       }
-      if (visibleUsername === null && !isSecretInput(input, ac)) {
+      if (visibleUsername === null && !secret) {
         const matchesUser =
           type === "email" ||
           ac.includes("username") ||
@@ -600,31 +731,77 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
         if (matchesUser) {
           const pt = centerOf(input, ox, oy);
           visibleUsername = { value: String(input.value || ""), x: pt.x, y: pt.y };
+          visibleUsernameEl = input;
+          visibleUsernameForm = input.form || null;
         }
       }
     }
 
-    const activeForm = visiblePasswordForm || root.querySelector("form");
-    if (submitButton === null && activeForm) {
-      const formButtons = activeForm.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type]), button[type="button"]');
-      let fallback = null;
-      for (const btn of formButtons) {
-        if (!isVisible(btn) || btn.disabled) continue;
-        const type = String(btn.getAttribute("type") || "").toLowerCase();
-        if (type === "submit" || (btn.tagName === "BUTTON" && type === "")) {
-          submitButton = centerOf(btn, ox, oy);
-          break;
+    const activeForm = visiblePasswordForm || visibleUsernameForm || root.querySelector("form");
+    if (submitButton === null && (visiblePassword !== null || visibleUsername !== null || activeForm !== null)) {
+      const materialSelectors =
+        visiblePassword !== null
+          ? ['#passwordNext button', '#passwordNext [role="button"]', '#passwordNext']
+          : ['#identifierNext button', '#identifierNext [role="button"]', '#identifierNext'];
+      for (const sel of materialSelectors) {
+        for (const el of root.querySelectorAll(sel)) {
+          const isContainerOnly =
+            el.tagName !== "BUTTON" &&
+            el.tagName !== "INPUT" &&
+            String(el.getAttribute("role") || "").toLowerCase() !== "button";
+          if (isContainerOnly) continue;
+          const cand = inspectSubmitButton(el, ox, oy);
+          if (cand !== null && (cand.matchesLabel || cand.isNativeSubmit)) {
+            submitButton = cand.pt;
+            break;
+          }
         }
-        if (fallback === null && SUBMIT_LABEL_RE.test(buttonLabelOf(btn))) {
-          fallback = centerOf(btn, ox, oy);
+        if (submitButton !== null) break;
+      }
+
+      if (submitButton === null && activeForm) {
+        const formButtons = activeForm.querySelectorAll(
+          'button[type="submit"], input[type="submit"], button:not([type]), button[type="button"], [role="button"]',
+        );
+        let labeledFallback = null;
+        let nativeFallback = null;
+        for (const btn of formButtons) {
+          const cand = inspectSubmitButton(btn, ox, oy);
+          if (cand === null) continue;
+          if (cand.isNativeSubmit && cand.matchesLabel) {
+            submitButton = cand.pt;
+            break;
+          }
+          if (labeledFallback === null && cand.matchesLabel) {
+            labeledFallback = cand.pt;
+          } else if (nativeFallback === null && cand.isNativeSubmit) {
+            nativeFallback = cand.pt;
+          }
+        }
+        if (submitButton === null) {
+          submitButton = labeledFallback || nativeFallback;
         }
       }
-      if (submitButton === null && fallback !== null) {
-        submitButton = fallback;
+
+      if (submitButton === null && (visiblePassword !== null || visibleUsername !== null)) {
+        const adjacentRoot = activeForm?.parentElement || root;
+        const adjacentButtons =
+          typeof adjacentRoot.querySelectorAll === "function"
+            ? adjacentRoot.querySelectorAll(
+                '#passwordNext button, #passwordNext [role="button"], #identifierNext button, #identifierNext [role="button"], button[type="submit"], input[type="submit"], button[type="button"], [role="button"]',
+              )
+            : [];
+        for (const btn of adjacentButtons) {
+          const cand = inspectSubmitButton(btn, ox, oy);
+          if (cand !== null && cand.matchesLabel) {
+            submitButton = cand.pt;
+            break;
+          }
+        }
       }
     }
 
-    for (const heading of root.querySelectorAll('h1, h2, h3, [role="heading"], [role="dialog"], [role="alertdialog"], dialog[open]')) {
+    for (const heading of root.querySelectorAll('h1, h2, h3, [role="heading"], [role="dialog"], [role="alertdialog"], dialog[open], p, label, [role="status"]')) {
       if (!isVisible(heading)) continue;
       const txt = String(heading.innerText || heading.textContent || "").replace(/\\s+/g, " ").trim();
       if (MFA_TEXT_RE.test(txt)) {
@@ -649,6 +826,13 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     if (modalConsent === null) {
       for (const dialog of root.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open], [data-consent], [data-testid*="consent" i]')) {
         if (!isVisible(dialog)) continue;
+        const dialogInputs =
+          typeof dialog.querySelectorAll === "function" ? dialog.querySelectorAll("input") : [];
+        const containsLoginInput =
+          (visiblePasswordEl !== null && isSameOrContained(dialog, visiblePasswordEl)) ||
+          (visibleUsernameEl !== null && isSameOrContained(dialog, visibleUsernameEl)) ||
+          Array.from(dialogInputs).some((inp) => isVisible(inp) && isPasswordInput(inp));
+        if (containsLoginInput) continue;
         const extracted = extractButtons(dialog, ox, oy);
         const text = String(dialog.innerText || dialog.textContent || "").replace(/\\s+/g, " ").trim();
         if (extracted.rawCount > 0 && text.length > 0) {
@@ -704,10 +888,120 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     opaqueIframeCount,
     visiblePassword,
     visibleUsername,
+    lockedAccountIdentifier,
+    lockedAccountConflict,
     submitButton,
     mfaDetected,
     consentGate: modalConsent || pageConsent,
     loginRejected,
+  };
+})()`;
+
+/**
+ * Strictly zero-secret active-focus & native autofill pseudo-class probe for the visible password
+ * input across open shadow DOM and same-origin iframes.
+ *
+ * SECURITY INVARIANT: NEVER reads `.value`, `.value.length`, `getAttribute("value")`,
+ * `.defaultValue`, cookies, storage, or HTML. Checks ONLY exact `deepActiveElement` identity and
+ * `input.matches(":-webkit-autofill")`.
+ */
+export const NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION = `/* oxi-active-password-focus-probe */ (() => {
+  ${SAME_ORIGIN_IFRAME_HELPER}
+  ${DEEP_HIT_TEST_HELPER}
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    if (hasZeroOpacityInChain(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.left + rect.width > 0 &&
+      rect.top + rect.height > 0 &&
+      !(rect.width <= 2 && rect.height <= 2)
+    );
+  };
+  const isPasswordInput = (el) => {
+    if (!el || el.tagName !== "INPUT") return false;
+    const t = String(el.type || el.getAttribute("type") || "").toLowerCase();
+    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    return t === "password" || ac.includes("current-password") || ac.includes("new-password");
+  };
+  const isAutofilled = (el) => {
+    try { return Boolean(el.matches(":-webkit-autofill")); } catch { return false; }
+  };
+  const deepActiveElement = () => {
+    let active = document.activeElement || null;
+    const visited = new Set();
+    for (let depth = 0; depth < 32 && active; depth += 1) {
+      if (visited.has(active)) break;
+      visited.add(active);
+      if (
+        active.shadowRoot &&
+        active.shadowRoot.activeElement &&
+        active.shadowRoot.activeElement !== active
+      ) {
+        active = active.shadowRoot.activeElement;
+        continue;
+      }
+      if (active.tagName === "IFRAME") {
+        let frameDoc = null;
+        try {
+          frameDoc = active.contentDocument;
+        } catch {
+          frameDoc = null;
+        }
+        if (isSameOriginFrameDoc(active, frameDoc) && frameDoc.activeElement) {
+          active = frameDoc.activeElement;
+          continue;
+        }
+      }
+      break;
+    }
+    return active;
+  };
+  const roots = [document];
+  const seenRoots = new Set([document]);
+  let visiblePasswordEl = null;
+  for (let i = 0; i < roots.length && visiblePasswordEl === null; i += 1) {
+    const root = roots[i];
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot && !seenRoots.has(el.shadowRoot)) {
+        seenRoots.add(el.shadowRoot);
+        roots.push(el.shadowRoot);
+      }
+      if (el.tagName === "IFRAME") {
+        let doc = null;
+        try {
+          doc = el.contentDocument;
+        } catch {
+          doc = null;
+        }
+        if (isSameOriginFrameDoc(el, doc) && doc && !seenRoots.has(doc)) {
+          seenRoots.add(doc);
+          roots.push(doc);
+        }
+      }
+    }
+    for (const input of root.querySelectorAll("input")) {
+      if (isPasswordInput(input) && isVisible(input)) {
+        visiblePasswordEl = input;
+        break;
+      }
+    }
+  }
+  const activeEl = deepActiveElement();
+  const present = visiblePasswordEl !== null;
+  const focused = present && activeEl !== null && activeEl === visiblePasswordEl;
+  const autofilled = present ? isAutofilled(visiblePasswordEl) : false;
+  return {
+    present,
+    focused,
+    autofilled,
+    readyState: String(document.readyState || "complete"),
   };
 })()`;
 
@@ -782,6 +1076,12 @@ export function buildConsentHitTestExpression(
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
+  const isPasswordInput = (el) => {
+    if (!el || el.tagName !== "INPUT") return false;
+    const t = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
+    const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
+    return t === "password" || ac.includes("current-password") || ac.includes("new-password");
+  };
   const isButtonEl = (el) => {
     if (!el || !el.tagName) return false;
     if (el.tagName === "BUTTON") return true;
@@ -792,6 +1092,7 @@ export function buildConsentHitTestExpression(
     return String(el.getAttribute?.("role") || "").toLowerCase() === "button";
   };
   const buttonLabelOf = (el) => {
+    if (isPasswordInput(el)) return "";
     if (el.tagName === "INPUT") {
       return String(el.getAttribute("value") || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
     }
@@ -850,6 +1151,49 @@ function parsePoint(value: unknown): Point | null {
 
 function currentTabUrl(tab: ChromeTab): string {
   return tab.url || tab.pendingUrl || "";
+}
+
+function sanitizeLockedAccountIdentifier(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  if (
+    trimmed.length === 0 ||
+    Array.from(trimmed).length > MAX_ACCOUNT_HINT_CHARS ||
+    Array.from(raw).some((ch) => ch < " ") ||
+    containsSecretPattern(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseActivePasswordFocusProbe(raw: unknown): ActivePasswordFocusProbe | null {
+  if (!isObject(raw)) {
+    return null;
+  }
+  if (
+    typeof raw.present !== "boolean" ||
+    typeof raw.focused !== "boolean" ||
+    typeof raw.autofilled !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    present: raw.present,
+    focused: raw.focused,
+    autofilled: raw.autofilled,
+    readyState: typeof raw.readyState === "string" ? raw.readyState : "loading",
+  };
+}
+
+function formAttemptKey(rawUrl: string): string {
+  if (!URL.canParse(rawUrl)) {
+    return rawUrl;
+  }
+  const parsed = new URL(rawUrl);
+  return `${parsed.origin}${parsed.pathname}`;
 }
 
 function parseProbe(raw: unknown): LoginPageProbe {
@@ -914,6 +1258,8 @@ function parseProbe(raw: unknown): LoginPageProbe {
         : 1,
     visiblePassword,
     visibleUsername,
+    lockedAccountIdentifier: sanitizeLockedAccountIdentifier(raw.lockedAccountIdentifier),
+    lockedAccountConflict: raw.lockedAccountConflict === true,
     submitButton: parsePoint(raw.submitButton),
     mfaDetected: raw.mfaDetected === true,
     consentGate,
@@ -1015,12 +1361,21 @@ export async function runAuthorizedLogin(
     deps.sleep === undefined ? defaultSleep(ms, deps.signal) : deps.sleep(ms);
   const pollStepMs = deps.pollStepMs ?? POLL_STEP_MS;
   const autofillPollMs = deps.autofillPollMs ?? AUTOFILL_POLL_MS;
-  const focusRetryPollMs = deps.focusRetryPollMs ?? FOCUS_RETRY_POLL_MS;
   const startedAt = now();
 
-  // 1. Validate origin, login_url, authenticated_url_prefix, account_hint, purpose, grants, timeout.
+  // 1. Validate origin, bounded auth hops, login_url, authenticated_url_prefix, account_hint, purpose, grants, timeout.
   const canonicalOrigin = parseAllowedOrigin(request.allowedOrigin, deps.protectedDomains);
-  const loginUrl = validateLoginUrl(request.loginUrl, canonicalOrigin, deps.protectedDomains);
+  const allowedAuthOrigins = parseAllowedAuthOrigins(
+    request.allowedAuthOrigins,
+    canonicalOrigin,
+    deps.protectedDomains,
+  );
+  const loginUrl = validateLoginUrl(
+    request.loginUrl,
+    canonicalOrigin,
+    deps.protectedDomains,
+    allowedAuthOrigins,
+  );
   const normalizedAuthPrefix = normalizeAuthenticatedUrlPrefix(
     request.authenticatedUrlPrefix,
     canonicalOrigin,
@@ -1033,6 +1388,7 @@ export async function runAuthorizedLogin(
     request.allowedRoutineConsents,
     canonicalOrigin,
     deps.protectedDomains,
+    allowedAuthOrigins,
   );
   const timeoutMs = clampLoginTimeoutMs(request.timeoutMs);
   const deadline = startedAt + timeoutMs;
@@ -1044,6 +1400,39 @@ export async function runAuthorizedLogin(
   let twoStepSubmitted = false;
   let passwordSubmitted = false;
   const handledConsentKeys = new Set<string>();
+  const nativePopupAttempted = new Set<string>();
+  let restoreActiveTabId: number | undefined;
+
+  const isAllowedIntermediateUrl = (candidateUrl: string): boolean =>
+    matchesAnyAllowedOrigin(
+      candidateUrl,
+      canonicalOrigin,
+      allowedAuthOrigins,
+      deps.protectedDomains,
+    );
+
+  const accountHintMismatch = (p: LoginPageProbe): boolean => {
+    if (accountHint === undefined) {
+      return false;
+    }
+    const expected = accountHint.trim().toLowerCase();
+    if (p.lockedAccountConflict === true) {
+      return true;
+    }
+    if (p.visibleUsername !== null) {
+      const filled = p.visibleUsername.value.trim();
+      if (filled.length > 0 && filled.toLowerCase() !== expected) {
+        return true;
+      }
+    }
+    if (p.lockedAccountIdentifier !== null) {
+      const locked = p.lockedAccountIdentifier.trim();
+      if (locked.length > 0 && locked.toLowerCase() !== expected) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const checkAbort = (): void => {
     if (deps.signal.aborted) {
@@ -1123,6 +1512,54 @@ export async function runAuthorizedLogin(
     const value =
       isObject(response) && isObject(response.result) ? response.result.value : undefined;
     return parseProbe(value);
+  };
+
+  const probeActivePasswordFocus = async (
+    tabId: number,
+  ): Promise<ActivePasswordFocusProbe | null> => {
+    await ensureAttached(tabId);
+    const response = await withTimeout(
+      deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+        expression: NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
+        returnByValue: true,
+      }),
+      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+      "login active password focus probe",
+    ).catch(() => undefined);
+    const value =
+      isObject(response) && isObject(response.result) ? response.result.value : undefined;
+    return parseActivePasswordFocusProbe(value);
+  };
+
+  const dispatchKey = async (
+    tabId: number,
+    key: string,
+    code: string,
+    virtualKeyCode: number,
+  ): Promise<void> => {
+    await ensureAttached(tabId);
+    await withTimeout(
+      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key,
+        code,
+        windowsVirtualKeyCode: virtualKeyCode,
+        nativeVirtualKeyCode: virtualKeyCode,
+      }),
+      COMMAND_TIMEOUT_MS,
+      `login ${key} keydown`,
+    );
+    await withTimeout(
+      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key,
+        code,
+        windowsVirtualKeyCode: virtualKeyCode,
+        nativeVirtualKeyCode: virtualKeyCode,
+      }),
+      COMMAND_TIMEOUT_MS,
+      `login ${key} keyup`,
+    );
   };
 
   const dispatchClick = async (tabId: number, point: Point): Promise<void> => {
@@ -1319,7 +1756,13 @@ export async function runAuthorizedLogin(
       return { status: "none" };
     }
     const origin = URL.canParse(url) ? new URL(url).origin : "";
-    const evalResult = evaluateConsentGate(gate, origin, canonicalOrigin, grants);
+    const evalResult = evaluateConsentGate(
+      gate,
+      origin,
+      canonicalOrigin,
+      grants,
+      allowedAuthOrigins,
+    );
     if (evalResult.action === "handoff_material") {
       return {
         status: "handoff",
@@ -1426,7 +1869,7 @@ export async function runAuthorizedLogin(
             continue;
           }
           assertNotProtected(popupUrl);
-          if (!matchesOwnerTabUrl(popupUrl, canonicalOrigin, undefined, deps.protectedDomains)) {
+          if (!isAllowedIntermediateUrl(popupUrl)) {
             return await finishHandoff(popupId, "wrong_origin", popupUrl);
           }
           if (popupTab.status === "loading") {
@@ -1472,8 +1915,8 @@ export async function runAuthorizedLogin(
         continue;
       }
 
-      // 3. Post-navigation origin check
-      if (!matchesOwnerTabUrl(url, canonicalOrigin, undefined, deps.protectedDomains)) {
+      // 3. Post-navigation origin check (allowed_origin + explicit bounded allowed_auth_origins only)
+      if (!isAllowedIntermediateUrl(url)) {
         return await finishHandoff(primaryTabId, "wrong_origin", url);
       }
 
@@ -1536,6 +1979,9 @@ export async function runAuthorizedLogin(
 
       // 5a. 2-step username-then-password flow (visible username, NO visible password)
       if (probe.visiblePassword === null && probe.visibleUsername !== null && !twoStepSubmitted) {
+        if (accountHintMismatch(probe)) {
+          return await finishHandoff(primaryTabId, "account_picker_required", url);
+        }
         if (accountHint === undefined) {
           return await finishHandoff(primaryTabId, "no_saved_credential", url);
         }
@@ -1553,19 +1999,11 @@ export async function runAuthorizedLogin(
       // 5b. 1-page or Step-2 password form (visible password input)
       if (probe.visiblePassword !== null) {
         let currentProbe = probe;
-        const mismatchFound = (p: LoginPageProbe): boolean => {
-          if (accountHint === undefined || p.visibleUsername === null) {
-            return false;
-          }
-          const filled = p.visibleUsername.value.trim();
-          return filled.length > 0 && filled.toLowerCase() !== accountHint.trim().toLowerCase();
-        };
-
-        if (mismatchFound(currentProbe)) {
+        if (accountHintMismatch(currentProbe)) {
           return await finishHandoff(primaryTabId, "account_picker_required", url);
         }
 
-        // Poll boundedly for Chrome native autofill (:-webkit-autofill === true)
+        // Poll boundedly for Chrome passive native autofill (:-webkit-autofill === true)
         const pollEnd = Math.min(deadline, now() + autofillPollMs);
         while (currentProbe.visiblePassword?.autofilled !== true && now() < pollEnd) {
           await sleep(Math.min(pollStepMs, Math.max(10, pollEnd - now())));
@@ -1573,14 +2011,14 @@ export async function runAuthorizedLogin(
           const liveTab = await getTab(primaryTabId);
           const liveUrl = currentTabUrl(liveTab);
           assertNotProtected(liveUrl);
-          if (!matchesOwnerTabUrl(liveUrl, canonicalOrigin, undefined, deps.protectedDomains)) {
+          if (!isAllowedIntermediateUrl(liveUrl)) {
             return await finishHandoff(primaryTabId, "wrong_origin", liveUrl);
           }
           currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
           if (currentProbe.mfaDetected) {
             return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", liveUrl);
           }
-          if (mismatchFound(currentProbe)) {
+          if (accountHintMismatch(currentProbe)) {
             return await finishHandoff(primaryTabId, "account_picker_required", liveUrl);
           }
           if (isVerifiedSafeAuthenticated(liveUrl, currentProbe)) {
@@ -1588,28 +2026,246 @@ export async function runAuthorizedLogin(
           }
         }
 
-        // At most one trusted focus click on the password input + bounded wait if still not autofilled
+        if (accountHintMismatch(currentProbe)) {
+          return await finishHandoff(primaryTabId, "account_picker_required", url);
+        }
+
+        // Single-attempt native Chrome Views saved-password popup selection (zero password reads,
+        // strict deepActiveElement identity verification before every key event).
+        //
+        // Chromium security boundary note: MV3 chrome.debugger sessions run with
+        // ExtensionDevToolsClientHost::IsTrusted() == false, so protocol::InputHandler sets
+        // allow_sending_input_to_browser_ = false and marks Input.dispatchKeyEvent with
+        // event.skip_if_unhandled = true, which RenderWidgetHostImpl::ShouldProcessKeyEventForListeners
+        // drops before AutofillPopupControllerImpl::HandleKeyPressEvent. Consequently, username-less
+        // password-only forms that rely solely on the Chromium Views popup terminate after
+        // Click -> ArrowDown #1 (autofilled=false) -> Escape (zero Enter, zero submit) and fail
+        // closed to owner_handoff_required (no_saved_credential) without bypassing the browser.
+        // Forms that include a pre-filled/offscreen autocomplete="username" field (such as
+        // Google-style reauth) passively autofill on load and succeed natively without Views keys.
         if (
           currentProbe.visiblePassword !== null &&
           !currentProbe.visiblePassword.autofilled &&
           now() < deadline
         ) {
-          await dispatchClick(primaryTabId, {
-            x: currentProbe.visiblePassword.x,
-            y: currentProbe.visiblePassword.y,
-          });
-          const focusEnd = Math.min(deadline, now() + focusRetryPollMs);
-          while (currentProbe.visiblePassword?.autofilled !== true && now() < focusEnd) {
-            await sleep(Math.min(pollStepMs, Math.max(10, focusEnd - now())));
+          const attemptKey = formAttemptKey(url);
+          if (nativePopupAttempted.has(attemptKey)) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", url);
+          }
+          nativePopupAttempted.add(attemptKey);
+
+          // Native Chromium Views AutofillPopupViewViews only opens on an active, focused tab.
+          // Temporarily activate primaryTabId if it is backgrounded and restore the previous active
+          // tab in finally once the login workflow settles.
+          if (!tab.active) {
+            const activeTabs = await deps.api.tabs.query({ active: true }).catch(() => []);
+            const prevActive = activeTabs.find(
+              (candidate) => candidate.windowId === tab.windowId && candidate.id !== primaryTabId,
+            );
+            if (restoreActiveTabId === undefined && prevActive?.id !== undefined) {
+              restoreActiveTabId = prevActive.id;
+            }
+            await withTimeout(
+              deps.api.tabs.update(primaryTabId, { active: true }),
+              COMMAND_TIMEOUT_MS,
+              "activate login tab",
+            ).catch(() => undefined);
+          }
+          await withTimeout(
+            deps.api.windows.update(tab.windowId, { focused: true }),
+            COMMAND_TIMEOUT_MS,
+            "focus login window",
+          ).catch(() => undefined);
+          await ensureAttached(primaryTabId);
+          await withTimeout(
+            deps.api.debugger.sendCommand({ tabId: primaryTabId }, "Page.bringToFront", {}),
+            COMMAND_TIMEOUT_MS,
+            "bring login tab to front",
+          ).catch(() => undefined);
+          await sleep(Math.min(NATIVE_ACTIVATE_SETTLE_MS, remainingMs()));
+          checkAbort();
+
+          currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+          if (currentProbe.mfaDetected) {
+            return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", url);
+          }
+          if (accountHintMismatch(currentProbe)) {
+            return await finishHandoff(primaryTabId, "account_picker_required", url);
+          }
+          if (currentProbe.visiblePassword === null) {
+            continue;
+          }
+
+          if (!currentProbe.visiblePassword.autofilled) {
+            // Step A: Trusted click on the visible password input, then verify exact focus.
+            await dispatchClick(primaryTabId, {
+              x: currentProbe.visiblePassword.x,
+              y: currentProbe.visiblePassword.y,
+            });
+            await sleep(Math.min(NATIVE_CLICK_SETTLE_MS, remainingMs()));
             checkAbort();
-            currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
-            if (mismatchFound(currentProbe)) {
-              return await finishHandoff(primaryTabId, "account_picker_required", url);
+
+            const afterClickTab = await getTab(primaryTabId);
+            const afterClickUrl = currentTabUrl(afterClickTab);
+            assertNotProtected(afterClickUrl);
+            if (!isAllowedIntermediateUrl(afterClickUrl)) {
+              return await finishHandoff(primaryTabId, "wrong_origin", afterClickUrl);
+            }
+
+            const focusA = await probeActivePasswordFocus(primaryTabId);
+            if (focusA?.present && focusA.autofilled) {
+              // Passive click itself triggered native autofill: verify persistence.
+              await sleep(Math.min(NATIVE_ESCAPE_SETTLE_MS, remainingMs()));
+              checkAbort();
+              const persistA = await probeActivePasswordFocus(primaryTabId);
+              if (persistA === null || !persistA.present) {
+                autofillUsed = true;
+                passwordSubmitted = true;
+                continue;
+              }
+              if (!persistA.autofilled) {
+                return await finishHandoff(
+                  primaryTabId,
+                  "user_presence_or_mfa_required",
+                  afterClickUrl,
+                );
+              }
+              currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+              if (currentProbe.mfaDetected) {
+                return await finishHandoff(
+                  primaryTabId,
+                  "user_presence_or_mfa_required",
+                  afterClickUrl,
+                );
+              }
+              if (currentProbe.visiblePassword === null) {
+                autofillUsed = true;
+                passwordSubmitted = true;
+                continue;
+              }
+            } else if (focusA === null || !focusA.present || !focusA.focused) {
+              // Focus is not on the exact visible password input: stop immediately without keys.
+              return await finishHandoff(primaryTabId, "no_saved_credential", afterClickUrl);
+            } else {
+              // Step B: ArrowDown #1 to probe suggestion preview.
+              await dispatchKey(primaryTabId, "ArrowDown", "ArrowDown", 40);
+              await sleep(Math.min(NATIVE_KEY_SETTLE_MS, remainingMs()));
+              checkAbort();
+              const focusB = await probeActivePasswordFocus(primaryTabId);
+              if (focusB === null || !focusB.present || !focusB.focused) {
+                return await finishHandoff(primaryTabId, "no_saved_credential", url);
+              }
+              if (!focusB.autofilled) {
+                // 0 saved credentials: never send Enter, dismiss any unrelated UI with Escape.
+                await dispatchKey(primaryTabId, "Escape", "Escape", 27);
+                return await finishHandoff(primaryTabId, "no_saved_credential", url);
+              }
+
+              // Step C: ArrowDown #2 to distinguish unambiguous 1 suggestion vs >=2 suggestions.
+              await dispatchKey(primaryTabId, "ArrowDown", "ArrowDown", 40);
+              await sleep(Math.min(NATIVE_KEY_SETTLE_MS, remainingMs()));
+              checkAbort();
+              const focusC = await probeActivePasswordFocus(primaryTabId);
+              if (focusC === null || !focusC.present || !focusC.focused) {
+                return await finishHandoff(primaryTabId, "account_picker_required", url);
+              }
+              if (focusC.autofilled) {
+                // >= 2 saved credentials (ambiguous): dismiss immediately, zero submission.
+                await dispatchKey(primaryTabId, "Escape", "Escape", 27);
+                await sleep(Math.min(NATIVE_ESCAPE_SETTLE_MS, remainingMs()));
+                await probeActivePasswordFocus(primaryTabId);
+                return await finishHandoff(primaryTabId, "account_picker_required", url);
+              }
+
+              // Step D: Unambiguously 1 suggestion (ArrowDown #2 moved to "Manage passwords...").
+              // Move back up to the single suggestion and verify both focus and preview.
+              await dispatchKey(primaryTabId, "ArrowUp", "ArrowUp", 38);
+              await sleep(Math.min(NATIVE_KEY_SETTLE_MS, remainingMs()));
+              checkAbort();
+              const focusD = await probeActivePasswordFocus(primaryTabId);
+              if (focusD === null || !focusD.present || !focusD.focused || !focusD.autofilled) {
+                if (focusD?.present && focusD.focused) {
+                  await dispatchKey(primaryTabId, "Escape", "Escape", 27);
+                }
+                return await finishHandoff(primaryTabId, "account_picker_required", url);
+              }
+
+              // Step E: Commit the unambiguous single saved credential with Enter, then dismiss any
+              // transient popup with Escape and verify autofill persisted (or page navigated).
+              await dispatchKey(primaryTabId, "Enter", "Enter", 13);
+              await sleep(Math.min(NATIVE_ENTER_SETTLE_MS, remainingMs()));
+              checkAbort();
+
+              const afterEnterTab = await getTab(primaryTabId);
+              const afterEnterUrl = currentTabUrl(afterEnterTab);
+              assertNotProtected(afterEnterUrl);
+              if (!isAllowedIntermediateUrl(afterEnterUrl)) {
+                return await finishHandoff(primaryTabId, "wrong_origin", afterEnterUrl);
+              }
+              if (afterEnterTab.status === "loading" || afterEnterUrl !== url) {
+                autofillUsed = true;
+                passwordSubmitted = true;
+                await waitForTabLoad(primaryTabId, Math.min(4_000, remainingMs()));
+                continue;
+              }
+
+              await dispatchKey(primaryTabId, "Escape", "Escape", 27);
+              await sleep(Math.min(NATIVE_ESCAPE_SETTLE_MS, remainingMs()));
+              checkAbort();
+
+              const afterEscTab = await getTab(primaryTabId);
+              const afterEscUrl = currentTabUrl(afterEscTab);
+              assertNotProtected(afterEscUrl);
+              if (!isAllowedIntermediateUrl(afterEscUrl)) {
+                return await finishHandoff(primaryTabId, "wrong_origin", afterEscUrl);
+              }
+              if (afterEscTab.status === "loading" || afterEscUrl !== url) {
+                autofillUsed = true;
+                passwordSubmitted = true;
+                await waitForTabLoad(primaryTabId, Math.min(4_000, remainingMs()));
+                continue;
+              }
+
+              const focusE = await probeActivePasswordFocus(primaryTabId);
+              if (focusE === null || !focusE.present) {
+                autofillUsed = true;
+                passwordSubmitted = true;
+                continue;
+              }
+              if (!focusE.autofilled) {
+                // Chrome/OS biometric or keyring user presence cancelled/denied the fill.
+                return await finishHandoff(
+                  primaryTabId,
+                  "user_presence_or_mfa_required",
+                  afterEscUrl,
+                );
+              }
+
+              currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+              if (currentProbe.mfaDetected) {
+                return await finishHandoff(
+                  primaryTabId,
+                  "user_presence_or_mfa_required",
+                  afterEscUrl,
+                );
+              }
+              if (currentProbe.visiblePassword === null) {
+                autofillUsed = true;
+                passwordSubmitted = true;
+                continue;
+              }
+              if (!currentProbe.visiblePassword.autofilled) {
+                return await finishHandoff(
+                  primaryTabId,
+                  "user_presence_or_mfa_required",
+                  afterEscUrl,
+                );
+              }
             }
           }
         }
 
-        if (mismatchFound(currentProbe)) {
+        if (accountHintMismatch(currentProbe)) {
           return await finishHandoff(primaryTabId, "account_picker_required", url);
         }
 
@@ -1617,15 +2273,22 @@ export async function runAuthorizedLogin(
           return await finishHandoff(primaryTabId, "no_saved_credential", url);
         }
 
-        // When account_hint is requested on a form showing a username field, require an exact
-        // verified username match before submitting (even if Chrome filled password with empty username).
-        if (
-          accountHint !== undefined &&
-          currentProbe.visibleUsername !== null &&
-          currentProbe.visibleUsername.value.trim().toLowerCase() !==
-            accountHint.trim().toLowerCase()
-        ) {
-          return await finishHandoff(primaryTabId, "account_picker_required", url);
+        // When account_hint is requested on a form showing a username field or locked account
+        // identifier, require an exact verified match before submitting.
+        if (accountHint !== undefined) {
+          const expected = accountHint.trim().toLowerCase();
+          if (
+            currentProbe.visibleUsername !== null &&
+            currentProbe.visibleUsername.value.trim().toLowerCase() !== expected
+          ) {
+            return await finishHandoff(primaryTabId, "account_picker_required", url);
+          }
+          if (
+            currentProbe.lockedAccountIdentifier !== null &&
+            currentProbe.lockedAccountIdentifier.trim().toLowerCase() !== expected
+          ) {
+            return await finishHandoff(primaryTabId, "account_picker_required", url);
+          }
         }
 
         if (currentProbe.submitButton === null) {
@@ -1640,8 +2303,8 @@ export async function runAuthorizedLogin(
         continue;
       }
 
-      // Neither authenticated nor password/username/consent/MFA yet: wait boundedly for SPA render
-      if (twoStepSubmitted && probe.loginRejected) {
+      // Neither authenticated nor password/username/consent/MFA yet: check explicit rejection or wait
+      if (probe.loginRejected) {
         return await finishHandoff(primaryTabId, "login_rejected", url);
       }
       await sleep(Math.min(pollStepMs, remainingMs()));
@@ -1652,5 +2315,8 @@ export async function runAuthorizedLogin(
     return await finishHandoff(primaryTabId, "login_timeout", finalUrl);
   } finally {
     await detachAll();
+    if (restoreActiveTabId !== undefined) {
+      await deps.api.tabs.update(restoreActiveTabId, { active: true }).catch(() => undefined);
+    }
   }
 }

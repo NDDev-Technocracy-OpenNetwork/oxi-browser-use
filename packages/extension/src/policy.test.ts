@@ -13,10 +13,12 @@ import {
   isRestrictedUrl,
   isSameSite,
   isUrlProtected,
+  matchesAnyAllowedOrigin,
   matchesOwnerTabUrl,
   normalizeAuthenticatedUrlPrefix,
   normalizeUrlPrefix,
   overlaySettings,
+  parseAllowedAuthOrigins,
   parseAllowedOrigin,
   parseManagedSettings,
   parseOwnerSettings,
@@ -557,6 +559,132 @@ describe("authorized login policy validation", () => {
       finalOrigin: "",
       finalPath: "",
     });
+  });
+
+  test("validates bounded allowed_auth_origins (max 4, no wildcards/duplicates/protected, strict prefix)", () => {
+    const hops = parseAllowedAuthOrigins(
+      ["HTTPS://Accounts.Example:443/", "https://sso.example"],
+      origin,
+      protectedDomains,
+    );
+    expect(hops).toEqual(["https://accounts.example", "https://sso.example"]);
+
+    // 4 hops allowed; 5 hops rejected
+    expect(
+      parseAllowedAuthOrigins(
+        [
+          "https://idp1.example",
+          "https://idp2.example",
+          "https://idp3.example",
+          "https://idp4.example",
+        ],
+        origin,
+        protectedDomains,
+      ),
+    ).toHaveLength(4);
+    expect(() =>
+      parseAllowedAuthOrigins(
+        [
+          "https://idp1.example",
+          "https://idp2.example",
+          "https://idp3.example",
+          "https://idp4.example",
+          "https://idp5.example",
+        ],
+        origin,
+        protectedDomains,
+      ),
+    ).toThrow("exceeds maximum");
+
+    // Wildcards, duplicates, allowed_origin duplicate, userinfo, paths, and protected domains fail closed
+    expect(() =>
+      parseAllowedAuthOrigins(["https://*.accounts.example"], origin, protectedDomains),
+    ).toThrow("wildcards");
+    expect(() => parseAllowedOrigin("https://*.app.example", protectedDomains)).toThrow(
+      "wildcards",
+    );
+    expect(() => parseAllowedAuthOrigins([origin], origin, protectedDomains)).toThrow(
+      "duplicate allowed_origin",
+    );
+    expect(() =>
+      parseAllowedAuthOrigins(
+        ["https://accounts.example", "https://ACCOUNTS.EXAMPLE:443"],
+        origin,
+        protectedDomains,
+      ),
+    ).toThrow("duplicate");
+    expect(() =>
+      parseAllowedAuthOrigins(["https://login.bank.example"], origin, protectedDomains),
+    ).toThrow("protected");
+    expect(() =>
+      parseAllowedAuthOrigins(["https://accounts.example/reauth"], origin, protectedDomains),
+    ).toThrow();
+    expect(() =>
+      parseAllowedAuthOrigins(["https://user:pass@accounts.example"], origin, protectedDomains),
+    ).toThrow();
+
+    // login_url permitted on hop, authenticated_url_prefix strictly bound to allowed_origin
+    expect(
+      validateLoginUrl("https://accounts.example/reauth", origin, protectedDomains, hops),
+    ).toBe("https://accounts.example/reauth");
+    expect(() =>
+      validateLoginUrl("https://unlisted.example/reauth", origin, protectedDomains, hops),
+    ).toThrow("match allowed_origin or allowed_auth_origins");
+    expect(() =>
+      normalizeAuthenticatedUrlPrefix(
+        "https://accounts.example/dashboard",
+        origin,
+        protectedDomains,
+      ),
+    ).toThrow("match allowed_origin");
+
+    // Routine consent grant may bind strictly to an explicit approved hop origin, never unlisted
+    expect(
+      validateRoutineConsentGrants(
+        [
+          {
+            origin: "https://accounts.example",
+            scope: "idp_session_confirm",
+            expected_prompt_text: "Keep this browser session active",
+            button_label: "Continue",
+            decision: "allow",
+          },
+        ],
+        origin,
+        protectedDomains,
+        hops,
+      ),
+    ).toHaveLength(1);
+    expect(() =>
+      validateRoutineConsentGrants(
+        [
+          {
+            origin: "https://unlisted.example",
+            scope: "idp_session_confirm",
+            expected_prompt_text: "Keep this browser session active",
+            button_label: "Continue",
+            decision: "allow",
+          },
+        ],
+        origin,
+        protectedDomains,
+        hops,
+      ),
+    ).toThrow("match allowed_origin or allowed_auth_origins");
+
+    // matchesAnyAllowedOrigin permits only allowed_origin + explicit hops
+    expect(
+      matchesAnyAllowedOrigin("https://app.example/start", origin, hops, protectedDomains),
+    ).toBe(true);
+    expect(
+      matchesAnyAllowedOrigin("https://accounts.example/reauth", origin, hops, protectedDomains),
+    ).toBe(true);
+    expect(
+      matchesAnyAllowedOrigin("https://evil.example/reauth", origin, hops, protectedDomains),
+    ).toBe(false);
+    expect(
+      matchesAnyAllowedOrigin("https://bank.example/reauth", origin, hops, protectedDomains),
+    ).toBe(false);
   });
 });
 

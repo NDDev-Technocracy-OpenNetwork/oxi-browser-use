@@ -33,6 +33,7 @@ import {
   matchesOwnerTabUrl,
   normalizeAuthenticatedUrlPrefix,
   overlaySettings,
+  parseAllowedAuthOrigins,
   parseAllowedOrigin,
   parseManagedSettings,
   parseOwnerSettings,
@@ -1591,7 +1592,17 @@ export class ExtensionController {
       request.allowedOrigin,
       this.settings.protectedDomains,
     );
-    validateLoginUrl(request.loginUrl, canonicalOrigin, this.settings.protectedDomains);
+    const allowedAuthOrigins = parseAllowedAuthOrigins(
+      request.allowedAuthOrigins,
+      canonicalOrigin,
+      this.settings.protectedDomains,
+    );
+    validateLoginUrl(
+      request.loginUrl,
+      canonicalOrigin,
+      this.settings.protectedDomains,
+      allowedAuthOrigins,
+    );
     const normalizedAuthPrefix = normalizeAuthenticatedUrlPrefix(
       request.authenticatedUrlPrefix,
       canonicalOrigin,
@@ -1605,6 +1616,7 @@ export class ExtensionController {
       request.allowedRoutineConsents,
       canonicalOrigin,
       this.settings.protectedDomains,
+      allowedAuthOrigins,
     );
     clampLoginTimeoutMs(request.timeoutMs);
 

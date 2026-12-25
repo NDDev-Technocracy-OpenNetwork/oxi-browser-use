@@ -70,6 +70,9 @@ pub const MAX_LOGIN_TIMEOUT_MS: u32 = 60_000;
 /// Maximum length in Unicode scalar values for an [`AuthorizedLoginRequest::account_hint`].
 pub const MAX_ACCOUNT_HINT_CHARS: usize = 128;
 
+/// Maximum number of explicit cross-origin authentication hops permitted per [`AuthorizedLoginRequest`].
+pub const MAX_ALLOWED_AUTH_ORIGINS: usize = 4;
+
 /// Maximum number of explicit routine-consent grants per [`AuthorizedLoginRequest`].
 pub const MAX_ROUTINE_CONSENT_GRANTS: usize = 4;
 
@@ -456,7 +459,8 @@ pub enum RoutineConsentDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct RoutineConsentGrant {
-    /// Exact canonical `http://` or `https://` origin (must equal `AuthorizedLoginRequest.allowed_origin`).
+    /// Exact canonical `http://` or `https://` origin (must equal `AuthorizedLoginRequest.allowed_origin`
+    /// or an explicit approved entry in `AuthorizedLoginRequest.allowed_auth_origins`).
     pub origin: String,
     /// Bounded non-secret scope tag (`1..=64` non-control chars, e.g. `workspace_session_confirm`).
     pub scope: String,
@@ -471,10 +475,23 @@ pub struct RoutineConsentGrant {
 impl RoutineConsentGrant {
     /// Validate structural, non-secret, origin, and material-obligation constraints fail-closed.
     pub fn validate_for_origin(&self, expected_canonical_origin: &str) -> Result<(), Refusal> {
+        self.validate_for_origins(&[expected_canonical_origin.to_owned()])
+    }
+
+    /// Validate structural, non-secret, exact approved origin, and material-obligation constraints fail-closed.
+    pub fn validate_for_origins(
+        &self,
+        approved_canonical_origins: &[String],
+    ) -> Result<(), Refusal> {
         let canonical = parse_canonical_http_origin(&self.origin)?;
-        if canonical != expected_canonical_origin {
+        if !approved_canonical_origins
+            .iter()
+            .any(|allowed| allowed == &canonical)
+        {
             return Err(Refusal::InvalidConfiguration {
-                detail: "routine consent grant origin must match allowed_origin".to_owned(),
+                detail:
+                    "routine consent grant origin must match allowed_origin or allowed_auth_origins"
+                        .to_owned(),
             });
         }
         validate_consent_field(&self.scope, "scope", MAX_ROUTINE_CONSENT_LABEL_CHARS)?;
@@ -504,7 +521,10 @@ pub struct AuthorizedLoginRequest {
     pub recovery_digest: String,
     /// Exact canonical `http://` or `https://` origin permitted for the login flow.
     pub allowed_origin: String,
-    /// Login entry URL sharing `allowed_origin` with no embedded credentials.
+    /// Optional explicit canonical `http://` or `https://` intermediate auth origins (max 4, never wildcard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_auth_origins: Vec<String>,
+    /// Login entry URL sharing `allowed_origin` or an explicit `allowed_auth_origins` hop with no embedded credentials.
     pub login_url: String,
     /// Expected post-auth destination path (`/path...`) or full URL sharing `allowed_origin`.
     pub authenticated_url_prefix: String,
@@ -567,7 +587,13 @@ impl AuthorizedLoginRequest {
         validate_owner_tab_purpose(&self.purpose)?;
 
         let canonical_origin = parse_canonical_http_origin(&self.allowed_origin)?;
-        validate_origin_scoped_url(&self.login_url, &canonical_origin, "login_url", 2048)?;
+        let canonical_auth_origins =
+            parse_allowed_auth_origins(&self.allowed_auth_origins, &canonical_origin)?;
+        let mut approved_origins = Vec::with_capacity(1 + canonical_auth_origins.len());
+        approved_origins.push(canonical_origin.clone());
+        approved_origins.extend(canonical_auth_origins);
+
+        validate_url_in_origins(&self.login_url, &approved_origins, "login_url", 2048)?;
         validate_authenticated_url_prefix(&self.authenticated_url_prefix, &canonical_origin)?;
 
         if let Some(hint) = &self.account_hint {
@@ -581,7 +607,7 @@ impl AuthorizedLoginRequest {
             });
         }
         for grant in &self.allowed_routine_consents {
-            grant.validate_for_origin(&canonical_origin)?;
+            grant.validate_for_origins(&approved_origins)?;
         }
         Ok(())
     }
@@ -1361,7 +1387,10 @@ pub enum WireHostMessage {
         reclaim_digest: String,
         /// Canonical allowed web origin (`http://` or `https://`).
         allowed_origin: String,
-        /// Login entry URL sharing `allowed_origin`.
+        /// Optional explicit canonical intermediate auth origins (max 4).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_auth_origins: Vec<String>,
+        /// Login entry URL sharing `allowed_origin` or an explicit `allowed_auth_origins` hop.
         login_url: String,
         /// Expected post-auth URL prefix within `allowed_origin`.
         authenticated_url_prefix: String,
@@ -1582,7 +1611,7 @@ fn canonicalize_authority(scheme: &'static str, authority: &str) -> Result<Strin
             Some((h, p)) => (h, Some(p)),
             None => (authority, None),
         };
-        if h.is_empty() || h.contains(':') || h.starts_with('.') {
+        if h.is_empty() || h.contains(':') || h.starts_with('.') || h.contains('*') {
             return Err(Refusal::InvalidConfiguration {
                 detail: "malformed origin host".to_owned(),
             });
@@ -1619,9 +1648,38 @@ fn canonicalize_authority(scheme: &'static str, authority: &str) -> Result<Strin
     }
 }
 
-fn validate_origin_scoped_url(
+fn parse_allowed_auth_origins(
+    raw_origins: &[String],
+    canonical_allowed_origin: &str,
+) -> Result<Vec<String>, Refusal> {
+    if raw_origins.len() > MAX_ALLOWED_AUTH_ORIGINS {
+        return Err(Refusal::InvalidConfiguration {
+            detail: format!(
+                "allowed_auth_origins must contain at most {MAX_ALLOWED_AUTH_ORIGINS} origins"
+            ),
+        });
+    }
+    let mut canonical_hops = Vec::with_capacity(raw_origins.len());
+    for raw in raw_origins {
+        let canonical = parse_canonical_http_origin(raw)?;
+        if canonical == canonical_allowed_origin {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "allowed_auth_origins must not duplicate allowed_origin".to_owned(),
+            });
+        }
+        if canonical_hops.iter().any(|seen| seen == &canonical) {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "allowed_auth_origins must not contain duplicate origins".to_owned(),
+            });
+        }
+        canonical_hops.push(canonical);
+    }
+    Ok(canonical_hops)
+}
+
+fn validate_url_in_origins(
     raw_url: &str,
-    expected_canonical_origin: &str,
+    approved_canonical_origins: &[String],
     field: &str,
     max_len: usize,
 ) -> Result<(), Refusal> {
@@ -1642,12 +1700,29 @@ fn validate_origin_scoped_url(
         });
     }
     let canonical = canonicalize_authority(scheme, &rest[..authority_end])?;
-    if canonical != expected_canonical_origin {
+    if !approved_canonical_origins
+        .iter()
+        .any(|allowed| allowed == &canonical)
+    {
         return Err(Refusal::InvalidConfiguration {
-            detail: format!("{field} origin must match allowed_origin"),
+            detail: format!("{field} origin must match allowed_origin or allowed_auth_origins"),
         });
     }
     Ok(())
+}
+
+fn validate_origin_scoped_url(
+    raw_url: &str,
+    expected_canonical_origin: &str,
+    field: &str,
+    max_len: usize,
+) -> Result<(), Refusal> {
+    validate_url_in_origins(
+        raw_url,
+        &[expected_canonical_origin.to_owned()],
+        field,
+        max_len,
+    )
 }
 
 fn validate_authenticated_url_prefix(
@@ -2054,6 +2129,94 @@ mod tests {
         };
         assert!(matches!(
             too_many_grants.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        // Bounded explicit cross-origin auth hops (`allowed_auth_origins`)
+        let valid_hops = AuthorizedLoginRequest {
+            allowed_auth_origins: vec![
+                "https://accounts.example:443".to_owned(),
+                "https://sso.example".to_owned(),
+                "http://127.0.0.1:8443".to_owned(),
+                "https://idp.example".to_owned(),
+            ],
+            login_url: "https://accounts.example/reauth".to_owned(),
+            ..parsed.clone()
+        };
+        assert!(valid_hops.validate().is_ok());
+
+        // >4 auth origins rejected
+        let too_many_hops = AuthorizedLoginRequest {
+            allowed_auth_origins: vec![
+                "https://idp1.example".to_owned(),
+                "https://idp2.example".to_owned(),
+                "https://idp3.example".to_owned(),
+                "https://idp4.example".to_owned(),
+                "https://idp5.example".to_owned(),
+            ],
+            ..parsed.clone()
+        };
+        assert!(matches!(
+            too_many_hops.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        // Wildcard, userinfo, path/query, duplicate of allowed_origin, and duplicate hops rejected
+        for bad_hop in [
+            "https://*.accounts.example",
+            "https://user:pass@accounts.example",
+            "https://accounts.example/path",
+            "https://accounts.example?a=1",
+            "https://app.example",
+            "https://APP.EXAMPLE:443/",
+        ] {
+            let bad = AuthorizedLoginRequest {
+                allowed_auth_origins: vec![bad_hop.to_owned()],
+                ..parsed.clone()
+            };
+            assert!(
+                matches!(bad.validate(), Err(Refusal::InvalidConfiguration { .. })),
+                "expected InvalidConfiguration for {bad_hop}"
+            );
+        }
+        let dup_hops = AuthorizedLoginRequest {
+            allowed_auth_origins: vec![
+                "https://accounts.example".to_owned(),
+                "https://ACCOUNTS.EXAMPLE:443".to_owned(),
+            ],
+            ..parsed.clone()
+        };
+        assert!(matches!(
+            dup_hops.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+        let restricted_hop = AuthorizedLoginRequest {
+            allowed_auth_origins: vec!["chrome://settings".to_owned()],
+            ..parsed.clone()
+        };
+        assert_eq!(restricted_hop.validate(), Err(Refusal::ProtectedDomain));
+
+        // authenticated_url_prefix MUST strictly stay on allowed_origin (never an IdP hop)
+        let prefix_on_hop = AuthorizedLoginRequest {
+            allowed_auth_origins: vec!["https://accounts.example".to_owned()],
+            authenticated_url_prefix: "https://accounts.example/dashboard".to_owned(),
+            ..parsed.clone()
+        };
+        assert!(matches!(
+            prefix_on_hop.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        // Routine consent grant may bind strictly to an explicit approved hop origin, never an unlisted one
+        let mut hop_grant = parsed.clone();
+        hop_grant.allowed_auth_origins = vec!["https://accounts.example".to_owned()];
+        hop_grant.allowed_routine_consents[0].origin = "https://accounts.example".to_owned();
+        assert!(hop_grant.validate().is_ok());
+
+        let mut unlisted_grant = hop_grant.clone();
+        unlisted_grant.allowed_routine_consents[0].origin = "https://other.example".to_owned();
+        assert!(matches!(
+            unlisted_grant.validate(),
             Err(Refusal::InvalidConfiguration { .. })
         ));
 
