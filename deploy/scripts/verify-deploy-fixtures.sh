@@ -24,6 +24,10 @@
 #     ExtensionSettings "removed" entries alongside the active force_installed ID,
 #     leaves default output byte-for-byte unchanged when omitted, and fails closed
 #     on active-ID collision or malformed IDs.
+# 11. Any Linux managed-policy-only flag passed without --install-policy fails
+#     closed (both Linux and macOS, including under --dry-run) with zero
+#     filesystem mutations, while default installs without policy flags and
+#     Linux installs with --install-policy continue to pass.
 
 set -euo pipefail
 
@@ -89,6 +93,30 @@ assert_files_identical() {
   fi
   if ! cmp -s "$expected" "$actual"; then
     fail "byte-for-byte content mismatch in $actual"
+  fi
+}
+
+assert_install_fails_without_mutation() {
+  local desc="$1"
+  local watch_root="$2"
+  local expected_err_1="$3"
+  local expected_err_2="$4"
+  shift 4
+  local stderr_file="${WORK_DIR}/install-stderr.log"
+  local err_text
+
+  if "$INSTALL_SCRIPT" "$@" >/dev/null 2>"$stderr_file"; then
+    fail "${desc}: expected non-zero exit"
+  fi
+  err_text="$(cat "$stderr_file")"
+  if [[ "$err_text" != *"$expected_err_1"* ]]; then
+    fail "${desc}: expected stderr to contain '${expected_err_1}', got: ${err_text}"
+  fi
+  if [[ -n "$expected_err_2" && "$err_text" != *"$expected_err_2"* ]]; then
+    fail "${desc}: expected stderr to contain '${expected_err_2}', got: ${err_text}"
+  fi
+  if [[ -e "$watch_root" ]]; then
+    fail "${desc}: expected zero filesystem mutations, but ${watch_root} was created"
   fi
 }
 
@@ -656,5 +684,200 @@ printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "re
 if validate_policy_json "$ACTIVE_REMOVED_POLICY" "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
   fail "accepted active extension ID marked as removed"
 fi
+
+printf '11. Testing fail-closed guard for policy-only flags without --install-policy...\n'
+NO_POLICY_LINUX_ROOT="${WORK_DIR}/no-policy-linux-root"
+NO_POLICY_LINUX_HOME="${NO_POLICY_LINUX_ROOT}/home/tester"
+NO_POLICY_MAC_ROOT="${WORK_DIR}/no-policy-mac-root"
+NO_POLICY_MAC_HOME="${NO_POLICY_MAC_ROOT}/Users/tester"
+
+# --retire-extension-id without --install-policy (Linux real, Linux --dry-run, macOS real, macOS --dry-run)
+assert_install_fails_without_mutation \
+  "Linux --retire-extension-id without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--retire-extension-id" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --binary "$MOCK_V2" \
+  --install-bin /usr/local/bin/oxi-browser-use \
+  --retire-extension-id "$RETIRE_EXT_ID_A"
+
+assert_install_fails_without_mutation \
+  "Linux --dry-run --retire-extension-id without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--retire-extension-id" \
+  "requires --install-policy" \
+  --dry-run \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --retire-extension-id "$RETIRE_EXT_ID_A"
+
+assert_install_fails_without_mutation \
+  "macOS --retire-extension-id without --install-policy" \
+  "$NO_POLICY_MAC_ROOT" \
+  "--retire-extension-id" \
+  "intentionally disabled on macOS" \
+  --root "$NO_POLICY_MAC_ROOT" \
+  --home "$NO_POLICY_MAC_HOME" \
+  --platform macos \
+  --scope user \
+  --channel chrome-beta \
+  --binary "$MOCK_V2" \
+  --install-bin "${NO_POLICY_MAC_HOME}/.local/bin/oxi-browser-use" \
+  --retire-extension-id "$RETIRE_EXT_ID_A"
+
+assert_install_fails_without_mutation \
+  "macOS --dry-run --retire-extension-id without --install-policy" \
+  "$NO_POLICY_MAC_ROOT" \
+  "requires --install-policy" \
+  "intentionally disabled on macOS" \
+  --dry-run \
+  --root "$NO_POLICY_MAC_ROOT" \
+  --home "$NO_POLICY_MAC_HOME" \
+  --platform macos \
+  --retire-extension-id "$RETIRE_EXT_ID_A"
+
+# --allow-task-scoped-owner-tabs without --install-policy (Linux real, Linux --dry-run, macOS)
+assert_install_fails_without_mutation \
+  "Linux --allow-task-scoped-owner-tabs true without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--allow-task-scoped-owner-tabs" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --binary "$MOCK_V2" \
+  --install-bin /usr/local/bin/oxi-browser-use \
+  --allow-task-scoped-owner-tabs true
+
+assert_install_fails_without_mutation \
+  "Linux --dry-run --allow-task-scoped-owner-tabs false without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--allow-task-scoped-owner-tabs" \
+  "requires --install-policy" \
+  --dry-run \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --allow-task-scoped-owner-tabs false
+
+assert_install_fails_without_mutation \
+  "macOS --allow-task-scoped-owner-tabs true without --install-policy" \
+  "$NO_POLICY_MAC_ROOT" \
+  "--allow-task-scoped-owner-tabs" \
+  "intentionally disabled on macOS" \
+  --root "$NO_POLICY_MAC_ROOT" \
+  --home "$NO_POLICY_MAC_HOME" \
+  --platform macos \
+  --allow-task-scoped-owner-tabs true
+
+# Remaining Linux managed-policy-only flags without --install-policy
+assert_install_fails_without_mutation \
+  "Linux --protected-domain without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--protected-domain" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --protected-domain example.com
+
+assert_install_fails_without_mutation \
+  "Linux --update-url without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--update-url" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --update-url https://example.com/update.xml
+
+assert_install_fails_without_mutation \
+  "Linux --telemetry-mode without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--telemetry-mode" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --telemetry-mode off
+
+assert_install_fails_without_mutation \
+  "Linux --enabled without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--enabled" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --enabled false
+
+assert_install_fails_without_mutation \
+  "Linux --enterprise-consent without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--enterprise-consent" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --enterprise-consent false
+
+assert_install_fails_without_mutation \
+  "Linux --consent-revision without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "--consent-revision" \
+  "requires --install-policy" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --consent-revision 2
+
+# Multiple and repeated policy-only flags deduplicate cleanly in error output
+assert_install_fails_without_mutation \
+  "Linux multiple repeated policy-only flags without --install-policy" \
+  "$NO_POLICY_LINUX_ROOT" \
+  "managed policy options --protected-domain, --allow-task-scoped-owner-tabs require --install-policy" \
+  "" \
+  --root "$NO_POLICY_LINUX_ROOT" \
+  --home "$NO_POLICY_LINUX_HOME" \
+  --platform linux \
+  --protected-domain a.example \
+  --protected-domain b.example \
+  --allow-task-scoped-owner-tabs true
+
+# Default Linux install without --install-policy and without policy-only flags succeeds
+DEFAULT_NO_POLICY_ROOT="${WORK_DIR}/default-no-policy-root"
+DEFAULT_NO_POLICY_HOME="${DEFAULT_NO_POLICY_ROOT}/home/tester"
+"$INSTALL_SCRIPT" \
+  --root "$DEFAULT_NO_POLICY_ROOT" \
+  --home "$DEFAULT_NO_POLICY_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta >/dev/null
+
+validate_native_manifest_json "${DEFAULT_NO_POLICY_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" "$OFFICIAL_EXT_ID"
+validate_admission_json "${DEFAULT_NO_POLICY_HOME}/.config/oxi-browser-use/admission.json" "$OFFICIAL_EXT_ID"
+[[ ! -e "${DEFAULT_NO_POLICY_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" ]] || fail "default Linux install without --install-policy unexpectedly wrote policy file"
+
+# Policy-only flag placed before --install-policy succeeds on Linux
+FLAG_ORDER_ROOT="${WORK_DIR}/flag-order-root"
+FLAG_ORDER_HOME="${FLAG_ORDER_ROOT}/home/tester"
+"$INSTALL_SCRIPT" \
+  --root "$FLAG_ORDER_ROOT" \
+  --home "$FLAG_ORDER_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --retire-extension-id "$RETIRE_EXT_ID_A" \
+  --install-policy >/dev/null
+
+validate_policy_json "${FLAG_ORDER_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" "$OFFICIAL_EXT_ID" "absent" "$RETIRE_EXT_ID_A"
 
 printf 'DEPLOY_FIXTURES_OK\n'
