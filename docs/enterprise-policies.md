@@ -193,6 +193,68 @@ explicit task-scoped access guardrails:
      switch, which immediately disconnects the native host, revokes every owner-tab lease, and
      detaches all `chrome.debugger` sessions regardless of managed `enabled: true`.
 
+## Secret-Isolated Authorized Native-Autofill Login (`session login`)
+
+For tasks that need to sign in to a site inside an **isolated agent tab-group session** without
+exposing saved passwords, session cookies, or credentials to AI agents or raw CDP clients,
+`oxi-browser-use` provides an extension-mediated `session.login` workflow (`oxi-browser-use session
+login`, Rust SDK `OxiBrowserUse::session_login`, and MCP `session_login`):
+
+1. **Isolated-session scope only:** `session login` runs strictly inside a creation-time-proven
+   isolated agent tab-group session (verified by `session_id` + `recovery_digest`). It refuses
+   `owner_borrowed` and `personal` shared tabs fail-closed with `unauthorized_caller`.
+2. **Full-lifecycle blind secret isolation barrier (extension + daemon):**
+   - Before creating a login tab or navigating to `login_url`, both the daemon and the extension arm
+     a blind barrier (`blind_login_active` / `blindLoginSessions` + `blindLoginTabs`), purge all
+     pre-existing agent-planted `SetupJournal` init scripts, `Runtime.addBinding` bindings,
+     `Fetch.enable` interceptions, and debugger attachments (`isolateStrict`), refuse all incoming
+     raw CDP commands (`Runtime.evaluate`, `Network.enable`, `Fetch.enable`,
+     `Page.captureScreenshot`, `Accessibility.getFullAXTree`, etc.) with `unauthorized_caller`, drop
+     all outgoing debugger events, and suppress `tab_event` updates until verified post-auth release.
+   - Inside the login runner, `Network.enable`, `Fetch.enable`, `DOM.enable`, cookie/storage reads,
+     screenshots, and `input[type="password"].value` reads are never issued; password fields are
+     probed strictly via the boolean `:-webkit-autofill` selector and element geometry.
+   - Arbitrary agent CDP is re-enabled **only** after the settled page satisfies all release
+     conditions: canonical `allowed_origin` + `authenticated_url_prefix`, non-protected/non-restricted
+     URL, `document.readyState === "complete"`, zero `input[type="password"]` elements anywhere in the
+     document, open shadow DOM, or same-origin iframes, lingering temporary login popups closed, and
+     the internal `chrome.debugger` attachment strictly detached.
+3. **Structured task-authorized routine consents (`RoutineConsentGrant`):**
+   - Keyword filters alone never authorize clicking a consent or authorization prompt.
+   - A routine prompt button may be clicked only when an explicit `RoutineConsentGrant` matches the
+     exact canonical `origin === allowed_origin`, the visible prompt container contains
+     `expected_prompt_text`, exactly one unambiguous visible button matches `button_label`, and zero
+     material-obligation or permission-elevation terms (payments, billing, subscriptions, fees,
+     account deletion, admin/write/app permissions, Terms of Service, privacy policies, legal
+     agreements) appear anywhere in the prompt or button labels.
+   - Material, unmatched, or ambiguous consents fail closed with zero clicks to
+     `owner_handoff_required` (`material_consent_required`).
+4. **Verified Chrome Beta 161 native autofill & handoff boundaries:**
+   - MV3 `chrome.debugger` does not expose `Autofill.enable` (`-32601`). Chrome Password Manager
+     natively autofills (`:-webkit-autofill`) single/default saved credentials on 1-page & SPA forms
+     and exact `account_hint` accounts on 2-step username-then-password forms (even with multiple
+     saved accounts on the same origin), submitted via trusted CDP `Input.dispatchMouseEvent`.
+   - Chrome's Browser-process Views multi-account dropdown (`AutofillPopupViewViews`) intentionally
+     ignores CDP keyboard events (`ArrowDown`/`Enter`), and overwriting `#username` over Chrome's
+     auto-filled account would submit the wrong password. Multi-account 1-page mismatches
+     (`account_picker_required`), missing saved credentials (`no_saved_credential`), OS
+     biometric/keychain prompts, MFA/OTP/2FA/WebAuthn/Passkey/CAPTCHA
+     (`user_presence_or_mfa_required`), wrong origins (`wrong_origin`), login rejections
+     (`login_rejected`), and timeouts (`login_timeout`) all fail closed to a resumable
+     `owner_handoff_required` card while keeping raw CDP blocked (`pending_login_handoff_tabs`)
+     until a verified password-free page is reached.
+   - Zero OS accessibility, AppleScript, `xdotool`, credential-store reading, or platform-protection
+     bypasses are ever used.
+5. **Verification separation & metadata-only telemetry:**
+   - Integrated E2E verification seeds disposable synthetic credentials through the real Chrome
+     Password Manager UI (`chrome://password-manager/passwords`) inside a temporary sandboxed
+     profile to exercise real native autofill, multi-account mismatch, and zero-credential paths,
+     while keeping mocked local loopback fixtures strictly scoped to synthetic consent and MFA/OTP
+     prompts.
+   - Audit and telemetry record strictly non-secret metadata (`final_origin`, query-stripped
+     `final_path`, `outcome`, `handoff_reason`, `autofill_used`, `consent_accepted`,
+     `recovered_popup`, `elapsed_ms`) and emit zero records when `telemetry_mode = "off"`.
+
 ## Policy Precedence (`managed` > `user` > `host` > `defaults`)
 
 `packages/extension/src/policy.ts` (`overlaySettings`) merges managed policy, owner popup settings

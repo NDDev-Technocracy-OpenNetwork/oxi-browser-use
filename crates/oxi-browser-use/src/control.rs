@@ -19,9 +19,21 @@ use crate::wire::{HostReply, HostRequest};
 /// Deadline of ordinary control requests, long enough for a verified cleanup with retries.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Effective control deadline for `request`, expanding dynamically for long-running logins.
+#[must_use]
+pub fn request_timeout(request: &Request) -> Duration {
+    match request {
+        Request::SessionLogin { request, .. } => {
+            let login_ms = u64::from(request.effective_timeout_ms()).saturating_add(10_000);
+            CONTROL_TIMEOUT.max(Duration::from_millis(login_ms))
+        }
+        _ => CONTROL_TIMEOUT,
+    }
+}
+
 /// Send a public contract request.
 pub async fn request(socket: &Path, request: &Request) -> Result<Reply, HostError> {
-    match exchange(socket, request, CONTROL_TIMEOUT).await? {
+    match exchange(socket, request, request_timeout(request)).await? {
         Reply::Refused(refusal) => Err(refusal.into()),
         reply => Ok(reply),
     }

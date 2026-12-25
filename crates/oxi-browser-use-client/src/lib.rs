@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease,
-    OwnerTabRequest, Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
+    AuthorizedLoginReport, AuthorizedLoginRequest, BrowserChannel, CleanupReport,
+    MAX_SESSIONS_PER_PROFILE, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest, Refusal, Reply,
+    Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, RemoteTransport, TransportError,
@@ -517,6 +518,13 @@ pub trait OxiBrowserUse: Send + Sync {
         caller: TaskIdentity,
         limit: Option<u32>,
     ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>>;
+
+    /// Execute a secret-isolated, extension-mediated native-autofill login on an owned session.
+    fn session_login<'a>(
+        &'a self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>>;
 }
 
 impl<T> OxiBrowserUse for Arc<T>
@@ -588,6 +596,14 @@ where
     ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
         (**self).owner_tab_audit(target, caller, limit)
     }
+
+    fn session_login<'a>(
+        &'a self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+        (**self).session_login(request, caller)
+    }
 }
 
 impl<T> OxiBrowserUse for Box<T>
@@ -658,6 +674,14 @@ where
         limit: Option<u32>,
     ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
         (**self).owner_tab_audit(target, caller, limit)
+    }
+
+    fn session_login<'a>(
+        &'a self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+        (**self).session_login(request, caller)
     }
 }
 
@@ -767,7 +791,8 @@ impl LocalClient {
             Ok(reply)
         };
 
-        tokio::time::timeout(self.timeout, fut)
+        let timeout = effective_request_timeout(self.timeout, request);
+        tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| ClientError::Timeout)?
     }
@@ -1023,6 +1048,31 @@ impl OxiBrowserUse for LocalClient {
             res
         })
     }
+
+    fn session_login<'a>(
+        &'a self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = request.target.device.clone();
+            let channel = request.target.browser;
+            let req = Request::SessionLogin { request, caller };
+            let res = decode_session_login_reply(self.send_platform(&req).await);
+            let tab_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "session_login",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                None,
+            ));
+            res
+        })
+    }
 }
 
 /// Pure async client backed by any pluggable [`RemoteTransport`] (local Unix,
@@ -1111,7 +1161,8 @@ impl RemoteClient {
             .await
             .map_err(|_| ClientError::Closed)?;
 
-        let reply = tokio::time::timeout(self.timeout, self.transport.send(request))
+        let timeout = effective_request_timeout(self.timeout, request);
+        let reply = tokio::time::timeout(timeout, self.transport.send(request))
             .await
             .map_err(|_| ClientError::Timeout)??;
         if let Reply::Refused(refusal) = reply {
@@ -1356,6 +1407,41 @@ impl OxiBrowserUse for RemoteClient {
             res
         })
     }
+
+    fn session_login<'a>(
+        &'a self,
+        request: AuthorizedLoginRequest,
+        caller: TaskIdentity,
+    ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = request.target.device.clone();
+            let channel = request.target.browser;
+            let req = Request::SessionLogin { request, caller };
+            let res = decode_session_login_reply(self.send(&req).await);
+            let tab_count = res.as_ref().ok().map(|_| 1);
+            self.emit_telemetry(build_outcome_event(
+                "session_login",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                None,
+            ));
+            res
+        })
+    }
+}
+
+fn effective_request_timeout(base: Duration, request: &Request) -> Duration {
+    match request {
+        Request::SessionLogin { request, .. } => {
+            let login_ms = u64::from(request.effective_timeout_ms()).saturating_add(10_000);
+            base.max(Duration::from_millis(login_ms))
+        }
+        _ => base,
+    }
 }
 
 pub(crate) fn encode_telemetry_mode(mode: TelemetryMode) -> u8 {
@@ -1504,6 +1590,16 @@ pub(crate) fn decode_owner_tab_audit_reply(
     }
 }
 
+pub(crate) fn decode_session_login_reply(
+    reply: Result<Reply, ClientError>,
+) -> Result<AuthorizedLoginReport, ClientError> {
+    match reply? {
+        Reply::SessionLogin(report) => Ok(report),
+        Reply::Refused(refusal) => Err(ClientError::Refused(refusal)),
+        other => Err(ClientError::UnexpectedReply(reply_kind(&other))),
+    }
+}
+
 const fn reply_kind(reply: &Reply) -> &'static str {
     match reply {
         Reply::Status { .. } => "status",
@@ -1513,6 +1609,7 @@ const fn reply_kind(reply: &Reply) -> &'static str {
         Reply::OwnerTabAttached(_) => "owner_tab_attached",
         Reply::OwnerTabDetached { .. } => "owner_tab_detached",
         Reply::OwnerTabAudit { .. } => "owner_tab_audit",
+        Reply::SessionLogin(_) => "session_login",
         Reply::Refused(_) => "refused",
     }
 }
@@ -1767,6 +1864,14 @@ mod tests {
             _limit: Option<u32>,
         ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
             Box::pin(async { Ok(vec![]) })
+        }
+
+        fn session_login<'a>(
+            &'a self,
+            _request: AuthorizedLoginRequest,
+            _caller: TaskIdentity,
+        ) -> ClientFuture<'a, Result<AuthorizedLoginReport, ClientError>> {
+            Box::pin(async { Err(ClientError::Timeout) })
         }
     }
 

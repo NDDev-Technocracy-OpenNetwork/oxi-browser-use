@@ -20,8 +20,9 @@ use oxi_browser_use::route::{Route, answer_stdio, load_fleet, serve_router};
 use oxi_browser_use::wire::{HandoffKind, HostReply, HostRequest};
 use oxi_browser_use_client::mcp::McpServer;
 use oxi_browser_use_contract::{
-    BrowserChannel, DEFAULT_OWNER_TAB_LEASE_TTL_SECS, OwnerTabRequest, PROTOCOL_VERSION, Reply,
-    Request, TargetRef, TaskIdentity,
+    AuthorizedLoginRequest, BrowserChannel, DEFAULT_LOGIN_TIMEOUT_MS,
+    DEFAULT_OWNER_TAB_LEASE_TTL_SECS, OwnerTabRequest, PROTOCOL_VERSION, Refusal, Reply, Request,
+    RoutineConsentGrant, TargetRef, TaskIdentity,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -131,7 +132,7 @@ enum Command {
     /// Manage agent sessions.
     Session {
         #[command(subcommand)]
-        command: SessionCommand,
+        command: Box<SessionCommand>,
     },
     /// Close every agent session of a profile.
     Revoke {
@@ -288,6 +289,46 @@ enum SessionCommand {
         /// Maximum number of recent entries to display.
         #[arg(long)]
         limit: Option<u32>,
+    },
+    /// Execute a secret-isolated, extension-mediated native-autofill login on an owned session.
+    Login {
+        /// Session identifier printed by `session new`.
+        session_id: String,
+        /// Recovery digest printed by `session new`.
+        #[arg(long)]
+        digest: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Exact canonical allowed web origin (`http://` or `https://`).
+        #[arg(long)]
+        origin: String,
+        /// Login entry URL sharing `--origin`.
+        #[arg(long)]
+        login_url: String,
+        /// Expected post-auth URL path (`/path...`) or full URL sharing `--origin`.
+        #[arg(long)]
+        authenticated_prefix: String,
+        /// Bounded non-secret purpose (`<= 120` chars).
+        #[arg(long)]
+        purpose: String,
+        /// Optional existing owned tab identifier inside the session.
+        #[arg(long)]
+        tab_id: Option<i64>,
+        /// Optional non-secret username or email hint for 2-step flows or mismatch detection.
+        #[arg(long)]
+        account_hint: Option<String>,
+        /// Explicit structured routine consent grant JSON (may be repeated, max 4).
+        #[arg(long)]
+        routine_consent_json: Vec<String>,
+        /// Workflow timeout in milliseconds (`1000..=60000`, default `15000`).
+        #[arg(long, default_value_t = DEFAULT_LOGIN_TIMEOUT_MS)]
+        timeout_ms: u32,
+        /// Agent identifier.
+        #[arg(long, default_value = "cli")]
+        agent_id: String,
+        /// Task identifier.
+        #[arg(long, default_value = "manual")]
+        task_id: String,
     },
 }
 
@@ -451,7 +492,7 @@ async fn execute(
         Command::Targets {
             command: TargetsCommand::List { device },
         } => show_targets(&paths, route, device, Request::ListTargets, json).await?,
-        Command::Session { command } => run_session(command, &paths, route, json).await?,
+        Command::Session { command } => run_session(*command, &paths, route, json).await?,
         Command::Revoke { target, reason } => {
             let route = route.open(&paths, target.device.as_deref())?;
             let revoke = Request::Revoke {
@@ -813,6 +854,66 @@ async fn run_session(
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
+                _ => UNEXPECTED_REPLY.to_owned(),
+            })
+        }
+        SessionCommand::Login {
+            session_id,
+            digest,
+            target,
+            origin,
+            login_url,
+            authenticated_prefix,
+            purpose,
+            tab_id,
+            account_hint,
+            routine_consent_json,
+            timeout_ms,
+            agent_id,
+            task_id,
+        } => {
+            let route = args.open(paths, target.device.as_deref())?;
+            let mut allowed_routine_consents = Vec::with_capacity(routine_consent_json.len());
+            for raw in routine_consent_json {
+                let grant: RoutineConsentGrant =
+                    serde_json::from_str(&raw).map_err(|err| Refusal::InvalidConfiguration {
+                        detail: format!("invalid --routine-consent-json payload: {err}"),
+                    })?;
+                allowed_routine_consents.push(grant);
+            }
+            let req = Request::SessionLogin {
+                request: AuthorizedLoginRequest {
+                    target: target.into_target(&route),
+                    session_id,
+                    recovery_digest: digest,
+                    allowed_origin: origin,
+                    login_url,
+                    authenticated_url_prefix: authenticated_prefix,
+                    tab_id,
+                    account_hint,
+                    purpose,
+                    allowed_routine_consents,
+                    timeout_ms,
+                },
+                caller: TaskIdentity {
+                    caller_device: caller_device(paths, &route)?,
+                    agent_id,
+                    task_id,
+                    scoped_ci_task: false,
+                },
+            };
+            show(&route.request(req).await?, json, |reply| match reply {
+                Reply::SessionLogin(report) => format!(
+                    "login {:?} on tab {} ({}{}) autofill={} consent={} popup={} elapsed={}ms",
+                    report.outcome,
+                    report.tab_id,
+                    report.final_origin,
+                    report.final_path,
+                    report.autofill_used,
+                    report.consent_accepted,
+                    report.recovered_popup,
+                    report.elapsed_ms,
+                ),
                 _ => UNEXPECTED_REPLY.to_owned(),
             })
         }

@@ -19,7 +19,8 @@ use oxi_browser_use_client::{
     TelemetryOutcome,
 };
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest,
+    AuthorizedLoginOutcome, AuthorizedLoginReport, AuthorizedLoginRequest, BrowserChannel,
+    CleanupReport, DEFAULT_LOGIN_TIMEOUT_MS, OwnerTabAuditEntry, OwnerTabLease, OwnerTabRequest,
     PROTOCOL_VERSION, Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity,
     TelemetryMode, recovery_digest_hex,
 };
@@ -323,6 +324,28 @@ fn handle_mock_spoke_request(state: &Arc<Mutex<MockSpokeState>>, req: Request) -
                 entries.truncate(usize::try_from(max).unwrap_or(usize::MAX));
             }
             Reply::OwnerTabAudit { entries }
+        }
+        Request::SessionLogin { request, .. } => {
+            let matches = guard.sessions.get(&request.session_id).is_some_and(|s| {
+                s.target == request.target && s.recovery_digest == request.recovery_digest
+            });
+            if !matches {
+                return Reply::Refused(Refusal::BrowserUnavailable {
+                    reason: "session_not_found_or_digest_mismatch".to_owned(),
+                });
+            }
+            Reply::SessionLogin(AuthorizedLoginReport {
+                session_id: request.session_id,
+                tab_id: request.tab_id.unwrap_or(11),
+                outcome: AuthorizedLoginOutcome::Authenticated,
+                handoff_reason: None,
+                final_origin: request.allowed_origin,
+                final_path: "/dashboard".to_owned(),
+                autofill_used: true,
+                consent_accepted: !request.allowed_routine_consents.is_empty(),
+                recovered_popup: false,
+                elapsed_ms: 42,
+            })
         }
     }
 }
@@ -1220,6 +1243,7 @@ async fn mcp_stdio_jsonrpc_full_roundtrip_over_duplex_streams() {
             "status",
             "session_new",
             "session_close",
+            "session_login",
             "revoke",
         ]
     );
@@ -1967,6 +1991,121 @@ async fn router_enforces_owner_tab_audit_policy_and_ci_task_scoping() {
             .collect::<Vec<_>>(),
         vec!["lease-ci-mine-2"]
     );
+
+    spoke.shutdown().await;
+}
+
+#[tokio::test]
+async fn router_session_login_enforces_caller_policy_strips_token_and_emits_telemetry() {
+    let dir = TempSocketDir::new("sess-login");
+    let spoke_sock = dir.sock("spoke.sock");
+    let spoke = spawn_mock_spoke(
+        spoke_sock.clone(),
+        "spoke-a",
+        vec![(BrowserChannel::ChromeBeta, "Default".to_owned())],
+    );
+    let fleet = FleetConfig {
+        local_device: Some("hub".to_owned()),
+        default_allowed_callers: vec!["hub".to_owned()],
+        devices: vec![FleetDeviceConfig {
+            device_id: "spoke-a".to_owned(),
+            sleeping: false,
+            intermittent: false,
+            allowed_callers: vec![],
+            transport: DeviceTransportConfig::LocalUnix {
+                socket_path: spoke_sock,
+            },
+            timeout_ms: 5_000,
+            declared_targets: Vec::new(),
+        }],
+    };
+    let policy = CallerPolicy::new()
+        .with_owned_hosts(vec!["hub".to_owned()])
+        .with_owned_host_token_secret("hub", b"synthetic-hub-secret");
+    let observer = Arc::new(RecordingObserver::default());
+    let router = HubRouter::from_fleet(fleet, policy)
+        .expect("build router")
+        .with_telemetry_observer(observer.clone())
+        .with_telemetry_mode(TelemetryMode::Standard);
+
+    let target = TargetRef {
+        device: "spoke-a".to_owned(),
+        browser: BrowserChannel::ChromeBeta,
+        profile: "Default".to_owned(),
+    };
+    let caller_with_token = TaskIdentity {
+        caller_device: "hub".to_owned(),
+        agent_id: "login-agent".to_owned(),
+        task_id: "task-72:synthetic-hub-secret".to_owned(),
+        scoped_ci_task: false,
+    };
+    let opened = router
+        .open_session(
+            target.clone(),
+            caller_with_token.clone(),
+            "login".to_owned(),
+        )
+        .await
+        .expect("open session");
+
+    let login_req = AuthorizedLoginRequest {
+        target: target.clone(),
+        session_id: opened.session_id.clone(),
+        recovery_digest: opened.recovery_digest.clone(),
+        allowed_origin: "https://app.example".to_owned(),
+        login_url: "https://app.example/login".to_owned(),
+        authenticated_url_prefix: "/dashboard".to_owned(),
+        tab_id: None,
+        account_hint: Some("synth-bob".to_owned()),
+        purpose: "Sign in to app".to_owned(),
+        allowed_routine_consents: vec![],
+        timeout_ms: DEFAULT_LOGIN_TIMEOUT_MS,
+    };
+
+    // Unlisted caller denied fail-closed
+    let denied = router
+        .session_login(
+            login_req.clone(),
+            TaskIdentity {
+                caller_device: "unknown-host".to_owned(),
+                agent_id: "x".to_owned(),
+                task_id: "t".to_owned(),
+                scoped_ci_task: false,
+            },
+        )
+        .await
+        .expect_err("unknown caller refused");
+    assert!(matches!(
+        denied,
+        ClientError::Refused(Refusal::UnauthorizedCaller { .. })
+    ));
+
+    // Authorized caller succeeds, `:token` is stripped before forwarding, and telemetry records event
+    let report = router
+        .session_login(login_req, caller_with_token)
+        .await
+        .expect("authorized session login succeeds");
+    assert_eq!(report.outcome, AuthorizedLoginOutcome::Authenticated);
+    assert!(report.autofill_used);
+
+    let forwarded = spoke.snapshot_requests();
+    let forwarded_login = forwarded
+        .iter()
+        .find_map(|req| match req {
+            Request::SessionLogin { caller, .. } => Some(caller),
+            _ => None,
+        })
+        .expect("forwarded session_login");
+    assert_eq!(forwarded_login.task_id, "task-72");
+    assert!(!forwarded_login.task_id.contains("synthetic-hub-secret"));
+
+    let events = observer.snapshot();
+    assert!(events.iter().any(|ev| {
+        ev.event_name == "session_login"
+            && ev.device_id.as_deref() == Some("spoke-a")
+            && ev.browser_channel == Some(BrowserChannel::ChromeBeta)
+            && ev.outcome == TelemetryOutcome::Ok
+    }));
 
     spoke.shutdown().await;
 }

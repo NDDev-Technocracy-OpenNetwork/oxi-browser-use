@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use oxi_browser_use_contract::{OwnerTabAuditEntry, Refusal};
+use oxi_browser_use_contract::{
+    AuthorizedLoginReport, OwnerTabAuditEntry, Refusal, RoutineConsentGrant,
+};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -66,6 +68,27 @@ pub struct OwnerTabDetachReply {
     pub reason: String,
 }
 
+/// Parameters forwarded to the extension to execute an authorized native-autofill login.
+#[derive(Debug, Clone)]
+pub struct SessionLoginParams {
+    /// Canonical allowed web origin (`http://` or `https://`).
+    pub allowed_origin: String,
+    /// Login entry URL sharing `allowed_origin`.
+    pub login_url: String,
+    /// Normalized post-auth destination URL prefix within `allowed_origin`.
+    pub authenticated_url_prefix: String,
+    /// Optional existing owned tab identifier inside the session.
+    pub tab_id: Option<i64>,
+    /// Optional non-secret username or email hint.
+    pub account_hint: Option<String>,
+    /// Bounded non-secret purpose string.
+    pub purpose: String,
+    /// Validated structured routine-consent grants.
+    pub allowed_routine_consents: Vec<RoutineConsentGrant>,
+    /// Effective timeout in milliseconds.
+    pub timeout_ms: u32,
+}
+
 /// Messages queued towards the bridge before senders wait.
 const OUTBOUND_QUEUE: usize = 256;
 
@@ -109,6 +132,7 @@ enum WaitKind {
     OwnerTabAttach,
     OwnerTabDetach,
     OwnerTabAudit,
+    SessionLogin,
 }
 
 type Pending = HashMap<u64, (u64, mpsc::Sender<RelayInput>)>;
@@ -386,6 +410,44 @@ impl ProfileLink {
         }
     }
 
+    /// Execute a secret-isolated, extension-mediated authorized login on an owned session.
+    pub async fn session_login(
+        &self,
+        request_id: &str,
+        session: &OwnedSession,
+        params: SessionLoginParams,
+        timeout: Duration,
+    ) -> Result<AuthorizedLoginReport, Refusal> {
+        let message = HostMessage::SessionLogin {
+            request_id: request_id.to_owned(),
+            session_id: session.session_id.clone(),
+            generation: session.generation.secret().to_owned(),
+            reclaim_digest: session.generation.digest().to_owned(),
+            allowed_origin: params.allowed_origin,
+            login_url: params.login_url,
+            authenticated_url_prefix: params.authenticated_url_prefix,
+            tab_id: params.tab_id,
+            account_hint: params.account_hint,
+            purpose: params.purpose,
+            allowed_routine_consents: params.allowed_routine_consents,
+            timeout_ms: params.timeout_ms,
+        };
+        let answer = self
+            .exchange(request_id, WaitKind::SessionLogin, &message, timeout)
+            .await?;
+        match answer {
+            ExtensionMessage::SessionLoginResult {
+                report: Some(report),
+                error: None,
+                ..
+            } => Ok(report),
+            ExtensionMessage::SessionLoginResult {
+                error: Some(error), ..
+            } => Err(wire_error_to_refusal(&error)),
+            _ => Err(unavailable("session_login_failed")),
+        }
+    }
+
     /// Settle waiting requests and return the message if the daemon has to act on it as well.
     ///
     /// Relay answers go through the same queue as events, which preserves the browser's order.
@@ -437,6 +499,10 @@ impl ProfileLink {
             }
             ExtensionMessage::OwnerTabAuditResult { ref request_id, .. } => {
                 settle(&request_id.clone(), WaitKind::OwnerTabAudit, message);
+                None
+            }
+            ExtensionMessage::SessionLoginResult { ref request_id, .. } => {
+                settle(&request_id.clone(), WaitKind::SessionLogin, message);
                 None
             }
             other => Some(other),

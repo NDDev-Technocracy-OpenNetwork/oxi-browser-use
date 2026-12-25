@@ -137,7 +137,7 @@ describe("connection", () => {
       type: "hello",
       protocol_version: 1,
       extension_version: "0.1.0",
-      capabilities: ["cdp", "tab_groups", "handoff", "owner_tabs"],
+      capabilities: ["cdp", "tab_groups", "handoff", "owner_tabs", "session_login"],
     });
     const { opened } = await openSession(chrome);
     expect(opened.error?.code).toBe("browser_unavailable");
@@ -2348,5 +2348,348 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
     expect(fresh.session.data.pendingDiscardTabs).toEqual([]);
     expect(fresh.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
     expect(fresh.ghosts).toEqual([]);
+  });
+});
+
+describe("secret-isolated authorized login barrier", () => {
+  test("blocks parallel CDP commands, drops debugger events, purges planted scripts, and suppresses tab events during login", async () => {
+    const { chrome, controller } = await start();
+    const { proof, tabId } = await openSession(chrome, "s-login");
+
+    // Pre-plant init script, Runtime binding, and Fetch interception BEFORE session_login
+    await cdp(chrome, {
+      session_id: "s-login",
+      tab_id: tabId,
+      method: "Page.addScriptToEvaluateOnNewDocument",
+      params: { source: "window.__leaked = true;" },
+    });
+    await cdp(chrome, {
+      session_id: "s-login",
+      tab_id: tabId,
+      method: "Runtime.addBinding",
+      params: { name: "exfil" },
+    });
+    await cdp(chrome, {
+      session_id: "s-login",
+      tab_id: tabId,
+      method: "Fetch.enable",
+      params: {},
+    });
+
+    let releaseProbe!: () => void;
+    let probeEntered!: () => void;
+    const probeReady = new Promise<void>((resolve) => {
+      probeEntered = resolve;
+    });
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+
+    let probeCount = 0;
+    const origSend = chrome.api.debugger.sendCommand;
+    chrome.api.debugger.sendCommand = async (target, method, params) => {
+      if (method === "Runtime.evaluate") {
+        probeCount += 1;
+        if (probeCount === 1) {
+          probeEntered();
+          await probeGate;
+          return {
+            result: {
+              value: {
+                readyState: "complete",
+                anyPasswordInputCount: 1,
+                visiblePassword: { autofilled: true, x: 100, y: 120 },
+                visibleUsername: { value: "synth-alice", x: 100, y: 80 },
+                submitButton: { x: 100, y: 180 },
+                mfaDetected: false,
+                consentGate: null,
+                loginRejected: false,
+              },
+            },
+          };
+        }
+        return {
+          result: {
+            value: {
+              readyState: "complete",
+              anyPasswordInputCount: 0,
+              visiblePassword: null,
+              visibleUsername: null,
+              submitButton: null,
+              mfaDetected: false,
+              consentGate: null,
+              loginRejected: false,
+            },
+          },
+        };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        const t = chrome.tabs.get(target.tabId ?? -1);
+        if (t !== undefined) {
+          t.url = "https://app.example/dashboard?secret=never-log";
+        }
+        return {};
+      }
+      return origSend(target, method, params);
+    };
+
+    const eventsBefore = chrome.port.ofType("cdp_event").length;
+    const tabEventsBefore = chrome.port.ofType("tab_event").length;
+
+    // Launch session_login on existing tabId
+    chrome.port.onMessage.emit({
+      type: "session_login",
+      request_id: "req-1",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: tabId,
+      purpose: "Sign in to app",
+      timeout_ms: 5_000,
+    });
+    await probeReady;
+
+    // Verify pre-planted scripts/bindings/Fetch were purged BEFORE login_url ran
+    const methodsSent = chrome.commands.map((c) => c.method);
+    expect(methodsSent).toContain("Runtime.removeBinding");
+    expect(methodsSent).toContain("Fetch.disable");
+
+    // Concurrent session_login on the same session is refused
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-concurrent",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      purpose: "Duplicate login",
+      timeout_ms: 5_000,
+    });
+    const dupReply = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-concurrent");
+    expect((dupReply?.error as WireError | undefined)?.code).toBe("handoff_in_progress");
+
+    // Parallel raw CDP commands targeting the session MUST be refused during blind login
+    for (const method of [
+      "Runtime.evaluate",
+      "Network.enable",
+      "Fetch.enable",
+      "Page.captureScreenshot",
+      "Accessibility.getFullAXTree",
+    ]) {
+      const blocked = await cdp(chrome, { session_id: "s-login", tab_id: tabId, method });
+      expect(blocked.error?.code).toBe("unauthorized_caller");
+    }
+
+    // Debugger events (including password-bearing Network.requestWillBeSent) MUST be dropped
+    chrome.events.debuggerEvent.emit({ tabId }, "Network.requestWillBeSent", {
+      request: { postData: "password=SynthPassword!999" },
+    });
+    await settle();
+    expect(chrome.port.ofType("cdp_event").length).toBe(eventsBefore);
+    expect(JSON.stringify(chrome.port.sent)).not.toContain("SynthPassword!999");
+
+    // Tab events during active blind login are suppressed
+    expect(chrome.port.ofType("tab_event").length).toBe(tabEventsBefore);
+
+    // Release login to finish post-auth settlement (POST_ACTION_SETTLE_MS is 150ms)
+    releaseProbe();
+    await settle(300);
+
+    const loginResult = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-1");
+    expect(loginResult?.error).toBeUndefined();
+    expect(loginResult?.report).toMatchObject({
+      session_id: "s-login",
+      tab_id: tabId,
+      outcome: "authenticated",
+      final_origin: "https://app.example",
+      final_path: "/dashboard",
+      autofill_used: true,
+    });
+    expect(JSON.stringify(loginResult)).not.toContain("never-log");
+    expect(chrome.attached.size).toBe(0);
+
+    // Metadata-only audit recorded in standard mode without query secrets
+    expect(controller.getLoginAuditEntries()).toHaveLength(1);
+    expect(controller.getLoginAuditEntries()[0]).toMatchObject({
+      session_id: "s-login",
+      origin: "https://app.example",
+      final_path: "/dashboard",
+      outcome: "authenticated",
+      autofill_used: true,
+    });
+
+    // Post-auth safe page unlocks agent CDP cleanly
+    const afterAuth = await cdp(chrome, {
+      session_id: "s-login",
+      tab_id: tabId,
+      method: "Page.enable",
+    });
+    expect(afterAuth.error).toBeUndefined();
+  });
+
+  test("keeps pendingLoginHandoffTabs blocked until safe non-password page and respects telemetry_mode off", async () => {
+    const { chrome, controller } = await start();
+    await popup(chrome, "popup.telemetry", "off");
+    const { proof, tabId } = await openSession(chrome, "s-handoff");
+
+    let passwordPresent = true;
+    chrome.respondToCommand = (method) => {
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: {
+              readyState: "complete",
+              anyPasswordInputCount: passwordPresent ? 1 : 0,
+              visiblePassword: passwordPresent ? { autofilled: true, x: 100, y: 120 } : null,
+              visibleUsername: passwordPresent ? { value: "synth-alice", x: 100, y: 80 } : null,
+              submitButton: passwordPresent ? { x: 100, y: 180 } : null,
+              mfaDetected: false,
+              consentGate: null,
+              loginRejected: false,
+            },
+          },
+        };
+      }
+      return {};
+    };
+
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-mismatch",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: tabId,
+      account_hint: "synth-bob",
+      purpose: "Sign in as bob",
+      timeout_ms: 5_000,
+    });
+    await settle(30);
+
+    const result = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-mismatch");
+    expect(result?.report).toMatchObject({
+      outcome: "owner_handoff_required",
+      handoff_reason: "account_picker_required",
+    });
+    // Telemetry off -> zero audit entries recorded!
+    expect(controller.getLoginAuditEntries()).toEqual([]);
+
+    // Handoff card rendered
+    expect(chrome.scripts.some((s) => s.tabId === tabId && s.name === "renderHandoffCard")).toBe(
+      true,
+    );
+
+    // Raw CDP stays blocked while handoff is pending
+    const stillBlocked = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: tabId,
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+    });
+    expect(stillBlocked.error?.code).toBe("unauthorized_caller");
+
+    // User clicks Done prematurely while password form is STILL present -> stays blocked!
+    const cardArgs = chrome.scripts.find((s) => s.name === "renderHandoffCard")?.args[0] as
+      | HandoffCard
+      | undefined;
+    expect(cardArgs?.handoffId).toBeString();
+    const handoffTab = chrome.tabs.get(tabId);
+    expect(handoffTab).toBeDefined();
+    if (handoffTab !== undefined) {
+      chrome.events.message.emit(
+        { type: cardArgs?.doneType, handoffId: cardArgs?.handoffId },
+        { id: EXTENSION_ID, tab: handoffTab },
+        () => undefined,
+      );
+    }
+    await settle(30);
+    const blockedAfterEarlyDone = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: tabId,
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+    });
+    expect(blockedAfterEarlyDone.error?.code).toBe("unauthorized_caller");
+
+    // Once the user navigates to a safe non-password page and navigation completes -> unlocks!
+    passwordPresent = false;
+    const t = chrome.tabs.get(tabId);
+    if (t !== undefined) {
+      t.url = "https://app.example/dashboard";
+    }
+    chrome.events.completed.emit({ tabId, frameId: 0, url: "https://app.example/dashboard" });
+    await settle(30);
+    const unlocked = await cdp(chrome, {
+      session_id: "s-handoff",
+      tab_id: tabId,
+      method: "Page.enable",
+    });
+    expect(unlocked.error).toBeUndefined();
+  });
+
+  test("refuses owner_borrowed and personal sessions and cleans up created tab on protected error", async () => {
+    const { chrome } = await start();
+    const userTab = chrome.openUserTab("https://app.example/page");
+    await popup(chrome, "popup.allowOwnerTabs", true);
+
+    const genB = "gen-borrowed-login";
+    const proofB = {
+      session_id: "s-borrowed",
+      generation: genB,
+      reclaim_digest: await sha256Hex(genB),
+    };
+    await host(chrome, {
+      type: "owner_tab_attach",
+      lease_id: "lease-1",
+      ...proofB,
+      task_id: "t1",
+      agent_id: "a1",
+      allowed_origin: "https://app.example",
+      purpose: "Inspect page",
+      lease_ttl_secs: 60,
+    });
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-borrowed",
+      ...proofB,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: userTab,
+      purpose: "Should refuse",
+      timeout_ms: 5_000,
+    });
+    const borrowedReply = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-borrowed");
+    expect((borrowedReply?.error as WireError | undefined)?.code).toBe("unauthorized_caller");
+
+    // Protected domain redirect mid-login closes created blind tab and leaves user tab untouched
+    const { proof } = await openSession(chrome, "s-err");
+    const tabsBefore = chrome.liveTabIds().length;
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-protected",
+      ...proof,
+      allowed_origin: "https://bank.example",
+      login_url: "https://bank.example/login",
+      authenticated_url_prefix: "/dashboard",
+      purpose: "Protected attempt",
+      timeout_ms: 5_000,
+    });
+    const protReply = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-protected");
+    expect((protReply?.error as WireError | undefined)?.code).toBe("protected_domain");
+    expect(chrome.liveTabIds().length).toBe(tabsBefore);
+    expect(chrome.tabs.has(userTab)).toBe(true);
   });
 });
