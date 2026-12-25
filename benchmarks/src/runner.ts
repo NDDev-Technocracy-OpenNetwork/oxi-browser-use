@@ -238,7 +238,7 @@ export class OxiBrowserUseAdapter implements BenchmarkToolAdapter {
   }> {
     const probe = await probeSandboxedBrowserAvailability();
     if (probe.available) {
-      return { available: true, version: "0.1.8" };
+      return { available: true, version: "0.1.9" };
     }
     return { available: false, reason: probe.reason };
   }
