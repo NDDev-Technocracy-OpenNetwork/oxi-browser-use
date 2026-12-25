@@ -886,6 +886,7 @@ export class ExtensionController {
     this.protectPages();
     this.setState(policy.enabled ? "ready" : "host_disabled");
     if (!policy.enabled) {
+      this.abortAllActiveLogins();
       this.borrowed
         .detachAll("host_disabled")
         .finally(() => this.supervisor.detachAll().catch(logFailure))
@@ -912,6 +913,7 @@ export class ExtensionController {
     );
     for (const { closedTabs } of results) {
       for (const tabId of closedTabs) {
+        this.clearBlindLoginTabState(tabId);
         this.forgetTab(tabId);
       }
     }
@@ -928,6 +930,7 @@ export class ExtensionController {
     );
     for (const { closedTabs } of results) {
       for (const tabId of closedTabs) {
+        this.clearBlindLoginTabState(tabId);
         this.forgetTab(tabId);
       }
     }
@@ -946,6 +949,7 @@ export class ExtensionController {
       this.beforeCloseOwned(owned, sessionId),
     );
     for (const tabId of closedTabs) {
+      this.clearBlindLoginTabState(tabId);
       this.forgetTab(tabId);
     }
     if (this.groups.activeCount === 0) {
@@ -1052,17 +1056,16 @@ export class ExtensionController {
       return this.groups.verify(proof);
     }
     const tabIds = this.groups.tabIds(proof.sessionId);
-    for (const tabId of tabIds) {
-      this.clearBlindLoginTabState(tabId);
-    }
     const report = await this.groups.close(proof, keepTabs, async (owned) => {
       await this.beforeCloseOwned(owned, proof.sessionId);
     });
     for (const tabId of report.closed_tabs) {
+      this.clearBlindLoginTabState(tabId);
       this.forgetTab(tabId);
     }
     if (report.surviving_tabs.length === 0) {
       for (const tabId of tabIds) {
+        this.clearBlindLoginTabState(tabId);
         this.forgetTab(tabId);
       }
     }
@@ -1171,8 +1174,10 @@ export class ExtensionController {
   private abortSessionLogin(sessionId: string): void {
     const controller = this.activeLogins.get(sessionId);
     if (controller !== undefined) {
+      // Let sessionLogin()'s catch block finish detaching & blanking/closing tabs before
+      // releaseBarrier() clears blindLoginSessions and blindLoginTabs (zero-gap barrier).
       controller.abort();
-      this.activeLogins.delete(sessionId);
+      return;
     }
     this.blindLoginSessions.delete(sessionId);
     const spawned = this.loginSpawnedTabs.get(sessionId);
@@ -1185,15 +1190,14 @@ export class ExtensionController {
   }
 
   private abortAllActiveLogins(): void {
-    for (const controller of this.activeLogins.values()) {
-      controller.abort();
+    const sessions = new Set<string>([
+      ...this.activeLogins.keys(),
+      ...this.blindLoginSessions,
+      ...this.loginSpawnedTabs.keys(),
+    ]);
+    for (const sessionId of sessions) {
+      this.abortSessionLogin(sessionId);
     }
-    this.activeLogins.clear();
-    this.blindLoginSessions.clear();
-    this.blindLoginTabs.clear();
-    this.pendingLoginHandoffTabs.clear();
-    this.handoffUserDoneWaitingSafe.clear();
-    this.loginSpawnedTabs.clear();
   }
 
   private async verifyOwnedGroupProof(proof: OwnershipProof): Promise<void> {
@@ -1273,6 +1277,33 @@ export class ExtensionController {
       tab_id: tabId,
       state: "user_done",
     });
+    // Re-check any sibling auth-involved tabs in this session still shielded by pendingLoginHandoffTabs.
+    const siblingPending = this.groups
+      .tabIds(sessionId)
+      .filter((otherId) => otherId !== tabId && this.pendingLoginHandoffTabs.has(otherId));
+    for (const otherId of siblingPending) {
+      const otherSafe = await isTabSafePostHandoff(
+        this.api,
+        otherId,
+        this.settings.protectedDomains,
+        (id) => this.supervisor.detachStrict(id),
+      );
+      if (otherSafe) {
+        this.pendingLoginHandoffTabs.delete(otherId);
+        this.handoffUserDoneWaitingSafe.delete(otherId);
+        if (this.groups.owns(sessionId, otherId)) {
+          void this.reportLiveTab(sessionId, "updated", otherId);
+        }
+        this.send({
+          type: "handoff_state",
+          session_id: sessionId,
+          tab_id: otherId,
+          state: "user_done",
+        });
+      } else {
+        this.handoffUserDoneWaitingSafe.add(otherId);
+      }
+    }
     this.finishUpdateWhenIdle();
   }
 
@@ -1384,16 +1415,27 @@ export class ExtensionController {
         closeTab: async (id) => {
           await this.supervisor.detachStrict(id).catch(() => undefined);
           await this.groups.closeTab(sessionId, id).catch(() => undefined);
-          this.blindLoginTabs.delete(id);
-          spawnedTabs.delete(id);
+          this.clearBlindLoginTabState(id);
         },
       });
 
       const { report } = result;
       if (report.outcome === "owner_handoff_required") {
-        // Keep the handoff tab protected by pendingLoginHandoffTabs BEFORE clearing blindLoginTabs.
-        this.pendingLoginHandoffTabs.add(report.tab_id);
-        this.handoffUserDoneWaitingSafe.delete(report.tab_id);
+        // Shield ALL auth-involved tabs (report.tab_id, targetTabId, and any remaining live
+        // spawned popups) in pendingLoginHandoffTabs BEFORE clearing blindLoginTabs.
+        const handoffProtectedTabs = new Set<number>([report.tab_id]);
+        if (this.groups.owns(sessionId, targetTabId)) {
+          handoffProtectedTabs.add(targetTabId);
+        }
+        for (const popupId of spawnedTabs) {
+          if (this.groups.owns(sessionId, popupId)) {
+            handoffProtectedTabs.add(popupId);
+          }
+        }
+        for (const protectedTabId of handoffProtectedTabs) {
+          this.pendingLoginHandoffTabs.add(protectedTabId);
+          this.handoffUserDoneWaitingSafe.delete(protectedTabId);
+        }
         releaseBarrier();
         const reason = report.handoff_reason ?? "login_rejected";
         await this.handoffs
@@ -1436,16 +1478,28 @@ export class ExtensionController {
       await Promise.allSettled([...cleanupIds].map((id) => this.supervisor.detachStrict(id)));
       for (const popupId of Array.from(spawnedTabs)) {
         await this.groups.closeTab(sessionId, popupId).catch(() => undefined);
+        if (this.groups.owns(sessionId, popupId)) {
+          this.pendingLoginHandoffTabs.add(popupId);
+        }
       }
       if (targetTabId !== undefined && this.groups.owns(sessionId, targetTabId)) {
         const cleanupTabId = targetTabId;
         if (createdForLogin) {
           await this.groups.closeTab(sessionId, cleanupTabId).catch(() => undefined);
+          if (this.groups.owns(sessionId, cleanupTabId)) {
+            this.pendingLoginHandoffTabs.add(cleanupTabId);
+          }
         } else {
-          await this.api.tabs
+          const blanked = await this.api.tabs
             .update(cleanupTabId, { url: "about:blank" })
-            .catch(() => this.groups.closeTab(sessionId, cleanupTabId))
-            .catch(() => undefined);
+            .then(() => true)
+            .catch(async () => {
+              await this.groups.closeTab(sessionId, cleanupTabId).catch(() => undefined);
+              return !this.groups.owns(sessionId, cleanupTabId);
+            });
+          if (!blanked && this.groups.owns(sessionId, cleanupTabId)) {
+            this.pendingLoginHandoffTabs.add(cleanupTabId);
+          }
         }
       }
       releaseBarrier();
@@ -2378,6 +2432,15 @@ export class ExtensionController {
     }
     this.isolateIfHidden(tabId, change.url);
     const sessionId = this.sessionOf(tabId);
+    if (
+      sessionId !== undefined &&
+      change.url !== undefined &&
+      this.handoffUserDoneWaitingSafe.has(tabId) &&
+      this.pendingLoginHandoffTabs.has(tabId) &&
+      !this.blindLoginTabs.has(tabId)
+    ) {
+      await this.handleHandoffUserDone(sessionId, tabId);
+    }
     if (sessionId !== undefined && (change.url !== undefined || change.title !== undefined)) {
       this.reportTab(sessionId, "updated", tab);
     }

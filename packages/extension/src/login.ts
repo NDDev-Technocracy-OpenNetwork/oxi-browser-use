@@ -236,7 +236,8 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   const isPasswordInput = (el) => {
     if (!el || el.tagName !== "INPUT") return false;
     const t = String(el.type || el.getAttribute("type") || "").toLowerCase();
-    return t === "password";
+    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    return t === "password" || ac.includes("current-password") || ac.includes("new-password");
   };
   const isAutofilled = (el) => {
     try { return Boolean(el.matches(":-webkit-autofill")); } catch { return false; }
@@ -285,8 +286,23 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   const CAPTCHA_RE = /recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha|captcha/i;
   const REJECT_RE = /\\b(invalid (credentials|password|username|email|login)|incorrect (password|username|credentials)|wrong password|authentication failed|login failed|sign[- ]?in failed|account locked|too many attempts)\\b/i;
   const CONSENT_CUE_RE = /\\b(consent|permission|authorize|authorization|confirm|confirmation|agree|accept|allow|dismiss|terms of service|terms and conditions|privacy policy|legal agreement|binding contract|payment|billing|credit card|debit card|purchase|buy now|subscribe|subscription|fee|fees|charge|charges|invoice|wire transfer|bank transfer|transfer funds|delete account|permanently delete|erase|irreversible|admin access|full access|grant admin|write access|manage account|authorize app|access your data|keep this browser session|continue to workspace|session confirm)\\b/i;
+  const SECRET_INPUT_RE = /\\b(pass(word|wd|code|phrase)?|pwd|secret|token|pin|cvv|cvc|ssn|otp|2fa|mfa|totp|security[-_ ]?code)\\b/i;
   const USER_HINT_RE = /user|email|login|account|identifier|handle/i;
   const SUBMIT_LABEL_RE = /\\b(sign[- ]?in|log[- ]?in|next|continue|submit|proceed)\\b/i;
+  const isSecretInput = (el, ac) => {
+    const attrs = [
+      ac,
+      String(el.getAttribute("name") || ""),
+      String(el.getAttribute("id") || ""),
+      String(el.getAttribute("placeholder") || ""),
+      String(el.getAttribute("aria-label") || ""),
+    ].join(" ");
+    return (
+      attrs.toLowerCase().includes("password") ||
+      SECRET_INPUT_RE.test(attrs) ||
+      SECRET_INPUT_RE.test(attrs.replace(/[_-]+/g, " "))
+    );
+  };
 
   const extractButtons = (container, ox, oy) => {
     const out = [];
@@ -332,7 +348,8 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
       }
     }
 
-    for (const input of root.querySelectorAll("input")) {
+    const rootInputs = root.querySelectorAll("input");
+    for (const input of rootInputs) {
       if (isPasswordInput(input)) {
         anyPasswordInputCount += 1;
         if (visiblePassword === null && isVisible(input)) {
@@ -340,8 +357,11 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
           visiblePassword = { autofilled: isAutofilled(input), x: pt.x, y: pt.y };
           visiblePasswordForm = input.form || null;
         }
-        continue;
       }
+    }
+
+    for (const input of rootInputs) {
+      if (isPasswordInput(input)) continue;
       if (!isVisible(input)) continue;
       const type = String(input.type || "text").toLowerCase();
       if (type === "hidden" || type === "submit" || type === "button" || type === "checkbox" || type === "radio" || type === "file" || type === "reset") {
@@ -353,14 +373,13 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
         mfaDetected = true;
         continue;
       }
-      if (visibleUsername === null) {
+      if (visibleUsername === null && !isSecretInput(input, ac)) {
         const matchesUser =
           type === "email" ||
           ac.includes("username") ||
           ac.includes("email") ||
           USER_HINT_RE.test(desc) ||
-          (visiblePasswordForm !== null && input.form === visiblePasswordForm) ||
-          type === "text";
+          (visiblePasswordForm !== null && input.form === visiblePasswordForm && type === "text");
         if (matchesUser) {
           const pt = centerOf(input, ox, oy);
           visibleUsername = { value: String(input.value || ""), x: pt.x, y: pt.y };
@@ -458,7 +477,8 @@ export const NON_SECRET_PASSWORD_PRESENCE_EXPRESSION = `(() => {
     const root = roots[i];
     for (const input of root.querySelectorAll("input")) {
       const t = String(input.type || input.getAttribute("type") || "").toLowerCase();
-      if (t === "password") count += 1;
+      const ac = String(input.getAttribute("autocomplete") || "").toLowerCase();
+      if (t === "password" || ac.includes("current-password") || ac.includes("new-password")) count += 1;
     }
     for (const el of root.querySelectorAll("*")) {
       if (el.shadowRoot && !seen.has(el.shadowRoot)) {
@@ -483,7 +503,8 @@ const SELECT_NON_PASSWORD_USERNAME_EXPRESSION = `(() => {
   const active = document.activeElement;
   if (active && active.tagName === "INPUT") {
     const t = String(active.type || active.getAttribute("type") || "").toLowerCase();
-    if (t !== "password") {
+    const ac = String(active.getAttribute("autocomplete") || "").toLowerCase();
+    if (t !== "password" && !ac.includes("current-password") && !ac.includes("new-password")) {
       active.select();
       return true;
     }
@@ -562,9 +583,18 @@ function parseProbe(raw: unknown): LoginPageProbe {
   };
 }
 
-function defaultSleep(ms: number): Promise<void> {
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
   });
 }
 
@@ -631,7 +661,8 @@ export async function runAuthorizedLogin(
   deps: LoginRunnerDeps,
 ): Promise<LoginRunResult> {
   const now = deps.now ?? Date.now;
-  const sleep = deps.sleep ?? defaultSleep;
+  const sleep = (ms: number): Promise<void> =>
+    deps.sleep === undefined ? defaultSleep(ms, deps.signal) : deps.sleep(ms);
   const pollStepMs = deps.pollStepMs ?? POLL_STEP_MS;
   const autofillPollMs = deps.autofillPollMs ?? AUTOFILL_POLL_MS;
   const focusRetryPollMs = deps.focusRetryPollMs ?? FOCUS_RETRY_POLL_MS;
@@ -896,7 +927,21 @@ export async function runAuthorizedLogin(
       deps.protectedDomains,
     );
     if (onAuthDest && !probe.consentGate.isModal) {
-      return null;
+      const hasMaterialTerm =
+        containsMaterialConsentTerm(probe.consentGate.containerText) ||
+        probe.consentGate.buttons.some((button) => containsMaterialConsentTerm(button.label));
+      const normalizedContainer = normalizeVisibleText(probe.consentGate.containerText);
+      const hasMatchingGrant = grants.some((grant) => {
+        const expected = normalizeVisibleText(grant.expected_prompt_text);
+        return (
+          grant.origin === canonicalOrigin &&
+          expected.length > 0 &&
+          normalizedContainer.includes(expected)
+        );
+      });
+      if (!hasMaterialTerm && !hasMatchingGrant) {
+        return null;
+      }
     }
     return probe.consentGate;
   };
@@ -945,6 +990,7 @@ export async function runAuthorizedLogin(
 
   try {
     // 2. Already-Authenticated Fast Path (zero navigation, zero extra POST)
+    let skipInitialLoginNavigation = false;
     const initialTab = await getTab(primaryTabId);
     const initialUrl = currentTabUrl(initialTab);
     assertNotProtected(initialUrl);
@@ -963,20 +1009,40 @@ export async function runAuthorizedLogin(
         )
       ) {
         const probe = await probeTab(primaryTabId);
-        if (isVerifiedSafeAuthenticated(settledInitialUrl, probe)) {
+        if (probe.mfaDetected) {
+          return await finishHandoff(
+            primaryTabId,
+            "user_presence_or_mfa_required",
+            settledInitialUrl,
+          );
+        }
+        const initialConsent = await inspectConsentAndMaybeClick(
+          primaryTabId,
+          settledInitialUrl,
+          probe,
+        );
+        if (initialConsent.status === "handoff") {
+          return initialConsent.result;
+        }
+        if (initialConsent.status === "clicked") {
+          await waitForTabLoad(primaryTabId, Math.min(3_000, remainingMs()));
+          skipInitialLoginNavigation = true;
+        } else if (isVerifiedSafeAuthenticated(settledInitialUrl, probe)) {
           return await finishSuccess(primaryTabId, "already_authenticated", settledInitialUrl);
         }
       }
     }
 
     // Navigate to login_url and wait for load/redirect settle
-    checkAbort();
-    await withTimeout(
-      deps.api.tabs.update(primaryTabId, { url: loginUrl }),
-      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
-      "login navigation",
-    );
-    await waitForTabLoad(primaryTabId, Math.min(5_000, remainingMs()));
+    if (!skipInitialLoginNavigation) {
+      checkAbort();
+      await withTimeout(
+        deps.api.tabs.update(primaryTabId, { url: loginUrl }),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "login navigation",
+      );
+      await waitForTabLoad(primaryTabId, Math.min(5_000, remainingMs()));
+    }
 
     // Main deterministic state loop
     while (now() < deadline) {

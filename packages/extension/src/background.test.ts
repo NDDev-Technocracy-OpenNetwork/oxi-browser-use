@@ -2692,4 +2692,382 @@ describe("secret-isolated authorized login barrier", () => {
     expect(chrome.liveTabIds().length).toBe(tabsBefore);
     expect(chrome.tabs.has(userTab)).toBe(true);
   });
+
+  test("shields ALL auth-involved tabs on popup-triggered owner_handoff_required and completes SPA pushState post-handoff release", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome, "s-popup-handoff");
+
+    let popupTabId = -1;
+    let primaryHasPassword = true;
+    let popupSafe = false;
+
+    const origSend = chrome.api.debugger.sendCommand;
+    chrome.api.debugger.sendCommand = async (target, method, params) => {
+      const targetTab = target.tabId ?? -1;
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        // Submitting the primary login form opens a popup tab adopted into the same session.
+        if (popupTabId === -1) {
+          popupTabId = chrome.openUserTab("https://app.example/popup-material", -1, tabId);
+          chrome.events.navigationTarget.emit({
+            sourceTabId: tabId,
+            tabId: popupTabId,
+            url: "https://app.example/popup-material",
+          });
+        }
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        if (targetTab === popupTabId) {
+          return {
+            result: {
+              value: popupSafe
+                ? {
+                    readyState: "complete",
+                    anyPasswordInputCount: 0,
+                    visiblePassword: null,
+                    visibleUsername: null,
+                    submitButton: null,
+                    mfaDetected: false,
+                    consentGate: null,
+                    loginRejected: false,
+                  }
+                : {
+                    readyState: "complete",
+                    anyPasswordInputCount: 0,
+                    visiblePassword: null,
+                    visibleUsername: null,
+                    submitButton: null,
+                    mfaDetected: false,
+                    consentGate: {
+                      isModal: true,
+                      containerText: "Accept Terms of Service and monthly payment billing",
+                      buttons: [{ label: "Continue", x: 100, y: 180 }],
+                    },
+                    loginRejected: false,
+                  },
+            },
+          };
+        }
+        return {
+          result: {
+            value: {
+              readyState: "complete",
+              anyPasswordInputCount: primaryHasPassword ? 1 : 0,
+              visiblePassword: primaryHasPassword ? { autofilled: true, x: 100, y: 120 } : null,
+              visibleUsername: primaryHasPassword ? { value: "synth-alice", x: 100, y: 80 } : null,
+              submitButton: primaryHasPassword ? { x: 100, y: 180 } : null,
+              mfaDetected: false,
+              consentGate: null,
+              loginRejected: false,
+            },
+          },
+        };
+      }
+      return origSend(target, method, params);
+    };
+
+    await host(chrome, {
+      type: "session_login",
+      request_id: "req-popup-handoff",
+      ...proof,
+      allowed_origin: "https://app.example",
+      login_url: "https://app.example/login",
+      authenticated_url_prefix: "/dashboard",
+      tab_id: tabId,
+      purpose: "Test popup handoff tab shielding",
+      timeout_ms: 5_000,
+    });
+    await settle(250);
+
+    const result = chrome.port
+      .ofType("session_login_result")
+      .find((m) => m.request_id === "req-popup-handoff");
+    expect(result?.report).toMatchObject({
+      outcome: "owner_handoff_required",
+      handoff_reason: "material_consent_required",
+      tab_id: popupTabId,
+      recovered_popup: true,
+    });
+
+    // BOTH the popup handoff tab AND the primary password-bearing tab MUST stay shielded!
+    const blockedPopup = await cdp(chrome, {
+      session_id: "s-popup-handoff",
+      tab_id: popupTabId,
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+    });
+    expect(blockedPopup.error?.code).toBe("unauthorized_caller");
+    const blockedPrimary = await cdp(chrome, {
+      session_id: "s-popup-handoff",
+      tab_id: tabId,
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+    });
+    expect(blockedPrimary.error?.code).toBe("unauthorized_caller");
+
+    // Owner finishes popup (popup safe), while primary tab STILL carries a password input:
+    // popup unlocks, primary stays blocked and waits for safe navigation!
+    popupSafe = true;
+    const popupCard = chrome.scripts.find(
+      (s) => s.tabId === popupTabId && s.name === "renderHandoffCard",
+    )?.args[0] as HandoffCard | undefined;
+    expect(popupCard?.handoffId).toBeString();
+    const popupTab = chrome.tabs.get(popupTabId);
+    if (popupTab !== undefined) {
+      chrome.events.message.emit(
+        { type: popupCard?.doneType, handoffId: popupCard?.handoffId },
+        { id: EXTENSION_ID, tab: popupTab },
+        () => undefined,
+      );
+    }
+    await settle(40);
+
+    const popupUnlocked = await cdp(chrome, {
+      session_id: "s-popup-handoff",
+      tab_id: popupTabId,
+      method: "Page.enable",
+    });
+    expect(popupUnlocked.error).toBeUndefined();
+    const primaryStillBlocked = await cdp(chrome, {
+      session_id: "s-popup-handoff",
+      tab_id: tabId,
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+    });
+    expect(primaryStillBlocked.error?.code).toBe("unauthorized_caller");
+
+    // Primary tab navigates via SPA history.pushState (tabs.onUpdated change.url ONLY, no onCompleted)
+    // to a password-free dashboard -> automatically re-checked and unlocked!
+    primaryHasPassword = false;
+    const primaryTab = chrome.tabs.get(tabId);
+    expect(primaryTab).toBeDefined();
+    if (primaryTab !== undefined) {
+      primaryTab.url = "https://app.example/dashboard";
+      chrome.events.tabUpdated.emit(tabId, { url: "https://app.example/dashboard" }, primaryTab);
+    }
+    await settle(40);
+
+    const primaryUnlocked = await cdp(chrome, {
+      session_id: "s-popup-handoff",
+      tab_id: tabId,
+      method: "Page.enable",
+    });
+    expect(primaryUnlocked.error).toBeUndefined();
+  });
+
+  test("keeps zero-gap blind barrier during abort cleanup, preserves shield on surviving stuck close tabs, and aborts active login on host policy disable", async () => {
+    // 4a. Zero-gap barrier while abortSessionLogin cleanup (debugger.detach) is in flight on host policy disable
+    {
+      const { chrome } = await start();
+      const { proof, tabId } = await openSession(chrome, "s-abort-gap");
+
+      let probeStarted!: () => void;
+      const probeReady = new Promise<void>((resolve) => {
+        probeStarted = resolve;
+      });
+      let releaseDetach!: () => void;
+      const detachGate = new Promise<void>((resolve) => {
+        releaseDetach = resolve;
+      });
+      let detachEntered!: () => void;
+      const detachStarted = new Promise<void>((resolve) => {
+        detachEntered = resolve;
+      });
+      let holdNextDetach = false;
+
+      const origSend = chrome.api.debugger.sendCommand;
+      chrome.api.debugger.sendCommand = async (target, method, params) => {
+        if (method === "Runtime.evaluate") {
+          probeStarted();
+          return {
+            result: {
+              value: {
+                readyState: "loading",
+                anyPasswordInputCount: 1,
+                visiblePassword: null,
+                visibleUsername: null,
+                submitButton: null,
+                mfaDetected: false,
+                consentGate: null,
+                loginRejected: false,
+              },
+            },
+          };
+        }
+        return origSend(target, method, params);
+      };
+
+      const origDetach = chrome.api.debugger.detach;
+      chrome.api.debugger.detach = async (target) => {
+        if (holdNextDetach && target.tabId === tabId) {
+          detachEntered();
+          await detachGate;
+        }
+        return origDetach(target);
+      };
+
+      chrome.port.onMessage.emit({
+        type: "session_login",
+        request_id: "req-abort-gap",
+        ...proof,
+        allowed_origin: "https://app.example",
+        login_url: "https://app.example/login",
+        authenticated_url_prefix: "/dashboard",
+        tab_id: tabId,
+        purpose: "Abort barrier zero-gap test",
+        timeout_ms: 10_000,
+      });
+      await probeReady;
+      holdNextDetach = true;
+
+      // session_close triggers abortSessionLogin while debugger.detach cleanup is suspended
+      // (extension stays enabled, so refusal proves the zero-gap blind barrier stays armed).
+      chrome.port.onMessage.emit({ type: "session_close", ...proof, reason: "normal" });
+      await detachStarted;
+
+      // While abort cleanup is still in flight, CDP events MUST still be dropped and commands refused!
+      const eventsBefore = chrome.port.ofType("cdp_event").length;
+      chrome.events.debuggerEvent.emit({ tabId }, "Network.requestWillBeSent", {
+        request: { postData: "password=MidAbortSecret!77" },
+      });
+      await settle();
+      expect(chrome.port.ofType("cdp_event").length).toBe(eventsBefore);
+      expect(JSON.stringify(chrome.port.sent)).not.toContain("MidAbortSecret!77");
+
+      const blockedMidAbort = await cdp(chrome, {
+        session_id: "s-abort-gap",
+        tab_id: tabId,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+      });
+      expect(blockedMidAbort.error?.code).toBe("unauthorized_caller");
+
+      releaseDetach();
+      await settle(40);
+      expect(chrome.attached.size).toBe(0);
+      expect(chrome.liveTabIds()).toEqual([]);
+    }
+
+    // 4c. applyHostPolicy({ enabled: false }) aborts an active login and closes owned tabs cleanly
+    {
+      const { chrome } = await start();
+      const { proof, tabId } = await openSession(chrome, "s-policy-abort");
+      let probeStarted!: () => void;
+      const probeReady = new Promise<void>((resolve) => {
+        probeStarted = resolve;
+      });
+      const origSend = chrome.api.debugger.sendCommand;
+      chrome.api.debugger.sendCommand = async (target, method, params) => {
+        if (method === "Runtime.evaluate") {
+          probeStarted();
+          return {
+            result: {
+              value: {
+                readyState: "loading",
+                anyPasswordInputCount: 1,
+                visiblePassword: null,
+                visibleUsername: null,
+                submitButton: null,
+                mfaDetected: false,
+                consentGate: null,
+                loginRejected: false,
+              },
+            },
+          };
+        }
+        return origSend(target, method, params);
+      };
+
+      chrome.port.onMessage.emit({
+        type: "session_login",
+        request_id: "req-policy-abort",
+        ...proof,
+        allowed_origin: "https://app.example",
+        login_url: "https://app.example/login",
+        authenticated_url_prefix: "/dashboard",
+        tab_id: tabId,
+        purpose: "Policy disable abort test",
+        timeout_ms: 10_000,
+      });
+      await probeReady;
+
+      chrome.port.onMessage.emit({
+        type: "policy_update",
+        enabled: false,
+        telemetry_mode: "standard",
+        protected_domains: ["bank.example"],
+      });
+      await settle(60);
+      expect(chrome.attached.size).toBe(0);
+      expect(chrome.liveTabIds()).toEqual([]);
+    }
+
+    // 4b. closeSession with a stuck surviving handoff tab keeps pendingLoginHandoffTabs armed
+    {
+      const { chrome } = await start();
+      const { proof, tabId } = await openSession(chrome, "s-stuck-handoff");
+
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate"
+          ? {
+              result: {
+                value: {
+                  readyState: "complete",
+                  anyPasswordInputCount: 1,
+                  visiblePassword: { autofilled: true, x: 100, y: 120 },
+                  visibleUsername: { value: "synth-alice", x: 100, y: 80 },
+                  submitButton: { x: 100, y: 180 },
+                  mfaDetected: false,
+                  consentGate: null,
+                  loginRejected: false,
+                },
+              },
+            }
+          : {};
+
+      await host(chrome, {
+        type: "session_login",
+        request_id: "req-stuck",
+        ...proof,
+        allowed_origin: "https://app.example",
+        login_url: "https://app.example/login",
+        authenticated_url_prefix: "/dashboard",
+        tab_id: tabId,
+        account_hint: "synth-bob",
+        purpose: "Stuck close shield test",
+        timeout_ms: 5_000,
+      });
+      await settle(30);
+
+      // Simulate Chrome transiently refusing to close the handoff tab during session_close.
+      chrome.stuckTabs.add(tabId);
+      await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+      await settle(650);
+
+      const closeReport = chrome.port.ofType("cleanup_report").at(-1);
+      expect(closeReport?.surviving_tabs).toEqual([tabId]);
+
+      // Surviving tab MUST remain shielded against CDP commands and debugger events!
+      const eventsBefore = chrome.port.ofType("cdp_event").length;
+      chrome.events.debuggerEvent.emit({ tabId }, "Network.requestWillBeSent", {
+        request: { postData: "password=StuckTabSecret!88" },
+      });
+      await settle();
+      expect(chrome.port.ofType("cdp_event").length).toBe(eventsBefore);
+      expect(JSON.stringify(chrome.port.sent)).not.toContain("StuckTabSecret!88");
+
+      const blockedSurviving = await cdp(chrome, {
+        session_id: "s-stuck-handoff",
+        tab_id: tabId,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+      });
+      expect(blockedSurviving.error?.code).toBe("unauthorized_caller");
+
+      // Clean up stuck tab after assertion
+      chrome.stuckTabs.clear();
+      chrome.events.alarm.emit({ name: CLEANUP_RETRY_ALARM });
+      await settle();
+    }
+  });
 });

@@ -1871,11 +1871,19 @@ impl Inner {
             match report.outcome {
                 AuthorizedLoginOutcome::OwnerHandoffRequired => {
                     barrier.pending_login_handoff_tabs.insert(report.tab_id);
+                    if let Some(orig) = request.tab_id
+                        && orig != report.tab_id
+                    {
+                        barrier.pending_login_handoff_tabs.insert(orig);
+                    }
                     None
                 }
                 AuthorizedLoginOutcome::Authenticated
                 | AuthorizedLoginOutcome::AlreadyAuthenticated => {
                     barrier.pending_login_handoff_tabs.remove(&report.tab_id);
+                    if let Some(orig) = request.tab_id {
+                        barrier.pending_login_handoff_tabs.remove(&orig);
+                    }
                     Some(report.tab_id)
                 }
             }

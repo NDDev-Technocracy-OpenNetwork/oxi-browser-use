@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import type { RoutineConsentGrant } from "./contract.generated.ts";
 import {
   type ConsentGateProbe,
   evaluateConsentGate,
   type LoginPageProbe,
   NON_SECRET_LOGIN_PROBE_EXPRESSION,
+  NON_SECRET_PASSWORD_PRESENCE_EXPRESSION,
   runAuthorizedLogin,
 } from "./login.ts";
 import type { JsonObject, SessionLoginRequest } from "./protocol.ts";
@@ -611,5 +613,239 @@ describe("runAuthorizedLogin state machine", () => {
     expect(report.outcome).toBe("owner_handoff_required");
     expect(report.handoff_reason).toBe("login_timeout");
     expect(chrome.attached.size).toBe(0);
+  });
+
+  test("fails closed on inline non-modal material consent on authenticated_url_prefix (container and button)", async () => {
+    for (const gate of [
+      {
+        isModal: false,
+        containerText: "Accept Terms of Service and monthly payment billing to continue",
+        buttons: [{ label: "Continue", x: 100, y: 180 }],
+      },
+      {
+        isModal: false,
+        containerText: "Confirm workspace setup",
+        buttons: [{ label: "Confirm Purchase", x: 100, y: 180 }],
+      },
+    ]) {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate"
+          ? { result: { value: makeProbe({ consentGate: gate }) } }
+          : {};
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({ allowedRoutineConsents: [consentGrant()] }),
+        tabId,
+        false,
+        deps,
+      );
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+      expect(report.consent_accepted).toBe(false);
+      expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchMouseEvent")).toBe(false);
+    }
+  });
+
+  test("handles inline non-modal routine consent matching an explicit grant on authenticated_url_prefix", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
+    let accepted = false;
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        accepted = true;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: makeProbe({
+              consentGate: accepted
+                ? null
+                : {
+                    isModal: false,
+                    containerText: "Keep this browser session active for workspace tools",
+                    buttons: [{ label: "Continue", x: 100, y: 180 }],
+                  },
+            }),
+          },
+        };
+      }
+      return {};
+    };
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(
+      baseRequest({ allowedRoutineConsents: [consentGrant()] }),
+      tabId,
+      false,
+      deps,
+    );
+    expect(report.outcome).toBe("authenticated");
+    expect(report.consent_accepted).toBe(true);
+    expect(accepted).toBe(true);
+  });
+
+  test("allows benign non-modal container on authenticated_url_prefix with zero material terms and no matching grant", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
+    chrome.respondToCommand = (method) =>
+      method === "Runtime.evaluate"
+        ? {
+            result: {
+              value: makeProbe({
+                consentGate: {
+                  isModal: false,
+                  containerText: "Confirm display preferences for dashboard layout",
+                  buttons: [{ label: "Save", x: 100, y: 180 }],
+                },
+              }),
+            },
+          }
+        : {};
+    const { deps } = setupRunner(chrome);
+    const { report } = await runAuthorizedLogin(baseRequest(), tabId, false, deps);
+    expect(report.outcome).toBe("already_authenticated");
+    expect(report.consent_accepted).toBe(false);
+  });
+});
+
+interface MockDomInput {
+  readonly tagName: "INPUT";
+  readonly type: string;
+  readonly value: string;
+  readonly form: object | null;
+  readonly attrs: Record<string, string>;
+  readonly autofilled?: boolean;
+  readonly ownerDocument: {
+    readonly defaultView: {
+      getComputedStyle(): { display: string; visibility: string; opacity: string };
+    };
+  };
+  getAttribute(name: string): string | null;
+  getBoundingClientRect(): { left: number; top: number; width: number; height: number };
+  matches(selector: string): boolean;
+  closest(): null;
+}
+
+function makeMockDomDocument(
+  inputs: readonly {
+    type?: string;
+    value: string;
+    attrs?: Record<string, string>;
+    form?: object | null;
+    autofilled?: boolean;
+  }[],
+): object {
+  const defaultView = {
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  };
+  const ownerDocument = { defaultView };
+  const domInputs: MockDomInput[] = inputs.map((spec, idx) => {
+    const attrs = spec.attrs ?? {};
+    return {
+      tagName: "INPUT",
+      type: spec.type ?? "text",
+      value: spec.value,
+      form: spec.form ?? null,
+      attrs,
+      ...(spec.autofilled === undefined ? {} : { autofilled: spec.autofilled }),
+      ownerDocument,
+      getAttribute: (name: string) =>
+        attrs[name] ?? (name === "type" ? (spec.type ?? "text") : null),
+      getBoundingClientRect: () => ({ left: 10, top: 20 + idx * 40, width: 200, height: 30 }),
+      matches: (selector: string) =>
+        selector === ":-webkit-autofill" ? spec.autofilled === true : false,
+      closest: () => null,
+    };
+  });
+  return {
+    readyState: "complete",
+    body: { innerText: "" },
+    querySelector: () => null,
+    querySelectorAll: (selector: string) => (selector === "input" ? domInputs : []),
+  };
+}
+
+function runProbeExpression(expression: string, doc: object): Record<string, unknown> {
+  return runInNewContext(expression, {
+    document: doc,
+    CSS: { escape: (s: string) => s },
+  }) as Record<string, unknown>;
+}
+
+describe("non-secret DOM probe expressions", () => {
+  test("treats password-toggled autocomplete=current-password/new-password inputs as password inputs and never reads their values", () => {
+    const form = { querySelectorAll: () => [] };
+    const doc = makeMockDomDocument([
+      {
+        type: "text",
+        value: "ToggledCurrentPass!99",
+        attrs: { autocomplete: "current-password", id: "pw-visible" },
+        form,
+        autofilled: true,
+      },
+      {
+        type: "text",
+        value: "ToggledNewPass!88",
+        attrs: { autocomplete: "new-password", name: "next_field" },
+        form,
+      },
+    ]);
+
+    const probe = runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, doc);
+    expect(probe.anyPasswordInputCount).toBe(2);
+    expect(probe.visibleUsername).toBeNull();
+    expect(JSON.stringify(probe)).not.toContain("ToggledCurrentPass!99");
+    expect(JSON.stringify(probe)).not.toContain("ToggledNewPass!88");
+
+    const presence = runProbeExpression(NON_SECRET_PASSWORD_PRESENCE_EXPRESSION, doc);
+    expect(presence.anyPasswordInputCount).toBe(2);
+    expect(JSON.stringify(presence)).not.toContain("ToggledCurrentPass!99");
+  });
+
+  test("never reads secret text inputs or generic non-username text inputs outside password forms", () => {
+    const form = { querySelectorAll: () => [] };
+    const secretInputs = [
+      { type: "text", value: "SecretTokenValue1", attrs: { name: "api_token" }, form },
+      { type: "text", value: "SecretPwdValue2", attrs: { id: "user_pwd" }, form },
+      { type: "text", value: "SecretPinValue3", attrs: { placeholder: "Enter PIN" }, form },
+      { type: "text", value: "SecretCvvValue4", attrs: { "aria-label": "CVV code" }, form },
+      { type: "text", value: "SecretPassValue5", attrs: { name: "showPasswordBox" }, form },
+      { type: "text", value: "GenericSearchValue6", attrs: { name: "search_query" }, form: null },
+      { type: "password", value: "HiddenPassValue7", attrs: { id: "pw" }, form, autofilled: true },
+    ];
+    const probe = runProbeExpression(
+      NON_SECRET_LOGIN_PROBE_EXPRESSION,
+      makeMockDomDocument(secretInputs),
+    );
+    expect(probe.anyPasswordInputCount).toBe(1);
+    expect(probe.visibleUsername).toBeNull();
+    const serialized = JSON.stringify(probe);
+    for (const secret of [
+      "SecretTokenValue1",
+      "SecretPwdValue2",
+      "SecretPinValue3",
+      "SecretCvvValue4",
+      "SecretPassValue5",
+      "GenericSearchValue6",
+      "HiddenPassValue7",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  test("still reads non-secret text username input preceding password input inside visiblePasswordForm", () => {
+    const form = { querySelectorAll: () => [] };
+    const probe = runProbeExpression(
+      NON_SECRET_LOGIN_PROBE_EXPRESSION,
+      makeMockDomDocument([
+        { type: "text", value: "synth-bob", attrs: { name: "member_box" }, form },
+        { type: "password", value: "RealPass!123", attrs: { id: "pw" }, form, autofilled: true },
+      ]),
+    );
+    expect(probe.anyPasswordInputCount).toBe(1);
+    expect(probe.visibleUsername).toMatchObject({ value: "synth-bob" });
+    expect(JSON.stringify(probe)).not.toContain("RealPass!123");
   });
 });
