@@ -423,7 +423,10 @@ async fn cdp_client_handshake_ping_pong_and_close_codes_1000_vs_4000() {
         .expect("lock upgrade")
         .clone()
         .expect("upgrade recorded");
-    assert_eq!(upgrade.path, format!("/session/{SAMPLE_TOKEN}"));
+    assert!(
+        upgrade.path == format!("/session/{SAMPLE_TOKEN}"),
+        "WebSocket upgrade path did not match expected session endpoint"
+    );
     assert_eq!(upgrade.host.as_deref(), Some("localhost"));
     assert!(!upgrade.had_origin);
 
@@ -514,7 +517,7 @@ async fn cdp_client_handshake_ping_pong_and_close_codes_1000_vs_4000() {
     let err_msg = err.to_string();
     assert!(
         !err_msg.contains(wrong_token),
-        "token leaked in error: {err_msg}"
+        "session token leaked into handshake error"
     );
 
     // 4. Compatible with real `cdp_relay::accept_executor` (`UpgradeCheck`).
@@ -590,8 +593,14 @@ async fn cdp_client_auto_attach_discovery_and_command_timeout() {
         .await
         .expect_err("expected cdp error");
     let text = err.to_string();
-    assert!(!text.contains(SAMPLE_TOKEN), "token leaked: {text}");
-    assert!(!text.contains("super-secret-xyz"), "secret leaked: {text}");
+    assert!(
+        !text.contains(SAMPLE_TOKEN),
+        "session token leaked into CDP error"
+    );
+    assert!(
+        !text.contains("super-secret-xyz"),
+        "bearer secret leaked into CDP error"
+    );
     assert!(text.contains("[REDACTED]"));
 
     client.close(false, None).await.expect("close");
@@ -1216,24 +1225,28 @@ fn golden_secret_scrubbing_conformance_and_zero_false_truncation() {
             .collect();
         let output = scrub_sensitive_text(&input);
 
-        for forbidden in case["must_not_contain"]
+        for (idx, forbidden) in case["must_not_contain"]
             .as_array()
             .expect("must_not_contain")
+            .iter()
+            .enumerate()
         {
             let needle = forbidden.as_str().expect("needle");
             assert!(
                 !output.contains(needle),
-                "scrub_sensitive_text leaked {needle:?} in case {name}: {output}"
+                "scrub_sensitive_text leaked forbidden needle #{idx} in case {name}"
             );
         }
-        for required in case["executor_must_contain"]
+        for (idx, required) in case["executor_must_contain"]
             .as_array()
             .expect("executor_must_contain")
+            .iter()
+            .enumerate()
         {
             let needle = required.as_str().expect("required");
             assert!(
                 output.contains(needle),
-                "scrub_sensitive_text missing {needle:?} in case {name}: {output}"
+                "scrub_sensitive_text missing required marker #{idx} in case {name}"
             );
         }
     }
