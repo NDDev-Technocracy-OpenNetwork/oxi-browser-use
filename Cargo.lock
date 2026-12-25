@@ -711,7 +711,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oxi-browser-use"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "futures-util",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oxi-browser-use-contract",
  "oxi-browser-use-transport",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-contract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-io",
  "oxi-browser-use-contract",
