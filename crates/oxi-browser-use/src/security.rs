@@ -1,236 +1,29 @@
 //! Fail-closed CDP method filtering, protected-domain checks, and secret redaction.
 
 use oxi_browser_use_contract::Refusal;
+use oxi_browser_use_contract::policy::{
+    ALLOWED_STORAGE_METHODS, BLOCKED_METHODS, RELAY_ALLOWED_BROWSER_METHODS,
+    RELAY_ALLOWED_TARGET_METHODS, is_public_suffix, is_relay_protected_page_method,
+    is_restricted_url,
+};
 use serde_json::Value;
 use url::{Host, Url};
 
-/// Verified ICANN ccTLD second-level registries (sorted for binary search).
-///
-/// Kept strictly aligned with `VERIFIED_CCTLD_REGISTRIES` in `packages/extension/src/policy.ts`.
-const VERIFIED_CCTLD_REGISTRIES: &[&str] = &[
-    "ac.cn",
-    "ac.id",
-    "ac.il",
-    "ac.in",
-    "ac.jp",
-    "ac.kr",
-    "ac.nz",
-    "ac.th",
-    "ac.uk",
-    "ac.za",
-    "ad.jp",
-    "asn.au",
-    "co.id",
-    "co.il",
-    "co.in",
-    "co.jp",
-    "co.kr",
-    "co.nz",
-    "co.th",
-    "co.uk",
-    "co.za",
-    "com.ar",
-    "com.au",
-    "com.br",
-    "com.cn",
-    "com.co",
-    "com.eg",
-    "com.hk",
-    "com.kz",
-    "com.mx",
-    "com.my",
-    "com.ng",
-    "com.pe",
-    "com.ph",
-    "com.pk",
-    "com.pl",
-    "com.sa",
-    "com.sg",
-    "com.tr",
-    "com.tw",
-    "com.ua",
-    "com.vn",
-    "ed.jp",
-    "edu.ar",
-    "edu.au",
-    "edu.br",
-    "edu.cn",
-    "edu.co",
-    "edu.eg",
-    "edu.hk",
-    "edu.in",
-    "edu.kz",
-    "edu.mx",
-    "edu.my",
-    "edu.ng",
-    "edu.pe",
-    "edu.ph",
-    "edu.pk",
-    "edu.pl",
-    "edu.sa",
-    "edu.sg",
-    "edu.tr",
-    "edu.tw",
-    "edu.ua",
-    "edu.vn",
-    "edu.za",
-    "go.id",
-    "go.jp",
-    "go.kr",
-    "go.th",
-    "gob.ar",
-    "gob.mx",
-    "gob.pe",
-    "gov.ar",
-    "gov.au",
-    "gov.br",
-    "gov.cn",
-    "gov.co",
-    "gov.eg",
-    "gov.hk",
-    "gov.il",
-    "gov.in",
-    "gov.kz",
-    "gov.my",
-    "gov.ng",
-    "gov.ph",
-    "gov.pk",
-    "gov.pl",
-    "gov.sa",
-    "gov.sg",
-    "gov.tr",
-    "gov.tw",
-    "gov.ua",
-    "gov.uk",
-    "gov.vn",
-    "gov.za",
-    "govt.nz",
-    "gr.jp",
-    "id.au",
-    "in.th",
-    "lg.jp",
-    "ltd.uk",
-    "me.uk",
-    "ne.jp",
-    "ne.kr",
-    "net.ar",
-    "net.au",
-    "net.br",
-    "net.cn",
-    "net.co",
-    "net.eg",
-    "net.hk",
-    "net.il",
-    "net.in",
-    "net.kz",
-    "net.mx",
-    "net.my",
-    "net.ng",
-    "net.nz",
-    "net.pe",
-    "net.ph",
-    "net.pk",
-    "net.pl",
-    "net.sa",
-    "net.sg",
-    "net.tr",
-    "net.tw",
-    "net.ua",
-    "net.uk",
-    "net.vn",
-    "net.za",
-    "nhs.uk",
-    "or.id",
-    "or.jp",
-    "or.kr",
-    "or.th",
-    "org.ar",
-    "org.au",
-    "org.br",
-    "org.cn",
-    "org.co",
-    "org.eg",
-    "org.hk",
-    "org.il",
-    "org.in",
-    "org.kz",
-    "org.mx",
-    "org.my",
-    "org.ng",
-    "org.nz",
-    "org.pe",
-    "org.ph",
-    "org.pk",
-    "org.pl",
-    "org.sa",
-    "org.sg",
-    "org.tr",
-    "org.tw",
-    "org.ua",
-    "org.uk",
-    "org.vn",
-    "org.za",
-    "plc.uk",
-    "police.uk",
-    "web.id",
-];
-
-/// Shared hosting and private public suffixes refused as parent cookie domains (sorted for
-/// binary search).
-///
-/// Kept strictly aligned with `SHARED_PUBLIC_SUFFIXES` in `packages/extension/src/policy.ts`.
-const SHARED_PUBLIC_SUFFIXES: &[&str] = &[
-    "amazonaws.com",
-    "appspot.com",
-    "azurewebsites.net",
-    "blogspot.com",
-    "cloudfront.net",
-    "eu.org",
-    "firebaseapp.com",
-    "fly.dev",
-    "github.io",
-    "gitlab.io",
-    "herokuapp.com",
-    "netlify.app",
-    "onrender.com",
-    "pages.dev",
-    "s3.amazonaws.com",
-    "vercel.app",
-    "web.app",
-    "wordpress.com",
-    "workers.dev",
-];
+const MAX_WRAPPER_UNWRAP_DEPTH: usize = 8;
 
 /// Determine whether a CDP method is unconditionally blocked by profile/credential invariants.
 pub fn check_cdp_method_allowed(method: &str) -> Result<(), Refusal> {
-    let Some((domain, command)) = method.split_once('.') else {
+    let Some((domain, _command)) = method.split_once('.') else {
         return Err(blocked(method));
     };
+    if BLOCKED_METHODS.contains(&method) {
+        return Err(blocked(method));
+    }
     let allowed = match domain {
-        "Browser" => matches!(
-            command,
-            "getVersion" | "getWindowForTarget" | "setDownloadBehavior"
-        ),
-        "Target" => matches!(
-            command,
-            "getTargetInfo"
-                | "setAutoAttach"
-                | "attachToTarget"
-                // Answered by the relay with an emulated browser; never sent to the real one.
-                | "attachToBrowserTarget"
-                | "detachFromTarget"
-                | "createTarget"
-                | "closeTarget"
-        ),
-        "Network" => !matches!(
-            command,
-            "getAllCookies" | "clearBrowserCookies" | "clearBrowserCache"
-        ),
+        "Browser" => RELAY_ALLOWED_BROWSER_METHODS.contains(&method),
+        "Target" => RELAY_ALLOWED_TARGET_METHODS.contains(&method),
         // Everything else reads cookies or changes state shared with tabs the agent does not own.
-        "Storage" => matches!(
-            command,
-            "getStorageKey" | "getStorageKeyForFrame" | "getUsageAndQuota"
-        ),
+        "Storage" => ALLOWED_STORAGE_METHODS.contains(&method),
         _ => true,
     };
     if allowed {
@@ -238,6 +31,39 @@ pub fn check_cdp_method_allowed(method: &str) -> Result<(), Refusal> {
     } else {
         Err(blocked(method))
     }
+}
+
+/// Extract URL and domain strings named anywhere CDP commands accept them.
+fn named_locations(params: &Value) -> (Vec<&str>, Vec<&str>) {
+    let mut urls = Vec::new();
+    let mut domains = Vec::new();
+    if let Some(url) = params.get("url").and_then(Value::as_str) {
+        urls.push(url);
+    }
+    if let Some(origin) = params.get("origin").and_then(Value::as_str) {
+        urls.push(origin);
+    }
+    if let Some(list) = params.get("urls").and_then(Value::as_array) {
+        for item in list {
+            if let Some(url) = item.as_str() {
+                urls.push(url);
+            }
+        }
+    }
+    if let Some(domain) = params.get("domain").and_then(Value::as_str) {
+        domains.push(domain);
+    }
+    if let Some(cookies) = params.get("cookies").and_then(Value::as_array) {
+        for cookie in cookies {
+            if let Some(url) = cookie.get("url").and_then(Value::as_str) {
+                urls.push(url);
+            }
+            if let Some(domain) = cookie.get("domain").and_then(Value::as_str) {
+                domains.push(domain);
+            }
+        }
+    }
+    (urls, domains)
 }
 
 /// Check a CDP method together with the parameters that could widen its scope.
@@ -251,6 +77,22 @@ pub fn check_cdp_command(
     protected_domains: &[String],
 ) -> Result<(), Refusal> {
     check_cdp_method_allowed(method)?;
+    if !is_relay_protected_page_method(method)
+        && tab_url.is_some_and(|url| is_protected_page(url, protected_domains))
+    {
+        return Err(Refusal::ProtectedDomain);
+    }
+    let (urls, domains) = named_locations(params);
+    for url in urls {
+        if is_protected_page(url, protected_domains) {
+            return Err(Refusal::ProtectedDomain);
+        }
+    }
+    for domain in domains {
+        if is_protected_host(domain, protected_domains) {
+            return Err(Refusal::ProtectedDomain);
+        }
+    }
     let text = |key: &str| params.get(key).and_then(Value::as_str);
     match method {
         // Without `urls` the browser answers only for the tab itself.
@@ -331,58 +173,95 @@ fn covers_host(domain: &str, host: &Host) -> bool {
         && !is_public_suffix(domain)
 }
 
-/// Whether anyone can register names below `domain`. The browser checks cookies against the
-/// complete public suffix list; this recognizes single-label TLDs, verified ccTLD registries, and
-/// common shared hosting suffixes without shipping the full list.
-fn is_public_suffix(domain: &str) -> bool {
-    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    !normalized.contains('.')
-        || VERIFIED_CCTLD_REGISTRIES
-            .binary_search(&normalized.as_str())
-            .is_ok()
-        || SHARED_PUBLIC_SUFFIXES
-            .binary_search(&normalized.as_str())
-            .is_ok()
-}
-
 fn blocked(method: &str) -> Refusal {
     Refusal::CookiePolicyBlocked {
         method: method.chars().take(128).collect(),
     }
 }
 
-fn is_protected_host(host: &str, protected_domains: &[String]) -> bool {
-    let host = host.trim_matches('.').to_ascii_lowercase();
+/// Normalize a domain entry (`example.com`, `*.example.com`, IDN, or URL) to a canonical
+/// lowercase punycode hostname, matching `normalizeDomain` in `packages/extension/src/policy.ts`.
+#[must_use]
+pub fn normalize_domain(entry: &str) -> Option<String> {
+    let mut host = entry.trim().to_lowercase();
+    if host.contains("://") {
+        host = Url::parse(&host)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+            .unwrap_or_default();
+    }
+    let trimmed = host
+        .strip_prefix("*.")
+        .or_else(|| host.strip_prefix('.'))
+        .unwrap_or(&host)
+        .trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '?', '#', '@', '\\'])
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let parsed = Url::parse(&format!("https://{trimmed}/")).ok()?;
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+/// Whether `host` matches any entry in `protected_domains` (including subdomains, URLs, and IDNs).
+#[must_use]
+pub fn is_protected_host(host: &str, protected_domains: &[String]) -> bool {
+    let raw = host.trim().trim_matches('.').to_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    let normalized_host = Url::parse(&format!("https://{raw}/"))
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .unwrap_or(raw);
     protected_domains.iter().any(|entry| {
-        let pattern = entry.trim().to_ascii_lowercase();
-        let pattern = pattern.trim_start_matches("*.").trim_matches('.');
-        !pattern.is_empty()
-            && host
-                .strip_suffix(pattern)
+        normalize_domain(entry).is_some_and(|pattern| {
+            normalized_host
+                .strip_suffix(pattern.as_str())
                 .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
     })
 }
 
 /// Reject dangerous or extension-privileged navigation URLs and owner-protected domains.
 pub fn check_navigation_url(raw_url: &str, protected_domains: &[String]) -> Result<(), Refusal> {
-    let mut raw = raw_url.trim();
-    // These schemes wrap another URL, whose own scheme and host decide.
-    while let Some((scheme, inner)) = raw.split_once(':') {
-        if !["blob", "view-source", "filesystem"]
-            .iter()
-            .any(|wrapper| scheme.eq_ignore_ascii_case(wrapper))
-        {
-            break;
-        }
-        raw = inner;
+    if is_restricted_url(raw_url) {
+        return Err(Refusal::ProtectedDomain);
     }
-    let parsed = Url::parse(raw).map_err(|_| Refusal::InvalidConfiguration {
-        detail: "malformed navigation URL".to_owned(),
-    })?;
-    if matches!(
-        parsed.scheme(),
-        "chrome-extension" | "chrome" | "chrome-untrusted" | "devtools" | "edge" | "brave"
-    ) {
+    let mut current = raw_url.trim().to_owned();
+    // `blob:` and `filesystem:` wrap another URL, whose own scheme and host decide.
+    let parsed = {
+        let mut depth = 0usize;
+        loop {
+            let parsed = Url::parse(&current).map_err(|_| Refusal::InvalidConfiguration {
+                detail: "malformed navigation URL".to_owned(),
+            })?;
+            if matches!(parsed.scheme(), "blob" | "filesystem") {
+                depth += 1;
+                if depth > MAX_WRAPPER_UNWRAP_DEPTH {
+                    return Err(Refusal::InvalidConfiguration {
+                        detail: "malformed navigation URL".to_owned(),
+                    });
+                }
+                current = parsed.path().to_owned();
+                continue;
+            }
+            break parsed;
+        }
+    };
+    if is_restricted_url(parsed.as_str()) {
         return Err(Refusal::ProtectedDomain);
     }
     match parsed.host_str() {
@@ -559,6 +438,8 @@ mod tests {
 
     #[test]
     fn public_suffix_tables_are_sorted_unique_and_disjoint() {
+        use oxi_browser_use_contract::policy::{SHARED_PUBLIC_SUFFIXES, VERIFIED_CCTLD_REGISTRIES};
+
         for table in [VERIFIED_CCTLD_REGISTRIES, SHARED_PUBLIC_SUFFIXES] {
             assert!(!table.is_empty());
             for entry in table {
@@ -669,5 +550,190 @@ mod tests {
         let t2 = generate_session_token().expect("token 2");
         assert_eq!(t1.len(), 32);
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn golden_policy_conformance_vectors_match() {
+        use crate::cdp_relay::urls_are_same_site;
+        use crate::diagnostics::Redactor;
+        use oxi_browser_use_contract::contains_material_consent_term;
+
+        let raw = include_str!("../../../tests/golden/policy-conformance.json");
+        let suite: Value = serde_json::from_str(raw).expect("parse golden policy conformance");
+
+        // 1. Restricted URLs
+        for case in suite["restricted_urls"]
+            .as_array()
+            .expect("restricted_urls array")
+        {
+            let url = case["url"].as_str().expect("url");
+            let restricted = case["restricted"].as_bool().expect("restricted");
+            assert_eq!(is_restricted_url(url), restricted, "restricted_url: {url}");
+            assert_eq!(
+                matches!(
+                    check_navigation_url(url, &[]),
+                    Err(Refusal::ProtectedDomain)
+                ),
+                restricted,
+                "check_navigation_url: {url}"
+            );
+        }
+
+        // 2. Protected domains (including URLs and IDN/punycode)
+        for case in suite["protected_domains"]
+            .as_array()
+            .expect("protected_domains array")
+        {
+            let protected: Vec<String> = case["protected"]
+                .as_array()
+                .expect("protected array")
+                .iter()
+                .map(|v| v.as_str().expect("domain str").to_owned())
+                .collect();
+            let expected = case["expected"].as_bool().expect("expected");
+            if let Some(host) = case.get("host").and_then(Value::as_str) {
+                assert_eq!(
+                    is_protected_host(host, &protected),
+                    expected,
+                    "host={host} protected={protected:?}"
+                );
+            }
+            if let Some(url) = case.get("url").and_then(Value::as_str) {
+                assert_eq!(
+                    is_protected_page(url, &protected),
+                    expected,
+                    "url={url} protected={protected:?}"
+                );
+            }
+        }
+
+        // 3. Same-site parity
+        for case in suite["same_site"].as_array().expect("same_site array") {
+            let first = case["first"].as_str().expect("first");
+            let second = case["second"].as_str().expect("second");
+            let expected = case["expected"].as_bool().expect("expected");
+            assert_eq!(
+                urls_are_same_site(&format!("https://{first}/"), &format!("https://{second}/")),
+                expected,
+                "same_site: {first} vs {second}"
+            );
+        }
+
+        // 4. Cookie parent-domain checks
+        for case in suite["cookie_domain_checks"]
+            .as_array()
+            .expect("cookie_domain_checks array")
+        {
+            let page_url = case["page_url"].as_str().expect("page_url");
+            let domain = case["domain"].as_str().expect("domain");
+            let protected: Vec<String> = case["protected_domains"]
+                .as_array()
+                .expect("protected_domains")
+                .iter()
+                .map(|v| v.as_str().expect("domain").to_owned())
+                .collect();
+            let allowed = case["allowed"].as_bool().expect("allowed");
+            for method in ["Network.setCookie", "Network.deleteCookies"] {
+                assert_eq!(
+                    check_cdp_command(
+                        method,
+                        &json!({"domain": domain}),
+                        Some(page_url),
+                        &protected
+                    )
+                    .is_ok(),
+                    allowed,
+                    "{method}: page={page_url} domain={domain}"
+                );
+            }
+            assert_eq!(
+                check_cdp_command(
+                    "Network.setCookies",
+                    &json!({"cookies": [{"domain": domain}]}),
+                    Some(page_url),
+                    &protected,
+                )
+                .is_ok(),
+                allowed,
+                "Network.setCookies: page={page_url} domain={domain}"
+            );
+        }
+
+        // 5. CDP command checks
+        for case in suite["cdp_commands"]
+            .as_array()
+            .expect("cdp_commands array")
+        {
+            let method = case["method"].as_str().expect("method");
+            let params = &case["params"];
+            let tab_url = case["tab_url"].as_str().expect("tab_url");
+            let protected: Vec<String> = case["protected_domains"]
+                .as_array()
+                .expect("protected_domains")
+                .iter()
+                .map(|v| v.as_str().expect("domain").to_owned())
+                .collect();
+            let expected = case["expected"].as_str().expect("expected");
+            let outcome = match check_cdp_command(method, params, Some(tab_url), &protected) {
+                Ok(()) => "allow",
+                Err(Refusal::ProtectedDomain) => "protected_domain",
+                Err(Refusal::CookiePolicyBlocked { .. }) => "cookie_policy_blocked",
+                Err(other) => panic!("unexpected refusal for {method} ({params}): {other}"),
+            };
+            assert_eq!(
+                outcome, expected,
+                "cdp={method} params={params} tab={tab_url}"
+            );
+        }
+
+        // 6. Material consent term normalization parity
+        for case in suite["material_consent_terms"]
+            .as_array()
+            .expect("material_consent_terms array")
+        {
+            let text = case["text"].as_str().expect("text");
+            let expected = case["expected"].as_bool().expect("expected");
+            assert_eq!(
+                contains_material_consent_term(text),
+                expected,
+                "consent text={text:?}"
+            );
+        }
+
+        // 7. Secret scrubbing parity (diagnostics Redactor)
+        let redactor = Redactor::new().expect("redactor");
+        for case in suite["secret_scrubbing"]
+            .as_array()
+            .expect("secret_scrubbing array")
+        {
+            let name = case["name"].as_str().expect("name");
+            let input: String = case["input_parts"]
+                .as_array()
+                .expect("input_parts")
+                .iter()
+                .map(|part| part.as_str().expect("part"))
+                .collect();
+            let output = redactor.text(&input);
+            for needle in case["must_not_contain"]
+                .as_array()
+                .expect("must_not_contain")
+            {
+                let needle = needle.as_str().expect("needle");
+                assert!(
+                    !output.contains(needle),
+                    "redactor leaked {needle:?} in {name}: {output}"
+                );
+            }
+            for expected in case["rust_must_contain"]
+                .as_array()
+                .expect("rust_must_contain")
+            {
+                let expected = expected.as_str().expect("expected");
+                assert!(
+                    output.contains(expected),
+                    "redactor missing {expected:?} in {name}: {output}"
+                );
+            }
+        }
     }
 }

@@ -2,9 +2,10 @@
 
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { MAX_UNIX_SOCKET_PATH_BYTES } from "./contract.generated.ts";
 
 /** Maximum Unix domain socket path byte length portable across Linux and macOS (`sun_path`). */
-export const MAX_UNIX_SOCKET_PATH_BYTES = 104;
+export { MAX_UNIX_SOCKET_PATH_BYTES };
 
 /** Chromium launch flags strictly forbidden by security & sandbox invariants. */
 export const FORBIDDEN_CHROMIUM_ARGS = [
@@ -352,31 +353,68 @@ export function assertSandboxedChromiumLaunch(options: SandboxedChromiumLaunchOp
 }
 
 const SECRET_PATTERNS: readonly { readonly pattern: RegExp; readonly replacement: string }[] = [
-  {
-    pattern: /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi,
-    replacement: "$1[REDACTED]",
-  },
-  {
-    pattern: /\b(Basic\s+)[A-Za-z0-9+/]+=*/gi,
-    replacement: "$1[REDACTED]",
-  },
+  // PEM private key blocks (complete or truncated)
   {
     pattern:
-      /([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|password|passwd|auth|session|sid|jwt)=)[^&#\s]+/gi,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+    replacement: "[REDACTED]",
+  },
+  // URL embedded userinfo (`scheme://user:pass@host`)
+  {
+    pattern: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi,
+    replacement: "$1[REDACTED]@",
+  },
+  // Auth scheme tokens (`Bearer`, `Basic`, `Digest`, `Negotiate`)
+  {
+    pattern: /\b(Bearer|Basic|Digest|Negotiate)(\s+)[A-Za-z0-9._~+/-]+=*/gi,
+    replacement: "$1$2[REDACTED]",
+  },
+  // `Authorization` / `Proxy-Authorization` headers with non-Bearer/Basic values (preserves trailing URLs)
+  {
+    pattern:
+      /\b((?:proxy-)?authorization)(\s*[:=]\s*)(?!(?:bearer|basic|digest|negotiate)\s+\[REDACTED\])(?:(?!\s+https?:\/\/)[^\r\n])+/gi,
+    replacement: "$1$2[REDACTED]",
+  },
+  // `Cookie` and `Set-Cookie` headers (preserves trailing URLs on single-line logs)
+  {
+    pattern: /\b((?:set-)?cookie)(\s*[:=]\s*)(?:(?!\s+https?:\/\/)[^\r\n])+/gi,
+    replacement: "$1$2[REDACTED]",
+  },
+  // Custom `x-*-key/token/auth/secret` headers (plain header lines and JSON objects)
+  {
+    pattern:
+      /\b(x-[a-z0-9-]*(?:key|token|auth|secret)[a-z0-9-]*["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?!\s+https?:\/\/)[^\s\r\n"',;}])+)/gi,
     replacement: "$1[REDACTED]",
   },
+  // Sensitive URL query parameters (preserves non-secret query parameters such as `ok=1`)
   {
-    pattern: /\b(?:sk|pk|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{12,}\b/g,
+    pattern:
+      /([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|passwd|auth|session|sid|jwt|signature|sig|credential)=)[^&#\s"'<>]+/gi,
+    replacement: "$1[REDACTED]",
+  },
+  // Sensitive key=value and JSON credential fields (preserves harmless keys like `approxTokens` or `"token": "ok"`)
+  {
+    pattern:
+      /(?<![A-Za-z0-9_-])((?:(?:access|refresh|id|auth|bearer|session|csrf|api|client|oauth)[_-]token|(?:(?:[a-z0-9]+[_-])?(?:secret|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|credential|session[_-]?key|csrf|otp)))["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'&,;}]+)/gi,
+    replacement: "$1[REDACTED]",
+  },
+  // Provider API keys and personal access tokens
+  {
+    pattern:
+      /\b(?:sk[-_]|pk[-_]|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|AKIA|ASIA|AIza)[A-Za-z0-9_-]{8,}\b/g,
     replacement: "[REDACTED_TOKEN]",
   },
+  // JSON Web Tokens (2-part or 3-part)
   {
-    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    pattern: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?/g,
     replacement: "[REDACTED_JWT]",
   },
 ];
 
 /**
- * Redact bearer tokens, JWTs, API keys, and sensitive query parameters from diagnostic text.
+ * Redact PEM private keys, credential headers, URL userinfo, bearer tokens, JWTs, API keys,
+ * and sensitive query/JSON fields from diagnostic text while preserving non-secret parameters
+ * and harmless JSON metric keys (such as `approxTokens`).
  */
 export function scrubSensitiveText(input: string): string {
   let scrubbed = input;

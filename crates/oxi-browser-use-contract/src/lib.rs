@@ -3,13 +3,42 @@
 //!
 //! This crate performs zero I/O and installs no global tracing subscriber.
 
+pub mod policy;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use ts_rs::TS;
 
+pub use policy::contains_material_consent_term;
+
 /// Current wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Portable Unix domain socket path bound leaving headroom for macOS `sun_path` (104 bytes).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+/// Maximum CDP WebSocket message size shared by the host relay and Bun executor (32 MiB).
+pub const MAX_CDP_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum accepted extension-to-host Native Messaging frame payload (32 MiB).
+pub const NATIVE_FROM_EXTENSION_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Maximum UTF-8 slice size for chunked host-to-extension Native Messaging parts (500 KiB).
+pub const NATIVE_PART_BYTES: usize = 500 * 1024;
+
+/// Current executor NDJSON control protocol version.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum newline-delimited JSON line size accepted by the Bun executor (4 MiB).
+pub const MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum character count for bounded executor output.
+pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
+
+/// Default per-execution timeout in milliseconds for the Bun executor.
+pub const DEFAULT_EXECUTION_TIMEOUT_MS: u32 = 30_000;
 
 /// Maximum concurrent sessions permitted per browser profile.
 pub const MAX_SESSIONS_PER_PROFILE: usize = 8;
@@ -804,147 +833,683 @@ pub enum Reply {
     Refused(Refusal),
 }
 
-const RESTRICTED_ORIGIN_SCHEMES: [&str; 14] = [
-    "chrome-extension:",
-    "chrome:",
-    "chrome-search:",
-    "chrome-untrusted:",
-    "devtools:",
-    "edge:",
-    "brave:",
-    "view-source:",
-    "javascript:",
-    "file:",
-    "data:",
-    "about:",
-    "blob:",
-    "filesystem:",
-];
+const MAX_WIRE_IDENTITY_BYTES: usize = 128;
 
-const PURPOSE_SECRET_PREFIXES: [&str; 11] = [
-    "sk-",
-    "sk_",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xox",
-    "eyj",
-];
-
-const PURPOSE_SECRET_MARKERS: [&str; 8] = [
-    "bearer ",
-    "authorization:",
-    "password=",
-    "password:",
-    "cookie=",
-    "cookie:",
-    "-----begin ",
-    "api_key=",
-];
-
-const MATERIAL_CONSENT_TERMS: [&str; 34] = [
-    "payment",
-    "billing",
-    "credit card",
-    "debit card",
-    "purchase",
-    "buy now",
-    "subscribe",
-    "subscription",
-    "fee",
-    "charge",
-    "invoice",
-    "wire transfer",
-    "bank transfer",
-    "transfer funds",
-    "delete account",
-    "permanently delete",
-    "erase",
-    "irreversible",
-    "admin access",
-    "full access",
-    "grant admin",
-    "write access",
-    "manage account",
-    "authorize app",
-    "grant permission",
-    "new permission",
-    "access your data",
-    "terms of service",
-    "terms and conditions",
-    "privacy policy",
-    "legal agreement",
-    "accept terms",
-    "agree to terms",
-    "binding contract",
-];
-
-fn normalize_phrase_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        let mapped = if ch.is_alphanumeric() {
-            ch.to_ascii_lowercase()
-        } else {
-            ' '
-        };
-        if mapped == ' ' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(mapped);
-            prev_space = false;
-        }
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out
+/// First Native Messaging greeting sent by a connected extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WireHello {
+    /// Wire protocol version implemented by the extension.
+    pub protocol_version: u32,
+    /// Extension version.
+    pub extension_version: String,
+    /// Stable random identifier of this extension installation.
+    pub install_id: String,
+    /// Browser channel; both `chrome_beta` and `chrome-beta` spellings are accepted.
+    pub browser_channel: String,
+    /// Opaque profile key.
+    pub profile_key: String,
+    /// Optional capabilities.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Positively verified owned session IDs currently held in `storage.session`.
+    ///
+    /// `None` when omitted by a legacy extension; never treated as an authoritative empty set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub active_session_ids: Option<Vec<String>>,
 }
 
-/// Whether `text` contains any material-obligation or permission-elevation consent term.
-#[must_use]
-pub fn contains_material_consent_term(text: &str) -> bool {
-    let normalized = normalize_phrase_text(text);
-    if normalized.is_empty() {
-        return false;
+impl WireHello {
+    /// Validate identity fields and return the canonical [`BrowserChannel`].
+    pub fn validate(&self) -> Result<BrowserChannel, Refusal> {
+        for (name, value) in [
+            ("install_id", &self.install_id),
+            ("profile_key", &self.profile_key),
+        ] {
+            // `#` separates profile and installation in a qualified target selector.
+            if value.trim().is_empty()
+                || value.len() > MAX_WIRE_IDENTITY_BYTES
+                || value.chars().any(|ch| ch.is_control() || ch == '#')
+            {
+                return Err(Refusal::InvalidConfiguration {
+                    detail: format!("hello has an invalid {name}"),
+                });
+            }
+        }
+        let channel = Value::String(self.browser_channel.replace('_', "-"));
+        serde_json::from_value(channel).map_err(|_| Refusal::InvalidConfiguration {
+            detail: "hello names an unknown browser channel".to_owned(),
+        })
     }
-    let padded = format!(" {normalized} ");
-    MATERIAL_CONSENT_TERMS.iter().any(|term| {
-        let needle = format!(" {term} ");
-        let plural = format!(" {term}s ");
-        padded.contains(&needle) || padded.contains(&plural)
-    })
+
+    /// Replace the reported channel with the canonical channel resolved by the host.
+    pub fn set_channel(&mut self, channel: BrowserChannel) -> Result<(), serde_json::Error> {
+        self.browser_channel = serde_json::from_value(serde_json::to_value(channel)?)?;
+        Ok(())
+    }
+}
+
+/// Browser tab metadata shared over Native Messaging.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WireTabInfo {
+    /// Chrome tab identifier.
+    pub tab_id: i64,
+    /// CDP target identifier.
+    #[serde(default)]
+    pub target_id: String,
+    /// Current URL.
+    #[serde(default)]
+    pub url: String,
+    /// Current title.
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Structured error returned by the extension over Native Messaging.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WireError {
+    /// Symbolic or numeric code.
+    #[serde(default)]
+    pub code: Value,
+    /// Safe message.
+    #[serde(default)]
+    pub message: String,
+}
+
+impl WireError {
+    /// Build an error with a symbolic code.
+    #[must_use]
+    pub fn new(code: &str, message: &str) -> Self {
+        Self {
+            code: Value::String(code.to_owned()),
+            message: message.to_owned(),
+        }
+    }
+}
+
+/// Lifecycle change of a session tab reported over Native Messaging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WireTabEventKind {
+    /// Tab joined the session.
+    Created,
+    /// URL or title changed.
+    Updated,
+    /// Tab left the session or was closed.
+    Removed,
+}
+
+/// Owner decision on an explicit tab handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WireOwnerHandoffState {
+    /// The owner shared one of their own tabs.
+    Granted,
+    /// The owner withdrew a shared tab.
+    Revoked,
+    /// The owner finished the requested manual step.
+    UserDone,
+}
+
+/// Update readiness announced by the extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WireUpdateState {
+    /// An update waits for sessions to drain.
+    Pending,
+    /// The update is applied or no longer needs a drain.
+    Ready,
+}
+
+/// Cleanup evidence sent in answer to `session_close` and `reclaim_verify`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct WireExtensionCleanupReport {
+    /// Session the evidence belongs to.
+    pub session_id: String,
+    /// Raw generation stored in `storage.session`, when still known.
+    #[serde(default)]
+    pub generation: Option<String>,
+    /// SHA-256 digest of the generation.
+    pub reclaim_digest: String,
+    /// Tabs closed by this operation.
+    #[serde(default)]
+    pub closed_tabs: Vec<i64>,
+    /// Verified tabs still present in the live tab list.
+    #[serde(default)]
+    pub surviving_tabs: Vec<i64>,
+    /// Groups without creation-time proof, preserved for the owner.
+    #[serde(default)]
+    pub owner_review_groups: Vec<Value>,
+}
+
+/// Native Messaging envelope from the extension to the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireExtensionMessage {
+    /// Registration.
+    Hello(WireHello),
+    /// Answer to `session_open`.
+    SessionOpened {
+        /// Session identifier.
+        session_id: String,
+        /// Chrome tab group, or -1 for a session that works on a tab shared by the owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        group_id: Option<i64>,
+        /// Tabs created for the session.
+        #[serde(default)]
+        tabs: Vec<WireTabInfo>,
+        /// Failure, if the group could not be created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        error: Option<WireError>,
+    },
+    /// Session tab lifecycle change.
+    TabEvent {
+        /// Session identifier.
+        session_id: String,
+        /// Kind of change.
+        event: WireTabEventKind,
+        /// Affected tab.
+        tab: WireTabInfo,
+    },
+    /// CDP event from `chrome.debugger`.
+    CdpEvent {
+        /// Session identifier.
+        session_id: String,
+        /// Source tab.
+        tab_id: i64,
+        /// Flat child session (OOPIF or worker).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        cdp_session_id: Option<String>,
+        /// CDP event name.
+        method: String,
+        /// Event parameters.
+        #[serde(default)]
+        params: Value,
+    },
+    /// Answer to `cdp_command`.
+    CdpResponse {
+        /// Correlation identifier.
+        id: u64,
+        /// Session identifier.
+        #[serde(default)]
+        session_id: Option<String>,
+        /// Flat child session that the command addressed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        cdp_session_id: Option<String>,
+        /// Result on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        result: Option<Value>,
+        /// Error on failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        error: Option<WireError>,
+    },
+    /// Cleanup evidence.
+    CleanupReport(WireExtensionCleanupReport),
+    /// Owner decision on a tab.
+    HandoffState {
+        /// Session identifier.
+        session_id: String,
+        /// Affected tab.
+        tab_id: i64,
+        /// Decision.
+        state: WireOwnerHandoffState,
+    },
+    /// Extension or browser update progress.
+    UpdateStatus {
+        /// Update state.
+        state: WireUpdateState,
+        /// Version being installed.
+        #[serde(default)]
+        version: Option<String>,
+    },
+    /// The owner changed the telemetry mode in the extension.
+    SettingsUpdate {
+        /// New mode.
+        telemetry_mode: TelemetryMode,
+    },
+    /// Keepalive answer.
+    Pong {
+        /// Echoed timestamp.
+        #[serde(default)]
+        ts_ms: u64,
+    },
+    /// Answer to `owner_tab_attach`.
+    OwnerTabAttached {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Single matched owner tab (`owner_borrowed`), never any unrelated tabs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        tab: Option<WireTabInfo>,
+        /// Canonical allowed web origin enforced for the lease.
+        #[serde(default)]
+        allowed_origin: String,
+        /// Grant timestamp in Unix ms.
+        #[serde(default)]
+        granted_at_unix_ms: u64,
+        /// Expiry timestamp in Unix ms.
+        #[serde(default)]
+        expires_at_unix_ms: u64,
+        /// Failure, if policy refused or zero tabs matched.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        error: Option<WireError>,
+    },
+    /// Answer to `owner_tab_detach` or unsolicited detach event (expiry, origin change, kill switch).
+    OwnerTabDetached {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Borrowed tab identifier whose debugger was detached.
+        tab_id: i64,
+        /// Whether the owner's tab remained open.
+        #[serde(default)]
+        tab_preserved: bool,
+        /// Safe machine-readable detach reason.
+        #[serde(default)]
+        reason: String,
+        /// Failure, if proof failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        error: Option<WireError>,
+    },
+    /// Answer to `owner_tab_audit_query`.
+    OwnerTabAuditResult {
+        /// Correlation identifier.
+        request_id: String,
+        /// Bounded metadata-only audit entries, newest first.
+        #[serde(default)]
+        entries: Vec<OwnerTabAuditEntry>,
+    },
+    /// Answer to `session_login`.
+    SessionLoginResult {
+        /// Correlation identifier.
+        request_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Metadata-only login report on completion (including `owner_handoff_required`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        report: Option<AuthorizedLoginReport>,
+        /// Failure if the login workflow was refused or could not run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        error: Option<WireError>,
+    },
+    /// Any message type this host does not know.
+    #[serde(other)]
+    #[ts(skip)]
+    Unknown,
+}
+
+/// Why a session is being closed over Native Messaging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WireCloseReason {
+    /// Requested by the caller.
+    Normal,
+    /// Aborted or cancelled.
+    Cancel,
+    /// Executor or extension connection was lost.
+    Crash,
+    /// Idle timeout.
+    Idle,
+    /// Revoked by the owner.
+    Revoke,
+}
+
+impl WireCloseReason {
+    /// Stable name used in diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Cancel => "cancel",
+            Self::Crash => "crash",
+            Self::Idle => "idle",
+            Self::Revoke => "revoke",
+        }
+    }
+}
+
+/// Native Messaging envelope from the host to the extension.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireHostMessage {
+    /// Registration accepted.
+    HelloAck {
+        /// Wire protocol version.
+        protocol_version: u32,
+        /// Whether automation is enabled.
+        enabled: bool,
+        /// Telemetry mode.
+        telemetry_mode: TelemetryMode,
+        /// Domains hidden from automation.
+        protected_domains: Vec<String>,
+        /// Explicitly reconciled orphan session IDs that the extension may close.
+        ///
+        /// Omitted (`None`) when the connecting extension omitted `active_session_ids`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        reconcile_orphan_sessions: Option<Vec<String>>,
+    },
+    /// Create an isolated tab group.
+    SessionOpen {
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation kept only in `storage.session`.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// `isolated_group` or `explicit_handoff`.
+        ownership_mode: String,
+        /// Group title.
+        group_title: String,
+        /// Group color.
+        group_color: String,
+    },
+    /// Execute a CDP command.
+    CdpCommand {
+        /// Correlation identifier.
+        id: u64,
+        /// Session identifier.
+        session_id: String,
+        /// Target tab, or `null` for session-level tab creation.
+        tab_id: Option<i64>,
+        /// Flat child session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        cdp_session_id: Option<String>,
+        /// CDP method.
+        method: String,
+        /// CDP parameters.
+        params: Value,
+    },
+    /// Close the session and its verified tabs.
+    SessionClose {
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Reason.
+        reason: WireCloseReason,
+        /// Release tabs to the user instead of closing them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_tabs: bool,
+    },
+    /// Read back live verified tabs without changing anything.
+    ReclaimVerify {
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation; empty when only the digest is known.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+    },
+    /// Ask the owner for a manual step.
+    HandoffRequest {
+        /// Session identifier.
+        session_id: String,
+        /// Tab that needs attention.
+        tab_id: i64,
+        /// Message shown to the owner.
+        message: String,
+    },
+    /// Changed policy.
+    PolicyUpdate {
+        /// Whether automation is enabled.
+        enabled: bool,
+        /// Telemetry mode.
+        telemetry_mode: TelemetryMode,
+        /// Domains hidden from automation.
+        protected_domains: Vec<String>,
+    },
+    /// Keepalive.
+    Ping {
+        /// Host timestamp.
+        ts_ms: u64,
+    },
+    /// Slice of an oversized message.
+    Part {
+        /// Identifier shared by all slices.
+        id: String,
+        /// Zero-based slice index.
+        index: usize,
+        /// Number of slices.
+        total: usize,
+        /// Base64 slice.
+        data: String,
+    },
+    /// An extension frame was drained and dropped because of its size.
+    FrameRejected {
+        /// Always `frame_too_large`.
+        reason: String,
+        /// Observed frame size.
+        bytes: usize,
+    },
+    /// Borrow one existing owner tab matching a narrow origin/prefix selector (`owner_borrowed`).
+    OwnerTabAttach {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation kept only in `storage.session`.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Authorized task identifier.
+        task_id: String,
+        /// Authorized agent identifier.
+        agent_id: String,
+        /// Canonical allowed web origin (`scheme://host[:port]`).
+        allowed_origin: String,
+        /// Optional URL prefix constraint within `allowed_origin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        url_prefix: Option<String>,
+        /// Optional specific browser tab identifier within `allowed_origin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        tab_id: Option<i64>,
+        /// Bounded non-secret purpose shown in audit metadata and popup UI.
+        purpose: String,
+        /// Lease duration in seconds (bounded <= 900).
+        lease_ttl_secs: u32,
+    },
+    /// Detach `chrome.debugger` from a borrowed owner tab without closing the tab.
+    OwnerTabDetach {
+        /// Lease identifier.
+        lease_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Safe non-secret detach reason.
+        reason: String,
+    },
+    /// Read bounded metadata-only owner-tab audit entries stored locally in the extension.
+    OwnerTabAuditQuery {
+        /// Correlation identifier.
+        request_id: String,
+        /// Optional maximum number of entries to return.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        limit: Option<u32>,
+    },
+    /// Execute a secret-isolated, extension-mediated native-autofill login on an owned session.
+    SessionLogin {
+        /// Correlation identifier.
+        request_id: String,
+        /// Session identifier.
+        session_id: String,
+        /// Raw generation kept only in `storage.session`.
+        generation: String,
+        /// SHA-256 digest of the generation.
+        reclaim_digest: String,
+        /// Canonical allowed web origin (`http://` or `https://`).
+        allowed_origin: String,
+        /// Login entry URL sharing `allowed_origin`.
+        login_url: String,
+        /// Expected post-auth URL prefix within `allowed_origin`.
+        authenticated_url_prefix: String,
+        /// Optional existing owned tab identifier inside `session_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        tab_id: Option<i64>,
+        /// Optional non-secret username or email hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        account_hint: Option<String>,
+        /// Bounded non-secret purpose string.
+        purpose: String,
+        /// Explicit structured routine-consent grants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_routine_consents: Vec<RoutineConsentGrant>,
+        /// Effective login timeout in milliseconds.
+        timeout_ms: u32,
+    },
+}
+
+/// Terminal status of one step recorded inside an executor run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStepStatus {
+    /// Step completed without error.
+    Ok,
+    /// Step failed with an error.
+    Error,
+    /// Step was aborted or timed out.
+    Aborted,
+}
+
+/// High-resolution timing record for one helper step inside an executor run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionStepRecord {
+    /// Helper or step name.
+    pub name: String,
+    /// Offset in milliseconds from execution start.
+    pub started_offset_ms: f64,
+    /// Step duration in milliseconds.
+    pub duration_ms: f64,
+    /// Step outcome.
+    pub status: ExecutionStepStatus,
+    /// Scrubbed error message when `status` is not `ok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+/// NDJSON request instructing the Bun executor to run one automation snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionRequestMessage {
+    /// Caller-assigned execution correlation identifier.
+    pub id: String,
+    /// JavaScript/TypeScript snippet body executed in the session scope.
+    pub code: String,
+    /// Optional per-execution timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeout_ms: Option<u32>,
+}
+
+/// Out-of-band NDJSON request to abort an active or queued execution by ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionAbortMessage {
+    /// Execution identifier to abort.
+    pub abort: String,
+}
+
+/// NDJSON request to gracefully drain and shut down the executor loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionShutdownMessage {
+    /// Always `true` on the wire.
+    #[ts(type = "true")]
+    pub shutdown: bool,
+}
+
+/// Union of NDJSON control messages accepted on the Bun executor's stdin stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+pub enum ExecutorControlMessage {
+    /// Execute one automation snippet.
+    Execute(ExecutionRequestMessage),
+    /// Abort an in-flight or queued execution.
+    Abort(ExecutionAbortMessage),
+    /// Gracefully shut down the executor loop.
+    Shutdown(ExecutionShutdownMessage),
+}
+
+/// Scrubbed error summary returned inside [`ExecutionResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionErrorDetail {
+    /// Error constructor or category name.
+    pub name: String,
+    /// Scrubbed error message.
+    pub message: String,
+    /// Optional bounded and scrubbed stack excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stack: Option<String>,
+}
+
+/// NDJSON response emitted by the Bun executor after each completed or failed execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionResponse {
+    /// Correlation identifier matching [`ExecutionRequestMessage::id`], or `"unknown"` on framing errors.
+    pub id: String,
+    /// Whether execution succeeded without error or abort.
+    pub ok: bool,
+    /// Scrubbed, bounded output including folded console logs and warnings.
+    pub output: String,
+    /// Whether any section of `output` was truncated to fit the output character budget.
+    pub truncated: bool,
+    /// Whether execution was aborted or timed out.
+    pub aborted: bool,
+    /// Whether execution hit its timeout budget.
+    pub timed_out: bool,
+    /// Elapsed wall-clock execution duration in milliseconds.
+    pub duration_ms: f64,
+    /// Ordered step timing records collected during execution.
+    #[ts(type = "readonly ExecutionStepRecord[]")]
+    pub steps: Vec<ExecutionStepRecord>,
+    /// Scrubbed error details when `ok` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<ExecutionErrorDetail>,
+}
+
+/// Startup readiness banner emitted on stdout when the executor NDJSON loop begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorReadyMessage {
+    /// Always `true`.
+    #[ts(type = "true")]
+    pub ready: bool,
+    /// Active [`EXECUTOR_PROTOCOL_VERSION`].
+    pub protocol_version: u32,
 }
 
 fn contains_secret_pattern(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    if PURPOSE_SECRET_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-    {
-        return true;
-    }
-    for token in lower.split(|ch: char| {
-        ch.is_ascii_whitespace() || matches!(ch, '=' | ':' | ',' | ';' | '"' | '\'')
-    }) {
-        if PURPOSE_SECRET_PREFIXES
-            .iter()
-            .any(|prefix| token.starts_with(prefix))
-        {
-            return true;
-        }
-        if token.len() >= 32 && token.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return true;
-        }
-    }
-    false
+    policy::contains_secret_pattern(raw)
 }
 
 fn parse_canonical_http_origin(raw_origin: &str) -> Result<String, Refusal> {
@@ -1159,18 +1724,8 @@ fn validate_consent_field(value: &str, field: &str, max_chars: usize) -> Result<
     Ok(())
 }
 
-fn compact_lowercase(raw: &str) -> String {
-    raw.chars()
-        .filter(|ch| *ch > ' ')
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect()
-}
-
 fn is_restricted_scheme(raw: &str) -> bool {
-    let compact = compact_lowercase(raw);
-    RESTRICTED_ORIGIN_SCHEMES
-        .iter()
-        .any(|scheme| compact.starts_with(scheme))
+    policy::is_owner_tab_restricted_scheme(raw)
 }
 
 fn validate_origin_scheme(raw_origin: &str) -> Result<(), Refusal> {
@@ -1209,31 +1764,11 @@ pub fn validate_owner_tab_purpose(purpose: &str) -> Result<(), Refusal> {
             ),
         });
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if PURPOSE_SECRET_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-    {
+    if contains_secret_pattern(trimmed) {
         return Err(Refusal::InvalidConfiguration {
-            detail: "owner tab purpose must not contain credentials or secrets".to_owned(),
+            detail: "owner tab purpose must not contain credentials, secrets, or secret tokens"
+                .to_owned(),
         });
-    }
-    for token in lower.split(|ch: char| {
-        ch.is_ascii_whitespace() || matches!(ch, '=' | ':' | ',' | ';' | '"' | '\'')
-    }) {
-        if PURPOSE_SECRET_PREFIXES
-            .iter()
-            .any(|prefix| token.starts_with(prefix))
-        {
-            return Err(Refusal::InvalidConfiguration {
-                detail: "owner tab purpose must not contain secret tokens".to_owned(),
-            });
-        }
-        if token.len() >= 32 && token.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(Refusal::InvalidConfiguration {
-                detail: "owner tab purpose must not contain opaque keys or digests".to_owned(),
-            });
-        }
     }
     Ok(())
 }

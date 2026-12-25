@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { CdpContext } from "./policy.ts";
 import {
   addProtectedDomain,
+  assertUrlAllowed,
   CONSENT_REVISION,
   checkCdpAllowed,
   clampLoginTimeoutMs,
@@ -24,6 +26,7 @@ import {
   validateOwnerTabPurpose,
   validateRoutineConsentGrants,
 } from "./policy.ts";
+import { ExtensionError, type JsonObject } from "./protocol.ts";
 
 describe("URL checks", () => {
   test("blocks internal browser pages, including disguised ones", () => {
@@ -128,8 +131,9 @@ describe("checkCdpAllowed", () => {
 
   test("limits cookies to the current page", () => {
     expect(check("Network.getCookies")).not.toThrow();
-    expect(check("Network.getCookies", { urls: ["https://example.com/b"] })).not.toThrow();
+    expect(check("Network.getCookies", { urls: ["https://example.com/b"] })).toThrow("blocked");
     expect(check("Network.getCookies", { urls: ["https://mail.example/"] })).toThrow("blocked");
+    expect(check("Network.getCookies", { urls: ["https://bank.example/"] })).toThrow("protected");
     expect(check("Network.setCookie", { domain: ".bank.example" })).toThrow("protected");
     expect(check("Network.setCookies", { cookies: [{ url: "https://bank.example/" }] })).toThrow(
       "protected",
@@ -302,6 +306,7 @@ describe("checkCdpAllowed", () => {
     const onBank = { tabUrl: "https://login.bank.example/" };
     expect(check("Page.captureScreenshot", {}, onBank)).toThrow("protected");
     expect(check("Runtime.evaluate", {}, onBank)).toThrow("protected");
+    expect(check("Page.stopLoading", {}, onBank)).not.toThrow();
     expect(check("Page.navigate", { url: "https://example.com/" }, onBank)).not.toThrow();
     expect(check("Page.navigate", { url: "https://bank.example/" })).toThrow("protected");
     expect(check("Page.navigate", { url: "chrome://settings" })).toThrow("browser page");
@@ -552,5 +557,114 @@ describe("authorized login policy validation", () => {
       finalOrigin: "",
       finalPath: "",
     });
+  });
+});
+
+interface GoldenConformanceSuite {
+  readonly restricted_urls: readonly { readonly url: string; readonly restricted: boolean }[];
+  readonly protected_domains: readonly {
+    readonly protected: readonly string[];
+    readonly host?: string;
+    readonly url?: string;
+    readonly expected: boolean;
+  }[];
+  readonly same_site: readonly {
+    readonly first: string;
+    readonly second: string;
+    readonly expected: boolean;
+  }[];
+  readonly cookie_domain_checks: readonly {
+    readonly page_url: string;
+    readonly domain: string;
+    readonly protected_domains: readonly string[];
+    readonly allowed: boolean;
+  }[];
+  readonly cdp_commands: readonly {
+    readonly method: string;
+    readonly params: JsonObject;
+    readonly tab_url: string;
+    readonly protected_domains: readonly string[];
+    readonly expected: "allow" | "protected_domain" | "cookie_policy_blocked";
+  }[];
+  readonly material_consent_terms: readonly {
+    readonly text: string;
+    readonly expected: boolean;
+  }[];
+}
+
+describe("shared golden policy conformance suite", () => {
+  const goldenUrl = new URL("../../../tests/golden/policy-conformance.json", import.meta.url);
+  const suite = JSON.parse(readFileSync(goldenUrl, "utf8")) as GoldenConformanceSuite;
+
+  test("restricted URLs match Rust SSOT", () => {
+    for (const entry of suite.restricted_urls) {
+      expect(isRestrictedUrl(entry.url)).toBe(entry.restricted);
+      if (entry.restricted) {
+        expect(() => assertUrlAllowed(entry.url, [])).toThrow("protected");
+      } else {
+        expect(() => assertUrlAllowed(entry.url, [])).not.toThrow();
+      }
+    }
+  });
+
+  test("protected domains (including URLs and IDN/punycode) match Rust SSOT", () => {
+    for (const entry of suite.protected_domains) {
+      if (entry.host !== undefined) {
+        expect(isDomainProtected(entry.host, entry.protected)).toBe(entry.expected);
+      }
+      if (entry.url !== undefined) {
+        expect(isUrlProtected(entry.url, entry.protected)).toBe(entry.expected);
+      }
+    }
+  });
+
+  test("isSameSite matches Rust SSOT", () => {
+    for (const entry of suite.same_site) {
+      expect(isSameSite(entry.first, entry.second)).toBe(entry.expected);
+    }
+  });
+
+  test("cookie parent-domain checks match Rust SSOT", () => {
+    for (const entry of suite.cookie_domain_checks) {
+      const ctx: CdpContext = {
+        tabUrl: entry.page_url,
+        protectedDomains: entry.protected_domains,
+        isOwnTarget: () => true,
+      };
+      for (const method of ["Network.setCookie", "Network.deleteCookies", "Network.setCookies"]) {
+        const params: JsonObject =
+          method === "Network.setCookies"
+            ? { cookies: [{ domain: entry.domain }] }
+            : { domain: entry.domain };
+        if (entry.allowed) {
+          expect(() => checkCdpAllowed(method, params, ctx)).not.toThrow();
+        } else {
+          expect(() => checkCdpAllowed(method, params, ctx)).toThrow();
+        }
+      }
+    }
+  });
+
+  test("CDP command checks match Rust SSOT", () => {
+    for (const entry of suite.cdp_commands) {
+      const ctx: CdpContext = {
+        tabUrl: entry.tab_url,
+        protectedDomains: entry.protected_domains,
+        isOwnTarget: () => true,
+      };
+      let actual: "allow" | "protected_domain" | "cookie_policy_blocked" | string = "allow";
+      try {
+        checkCdpAllowed(entry.method, entry.params, ctx);
+      } catch (err) {
+        actual = err instanceof ExtensionError ? err.code : String(err);
+      }
+      expect(actual).toBe(entry.expected);
+    }
+  });
+
+  test("material consent term normalization matches Rust SSOT", () => {
+    for (const entry of suite.material_consent_terms) {
+      expect(containsMaterialConsentTerm(entry.text)).toBe(entry.expected);
+    }
   });
 });

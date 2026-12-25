@@ -2,8 +2,14 @@
 
 import type { RoutineConsentGrant, TelemetryMode } from "./contract.generated.ts";
 import {
+  ALLOWED_BROWSER_METHODS,
+  ALLOWED_STORAGE_METHODS,
+  ALLOWED_TARGET_METHODS,
+  BLOCKED_METHODS,
   DEFAULT_LOGIN_TIMEOUT_MS,
   DEFAULT_OWNER_TAB_LEASE_TTL_SECS,
+  LEAVE_PAGE_METHODS,
+  MATERIAL_CONSENT_TERMS,
   MAX_ACCOUNT_HINT_CHARS,
   MAX_LOGIN_TIMEOUT_MS,
   MAX_OWNER_TAB_LEASE_TTL_SECS,
@@ -12,107 +18,32 @@ import {
   MAX_ROUTINE_CONSENT_LABEL_CHARS,
   MAX_ROUTINE_CONSENT_PROMPT_CHARS,
   MIN_LOGIN_TIMEOUT_MS,
+  OWNER_TAB_RESTRICTED_SCHEMES,
+  PURPOSE_SECRET_MARKERS,
+  PURPOSE_SECRET_PREFIXES,
+  RESTRICTED_SCHEMES,
+  SHARED_PUBLIC_SUFFIXES,
+  VERIFIED_CCTLD_REGISTRIES,
 } from "./contract.generated.ts";
 import type { HostPolicy, JsonObject } from "./protocol.ts";
 import { ExtensionError, isObject, isTelemetryMode, stringList } from "./protocol.ts";
 
-export const RESTRICTED_SCHEMES = [
-  "chrome-extension:",
-  "chrome:",
-  "chrome-search:",
-  "chrome-untrusted:",
-  "devtools:",
-  "edge:",
-  "brave:",
-  "view-source:",
-  "javascript:",
-] as const;
-
-const OWNER_TAB_RESTRICTED_SCHEMES = [
-  ...RESTRICTED_SCHEMES,
-  "file:",
-  "data:",
-  "about:",
-  "blob:",
-  "filesystem:",
-] as const;
-
-const PURPOSE_SECRET_MARKERS = [
-  "bearer ",
-  "authorization:",
-  "password=",
-  "password:",
-  "cookie=",
-  "cookie:",
-  "-----begin ",
-  "api_key=",
-] as const;
-
-const PURPOSE_SECRET_PREFIXES = [
-  "sk-",
-  "sk_",
-  "ghp_",
-  "gho_",
-  "ghu_",
-  "ghs_",
-  "ghr_",
-  "github_pat_",
-  "glpat-",
-  "xox",
-  "eyj",
-] as const;
+export { MATERIAL_CONSENT_TERMS, RESTRICTED_SCHEMES } from "./contract.generated.ts";
 
 const MAX_URL_PREFIX_CHARS = 512;
 const MAX_LOGIN_URL_CHARS = 2048;
 const MAX_FINAL_PATH_CHARS = 128;
+const MAX_WRAPPER_UNWRAP_DEPTH = 8;
 
 /**
- * Material-obligation and permission-elevation consent terms that MUST fail closed to
- * `owner_handoff_required` (`material_consent_required`). Kept strictly aligned with
- * `MATERIAL_CONSENT_TERMS` in `crates/oxi-browser-use-contract/src/lib.rs`.
+ * Normalize free text into space-separated lowercase ASCII alphanumeric words.
+ * Matches `normalize_phrase_text` in `crates/oxi-browser-use-contract/src/policy.rs`.
  */
-export const MATERIAL_CONSENT_TERMS = [
-  "payment",
-  "billing",
-  "credit card",
-  "debit card",
-  "purchase",
-  "buy now",
-  "subscribe",
-  "subscription",
-  "fee",
-  "charge",
-  "invoice",
-  "wire transfer",
-  "bank transfer",
-  "transfer funds",
-  "delete account",
-  "permanently delete",
-  "erase",
-  "irreversible",
-  "admin access",
-  "full access",
-  "grant admin",
-  "write access",
-  "manage account",
-  "authorize app",
-  "grant permission",
-  "new permission",
-  "access your data",
-  "terms of service",
-  "terms and conditions",
-  "privacy policy",
-  "legal agreement",
-  "accept terms",
-  "agree to terms",
-  "binding contract",
-] as const;
-
 export function normalizeConsentPhrase(raw: string): string {
   return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+    .replace(/[^A-Za-z0-9]+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 /** Whether `text` contains any material-obligation or permission-elevation term. */
@@ -157,8 +88,22 @@ function compactUrl(rawUrl: string): string {
 }
 
 export function isRestrictedUrl(rawUrl: string): boolean {
-  const compact = compactUrl(rawUrl);
-  return RESTRICTED_SCHEMES.some((scheme) => compact.startsWith(scheme));
+  let slice = compactUrl(rawUrl);
+  for (let depth = 0; depth <= MAX_WRAPPER_UNWRAP_DEPTH; depth += 1) {
+    if (RESTRICTED_SCHEMES.some((scheme) => slice.startsWith(scheme))) {
+      return true;
+    }
+    if (slice.startsWith("blob:")) {
+      slice = slice.slice("blob:".length);
+      continue;
+    }
+    if (slice.startsWith("filesystem:")) {
+      slice = slice.slice("filesystem:".length);
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 /** Accepts `example.com`, `*.example.com`, or a URL. Returns `undefined` when there is no host. */
@@ -176,10 +121,16 @@ export function normalizeDomain(entry: string): string | undefined {
 }
 
 export function isDomainProtected(hostname: string, protectedDomains: readonly string[]): boolean {
-  const host = hostname.trim().toLowerCase().replace(/\.+$/, "");
-  if (host.length === 0) {
+  const raw = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, "");
+  if (raw.length === 0) {
     return false;
   }
+  const host = URL.canParse(`https://${raw}/`)
+    ? new URL(`https://${raw}/`).hostname.replace(/\.+$/, "")
+    : raw;
   return protectedDomains.some((entry) => {
     const domain = normalizeDomain(entry);
     return domain !== undefined && (host === domain || host.endsWith(`.${domain}`));
@@ -188,8 +139,19 @@ export function isDomainProtected(hostname: string, protectedDomains: readonly s
 
 /** `blob:` and `filesystem:` URLs carry their host inside the path. */
 export function urlHost(rawUrl: string): string {
-  const inner = rawUrl.trim().replace(/^(?:blob|filesystem):/i, "");
-  return URL.canParse(inner) ? new URL(inner).hostname : "";
+  let current = rawUrl.trim();
+  for (let depth = 0; depth <= MAX_WRAPPER_UNWRAP_DEPTH; depth += 1) {
+    if (!URL.canParse(current)) {
+      return "";
+    }
+    const parsed = new URL(current);
+    if (parsed.protocol === "blob:" || parsed.protocol === "filesystem:") {
+      current = parsed.pathname;
+      continue;
+    }
+    return parsed.hostname;
+  }
+  return "";
 }
 
 export function isUrlProtected(rawUrl: string, protectedDomains: readonly string[]): boolean {
@@ -323,17 +285,11 @@ export function validateOwnerTabPurpose(purpose: string): string {
   ) {
     throw new ExtensionError("invalid_configuration", "invalid owner tab purpose");
   }
-  const lower = trimmed.toLowerCase();
-  if (PURPOSE_SECRET_MARKERS.some((marker) => lower.includes(marker))) {
-    throw new ExtensionError("invalid_configuration", "purpose must not contain secrets");
-  }
-  for (const token of lower.split(/[\s=:,;"']+/)) {
-    if (PURPOSE_SECRET_PREFIXES.some((prefix) => token.startsWith(prefix))) {
-      throw new ExtensionError("invalid_configuration", "purpose must not contain secret tokens");
-    }
-    if (token.length >= 32 && /^[a-z0-9]+$/.test(token)) {
-      throw new ExtensionError("invalid_configuration", "purpose must not contain opaque keys");
-    }
+  if (containsSecretPattern(trimmed)) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      "purpose must not contain credentials, secrets, or secret tokens",
+    );
   }
   return trimmed;
 }
@@ -518,31 +474,15 @@ export function sanitizeFinalUrlMetadata(
   };
 }
 
-const BLOCKED_METHODS = new Set([
-  "Network.getAllCookies",
-  "Network.clearBrowserCookies",
-  "Network.clearBrowserCache",
-  "Page.crash",
-]);
-
-const ALLOWED_BROWSER_METHODS = new Set(["Browser.getVersion", "Browser.getWindowForTarget"]);
-
+const BLOCKED_METHOD_SET = new Set<string>(BLOCKED_METHODS);
+const ALLOWED_BROWSER_METHOD_SET = new Set<string>(ALLOWED_BROWSER_METHODS);
 /** Everything else in `Storage` reads cookies or changes state that other tabs share. */
-const ALLOWED_STORAGE_METHODS = new Set([
-  "Storage.getStorageKey",
-  "Storage.getStorageKeyForFrame",
-  "Storage.getUsageAndQuota",
-]);
-
-const ALLOWED_TARGET_METHODS = new Set([
-  "Target.getTargetInfo",
-  "Target.setAutoAttach",
-  "Target.attachToTarget",
-  "Target.detachFromTarget",
-]);
-
+const ALLOWED_STORAGE_METHOD_SET = new Set<string>(ALLOWED_STORAGE_METHODS);
+const ALLOWED_TARGET_METHOD_SET = new Set<string>(ALLOWED_TARGET_METHODS);
 /** Commands that lead away from a protected page without reading it. */
-const LEAVE_PAGE_METHODS = new Set(["Page.navigate", "Page.stopLoading"]);
+const LEAVE_PAGE_METHOD_SET = new Set<string>(LEAVE_PAGE_METHODS);
+const VERIFIED_CCTLD_REGISTRY_SET = new Set<string>(VERIFIED_CCTLD_REGISTRIES);
+const SHARED_PUBLIC_SUFFIX_SET = new Set<string>(SHARED_PUBLIC_SUFFIXES);
 
 export interface CdpContext {
   /** Current main-frame URL of the tab. */
@@ -569,210 +509,6 @@ function namedLocations(params: JsonObject): { urls: string[]; domains: string[]
 }
 
 /**
- * Verified ICANN ccTLD second-level registries where Chrome's site isolation separates sibling
- * third-level domains (e.g. `a.co.uk` and `b.co.uk`) into distinct sites.
- *
- * Non-ICANN/private suffixes (such as `github.io` or `eu.org`) and unregistered pairs (such as
- * `com.ca`, `com.de`, `com.fr`) are deliberately excluded so `isSameSite` fails closed whenever
- * Chrome may render two hosts in one process. Kept strictly aligned with
- * `VERIFIED_CCTLD_REGISTRIES` in `crates/oxi-browser-use/src/security.rs`.
- */
-const VERIFIED_CCTLD_REGISTRIES = new Set([
-  "ac.cn",
-  "ac.id",
-  "ac.il",
-  "ac.in",
-  "ac.jp",
-  "ac.kr",
-  "ac.nz",
-  "ac.th",
-  "ac.uk",
-  "ac.za",
-  "ad.jp",
-  "asn.au",
-  "co.id",
-  "co.il",
-  "co.in",
-  "co.jp",
-  "co.kr",
-  "co.nz",
-  "co.th",
-  "co.uk",
-  "co.za",
-  "com.ar",
-  "com.au",
-  "com.br",
-  "com.cn",
-  "com.co",
-  "com.eg",
-  "com.hk",
-  "com.kz",
-  "com.mx",
-  "com.my",
-  "com.ng",
-  "com.pe",
-  "com.ph",
-  "com.pk",
-  "com.pl",
-  "com.sa",
-  "com.sg",
-  "com.tr",
-  "com.tw",
-  "com.ua",
-  "com.vn",
-  "ed.jp",
-  "edu.ar",
-  "edu.au",
-  "edu.br",
-  "edu.cn",
-  "edu.co",
-  "edu.eg",
-  "edu.hk",
-  "edu.in",
-  "edu.kz",
-  "edu.mx",
-  "edu.my",
-  "edu.ng",
-  "edu.pe",
-  "edu.ph",
-  "edu.pk",
-  "edu.pl",
-  "edu.sa",
-  "edu.sg",
-  "edu.tr",
-  "edu.tw",
-  "edu.ua",
-  "edu.vn",
-  "edu.za",
-  "go.id",
-  "go.jp",
-  "go.kr",
-  "go.th",
-  "gob.ar",
-  "gob.mx",
-  "gob.pe",
-  "gov.ar",
-  "gov.au",
-  "gov.br",
-  "gov.cn",
-  "gov.co",
-  "gov.eg",
-  "gov.hk",
-  "gov.il",
-  "gov.in",
-  "gov.kz",
-  "gov.my",
-  "gov.ng",
-  "gov.ph",
-  "gov.pk",
-  "gov.pl",
-  "gov.sa",
-  "gov.sg",
-  "gov.tr",
-  "gov.tw",
-  "gov.ua",
-  "gov.uk",
-  "gov.vn",
-  "gov.za",
-  "govt.nz",
-  "gr.jp",
-  "id.au",
-  "in.th",
-  "lg.jp",
-  "ltd.uk",
-  "me.uk",
-  "ne.jp",
-  "ne.kr",
-  "net.ar",
-  "net.au",
-  "net.br",
-  "net.cn",
-  "net.co",
-  "net.eg",
-  "net.hk",
-  "net.il",
-  "net.in",
-  "net.kz",
-  "net.mx",
-  "net.my",
-  "net.ng",
-  "net.nz",
-  "net.pe",
-  "net.ph",
-  "net.pk",
-  "net.pl",
-  "net.sa",
-  "net.sg",
-  "net.tr",
-  "net.tw",
-  "net.ua",
-  "net.uk",
-  "net.vn",
-  "net.za",
-  "nhs.uk",
-  "or.id",
-  "or.jp",
-  "or.kr",
-  "or.th",
-  "org.ar",
-  "org.au",
-  "org.br",
-  "org.cn",
-  "org.co",
-  "org.eg",
-  "org.hk",
-  "org.il",
-  "org.in",
-  "org.kz",
-  "org.mx",
-  "org.my",
-  "org.ng",
-  "org.nz",
-  "org.pe",
-  "org.ph",
-  "org.pk",
-  "org.pl",
-  "org.sa",
-  "org.sg",
-  "org.tr",
-  "org.tw",
-  "org.ua",
-  "org.uk",
-  "org.vn",
-  "org.za",
-  "plc.uk",
-  "police.uk",
-  "web.id",
-]);
-
-/**
- * Shared hosting and private public suffixes refused as parent cookie domains in addition to
- * `VERIFIED_CCTLD_REGISTRIES`. Never used by `siteOf` / `isSameSite`. Kept strictly aligned with
- * `SHARED_PUBLIC_SUFFIXES` in `crates/oxi-browser-use/src/security.rs`.
- */
-const SHARED_PUBLIC_SUFFIXES = new Set([
-  "amazonaws.com",
-  "appspot.com",
-  "azurewebsites.net",
-  "blogspot.com",
-  "cloudfront.net",
-  "eu.org",
-  "firebaseapp.com",
-  "fly.dev",
-  "github.io",
-  "gitlab.io",
-  "herokuapp.com",
-  "netlify.app",
-  "onrender.com",
-  "pages.dev",
-  "s3.amazonaws.com",
-  "vercel.app",
-  "web.app",
-  "wordpress.com",
-  "workers.dev",
-]);
-
-/**
  * Whether anyone can register names below `domain`. Chrome checks cookies against the complete
  * public suffix list; this recognizes single-label TLDs, verified ccTLD registries, and common
  * shared hosting suffixes without shipping the full list.
@@ -781,8 +517,8 @@ function isPublicSuffix(domain: string): boolean {
   const normalized = domain.trim().toLowerCase().replace(/\.+$/, "");
   return (
     !normalized.includes(".") ||
-    VERIFIED_CCTLD_REGISTRIES.has(normalized) ||
-    SHARED_PUBLIC_SUFFIXES.has(normalized)
+    VERIFIED_CCTLD_REGISTRY_SET.has(normalized) ||
+    SHARED_PUBLIC_SUFFIX_SET.has(normalized)
   );
 }
 
@@ -797,7 +533,7 @@ function siteOf(host: string): string {
     return normalized;
   }
   const labels = normalized.split(".");
-  const suffix = VERIFIED_CCTLD_REGISTRIES.has(labels.slice(-2).join(".")) ? 3 : 2;
+  const suffix = VERIFIED_CCTLD_REGISTRY_SET.has(labels.slice(-2).join(".")) ? 3 : 2;
   return labels.slice(-suffix).join(".");
 }
 
@@ -856,10 +592,10 @@ function changedCookies(method: string, params: JsonObject): unknown[] | undefin
  */
 export function checkCdpAllowed(method: string, params: JsonObject, context: CdpContext): void {
   if (
-    BLOCKED_METHODS.has(method) ||
-    (method.startsWith("Browser.") && !ALLOWED_BROWSER_METHODS.has(method)) ||
-    (method.startsWith("Storage.") && !ALLOWED_STORAGE_METHODS.has(method)) ||
-    (method.startsWith("Target.") && !ALLOWED_TARGET_METHODS.has(method))
+    BLOCKED_METHOD_SET.has(method) ||
+    (method.startsWith("Browser.") && !ALLOWED_BROWSER_METHOD_SET.has(method)) ||
+    (method.startsWith("Storage.") && !ALLOWED_STORAGE_METHOD_SET.has(method)) ||
+    (method.startsWith("Target.") && !ALLOWED_TARGET_METHOD_SET.has(method))
   ) {
     throw cdpBlocked(method);
   }
@@ -869,7 +605,7 @@ export function checkCdpAllowed(method: string, params: JsonObject, context: Cdp
       throw cdpBlocked(method);
     }
   }
-  if (!LEAVE_PAGE_METHODS.has(method)) {
+  if (!LEAVE_PAGE_METHOD_SET.has(method)) {
     assertUrlAllowed(context.tabUrl, context.protectedDomains);
   }
   const { urls, domains } = namedLocations(params);
@@ -879,10 +615,12 @@ export function checkCdpAllowed(method: string, params: JsonObject, context: Cdp
   if (domains.some((domain) => isDomainProtected(domain, context.protectedDomains))) {
     throw protectedDomainError();
   }
-  // Without `urls` Chrome returns the cookies of the current page only.
+  // Without `urls` Chrome returns the cookies of the current page only; fail closed whenever
+  // `urls` is specified to stay strictly aligned with host `security.rs`.
   if (
     method === "Network.getCookies" &&
-    urls.some((url) => urlHost(url) !== urlHost(context.tabUrl))
+    Object.hasOwn(params, "urls") &&
+    params.urls !== undefined
   ) {
     throw cdpBlocked(method);
   }

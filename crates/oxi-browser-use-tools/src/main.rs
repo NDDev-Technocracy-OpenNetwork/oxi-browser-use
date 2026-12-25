@@ -7,14 +7,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use oxi_browser_use_tools::ToolError;
 use oxi_browser_use_tools::archive::package_extension;
 use oxi_browser_use_tools::crx3::{SigningKey, VerifiedCrx, sign_crx3, verify_crx3};
 use oxi_browser_use_tools::ts_bindings::{
-    CHECKED_IN_BINDINGS, check_ts_bindings, render_ts_bindings,
+    CHECKED_IN_BINDINGS, CHECKED_IN_EXECUTOR_BINDINGS, check_all_ts_bindings,
+    check_executor_ts_bindings, check_ts_bindings, render_executor_ts_bindings, render_ts_bindings,
 };
 use oxi_browser_use_tools::update_xml::render_update_xml;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BindingsTarget {
+    /// Extension bindings (`packages/extension/src/contract.generated.ts`).
+    Extension,
+    /// Executor bindings (`packages/executor/src/contract.generated.ts`).
+    Executor,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,13 +78,20 @@ enum Command {
     },
     /// Write or check the TypeScript bindings of the wire contract.
     TsBindings {
+        /// Target package (`extension` or `executor`). When omitted with bare `--check`, both
+        /// checked-in binding files are verified.
+        #[arg(long, value_enum)]
+        target: Option<BindingsTarget>,
         /// File to write.
         #[arg(long, required_unless_present = "check", conflicts_with = "check")]
         out: Option<PathBuf>,
-        /// Checked-in file to compare; exits with an error when it is stale. Without a value,
-        /// the bindings of the extension, seen from the workspace root.
-        #[arg(long, num_args = 0..=1, default_missing_value = CHECKED_IN_BINDINGS)]
-        check: Option<PathBuf>,
+        /// Checked-in file to compare; exits with an error when stale. Without a value and
+        /// without `--target`, checks both the extension and executor bindings from workspace root.
+        #[arg(long)]
+        check: Option<Option<PathBuf>>,
+        /// Optional explicit executor bindings path to verify alongside `--check`.
+        #[arg(long, requires = "check")]
+        executor_check: Option<PathBuf>,
     },
 }
 
@@ -143,12 +159,42 @@ fn run(command: Command) -> Result<(), ToolError> {
             }
             print_report(&verified)
         }
-        Command::TsBindings { out, check } => {
-            if let Some(path) = check {
-                return check_ts_bindings(&path);
+        Command::TsBindings {
+            target,
+            out,
+            check,
+            executor_check,
+        } => {
+            if let Some(explicit_path) = check {
+                if let Some(exec_path) = executor_check {
+                    let ext_path =
+                        explicit_path.unwrap_or_else(|| PathBuf::from(CHECKED_IN_BINDINGS));
+                    return check_all_ts_bindings(&ext_path, &exec_path);
+                }
+                return match (target, explicit_path) {
+                    (None, None) => check_all_ts_bindings(
+                        Path::new(CHECKED_IN_BINDINGS),
+                        Path::new(CHECKED_IN_EXECUTOR_BINDINGS),
+                    ),
+                    (None | Some(BindingsTarget::Extension), path) => {
+                        let ext_path = path.unwrap_or_else(|| PathBuf::from(CHECKED_IN_BINDINGS));
+                        check_ts_bindings(&ext_path)
+                    }
+                    (Some(BindingsTarget::Executor), path) => {
+                        let exec_path =
+                            path.unwrap_or_else(|| PathBuf::from(CHECKED_IN_EXECUTOR_BINDINGS));
+                        check_executor_ts_bindings(&exec_path)
+                    }
+                };
             }
             match out {
-                Some(path) => write_atomically(&path, render_ts_bindings().as_bytes()),
+                Some(path) => {
+                    let rendered = match target.unwrap_or(BindingsTarget::Extension) {
+                        BindingsTarget::Extension => render_ts_bindings(),
+                        BindingsTarget::Executor => render_executor_ts_bindings(),
+                    };
+                    write_atomically(&path, rendered.as_bytes())
+                }
                 None => Err(ToolError::InvalidInput("pass --out or --check".to_owned())),
             }
         }
@@ -171,4 +217,62 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
         let _ = fs::remove_file(&partial);
     }
     Ok(written?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ts_bindings_cli_parses_all_check_and_output_modes() {
+        let bare = Cli::try_parse_from(["oxi-browser-use-tools", "ts-bindings", "--check"])
+            .expect("bare --check");
+        assert!(matches!(
+            bare.command,
+            Command::TsBindings {
+                target: None,
+                out: None,
+                check: Some(None),
+                executor_check: None,
+            }
+        ));
+
+        let both = Cli::try_parse_from([
+            "oxi-browser-use-tools",
+            "ts-bindings",
+            "--check",
+            "ext.ts",
+            "--executor-check",
+            "exec.ts",
+        ])
+        .expect("explicit dual check");
+        assert!(matches!(
+            both.command,
+            Command::TsBindings {
+                target: None,
+                out: None,
+                check: Some(Some(_)),
+                executor_check: Some(_),
+            }
+        ));
+
+        let exec_out = Cli::try_parse_from([
+            "oxi-browser-use-tools",
+            "ts-bindings",
+            "--target",
+            "executor",
+            "--out",
+            "exec.ts",
+        ])
+        .expect("executor --out");
+        assert!(matches!(
+            exec_out.command,
+            Command::TsBindings {
+                target: Some(BindingsTarget::Executor),
+                out: Some(_),
+                check: None,
+                executor_check: None,
+            }
+        ));
+    }
 }

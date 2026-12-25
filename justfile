@@ -24,7 +24,7 @@ check: check-hygiene
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo clippy --workspace --lib --bins --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-    cargo run --locked -p oxi-browser-use-tools -- ts-bindings --check
+    cargo run --locked -p oxi-browser-use-tools -- ts-bindings --check packages/extension/src/contract.generated.ts --executor-check packages/executor/src/contract.generated.ts
     @if command -v cargo-deny >/dev/null 2>&1; then cargo deny check licenses sources bans; fi
     bun run check
 

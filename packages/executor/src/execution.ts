@@ -11,6 +11,21 @@ import {
   waitForPageLoad,
 } from "./content.ts";
 import {
+  DEFAULT_EXECUTION_TIMEOUT_MS,
+  DEFAULT_MAX_OUTPUT_CHARS,
+  EXECUTOR_PROTOCOL_VERSION,
+  type ExecutionAbortMessage,
+  type ExecutionErrorDetail,
+  type ExecutionRequestMessage,
+  type ExecutionResponse,
+  type ExecutionShutdownMessage,
+  type ExecutionStepRecord,
+  type ExecutionStepStatus,
+  type ExecutorControlMessage,
+  type ExecutorReadyMessage,
+  MAX_NDJSON_LINE_BYTES,
+} from "./contract.generated.ts";
+import {
   createDebugger,
   createEditor,
   getCDPSession,
@@ -25,18 +40,21 @@ import type { ExecutorSession } from "./session.ts";
 import { captureAccessibilitySnapshot, refToLocator, type SnapshotRefMap } from "./snapshot.ts";
 import { captureCleanScreenshot, screenshotWithAccessibilityLabels } from "./visual.ts";
 
-export const DEFAULT_MAX_OUTPUT_CHARS = 10_000;
-export const DEFAULT_EXECUTION_TIMEOUT_MS = 30_000;
-export const MAX_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
-export const EXECUTOR_PROTOCOL_VERSION = 1;
-
-export interface ExecutionStepRecord {
-  readonly name: string;
-  readonly startedOffsetMs: number;
-  readonly durationMs: number;
-  readonly status: "ok" | "error" | "aborted";
-  readonly error?: string;
-}
+export {
+  DEFAULT_EXECUTION_TIMEOUT_MS,
+  DEFAULT_MAX_OUTPUT_CHARS,
+  EXECUTOR_PROTOCOL_VERSION,
+  type ExecutionAbortMessage,
+  type ExecutionErrorDetail,
+  type ExecutionRequestMessage,
+  type ExecutionResponse,
+  type ExecutionShutdownMessage,
+  type ExecutionStepRecord,
+  type ExecutionStepStatus,
+  type ExecutorControlMessage,
+  type ExecutorReadyMessage,
+  MAX_NDJSON_LINE_BYTES,
+};
 
 function toAbortError(reason: unknown): Error {
   if (reason instanceof Error) {
@@ -339,39 +357,6 @@ export function formatBoundedOutput(options: BoundedOutputOptions): BoundedOutpu
     output,
     truncated: omittedChars > 0,
     omittedChars,
-  };
-}
-
-export interface ExecutionRequestMessage {
-  readonly id: string;
-  readonly code: string;
-  readonly timeout_ms?: number;
-}
-
-export interface ExecutionAbortMessage {
-  readonly abort: string;
-}
-
-export interface ExecutionShutdownMessage {
-  readonly shutdown: true;
-}
-
-export type ExecutorControlMessage =
-  ExecutionRequestMessage | ExecutionAbortMessage | ExecutionShutdownMessage;
-
-export interface ExecutionResponse {
-  readonly id: string;
-  readonly ok: boolean;
-  readonly output: string;
-  readonly truncated: boolean;
-  readonly aborted: boolean;
-  readonly timed_out: boolean;
-  readonly duration_ms: number;
-  readonly steps: readonly ExecutionStepRecord[];
-  readonly error?: {
-    readonly name: string;
-    readonly message: string;
-    readonly stack?: string;
   };
 }
 
@@ -889,7 +874,10 @@ export async function runNdjsonLoop(
     output.write(`${JSON.stringify(payload)}\n`);
   };
 
-  writeJsonLine({ ready: true, protocol_version: EXECUTOR_PROTOCOL_VERSION });
+  writeJsonLine({
+    ready: true,
+    protocol_version: EXECUTOR_PROTOCOL_VERSION,
+  } satisfies ExecutorReadyMessage);
 
   const pendingQueue: ExecutionRequestMessage[] = [];
   const abortedPendingIds = new Set<string>();

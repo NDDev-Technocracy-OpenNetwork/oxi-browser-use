@@ -5,6 +5,7 @@
 import type { ChromeApi, ChromeTab, ChromeTabGroup } from "./chrome.ts";
 import type { OwnerTabAuditEntry } from "./contract.generated.ts";
 import {
+  BROWSER_INTERNAL_URL_PREFIXES,
   MAX_OWNER_TAB_AUDIT_ENTRIES,
   MAX_SESSIONS_PER_PROFILE,
   MAX_TABS_PER_SESSION,
@@ -46,17 +47,6 @@ const RETRY_DELAY_MS = 100;
 /** How long a removed tab is remembered. Chrome reports the popups of a page asynchronously. */
 export const TOMBSTONE_TTL_MS = 15_000;
 const GROUP_COLORS = "grey blue red yellow green pink purple cyan orange".split(" ");
-
-const BROWSER_INTERNAL_URL_PREFIXES = [
-  "chrome://",
-  "chrome-extension://",
-  "chrome-search://",
-  "chrome-untrusted://",
-  "devtools://",
-  "edge://",
-  "brave://",
-  "about:newtab",
-] as const;
 
 function normalizeTabUrl(rawUrl: string | undefined): string {
   if (rawUrl === undefined) {

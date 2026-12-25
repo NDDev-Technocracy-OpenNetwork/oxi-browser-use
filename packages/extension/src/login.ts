@@ -22,6 +22,7 @@ import type {
   AuthorizedLoginReport,
   RoutineConsentGrant,
 } from "./contract.generated.ts";
+import { MATERIAL_CONSENT_TERMS } from "./contract.generated.ts";
 import {
   clampLoginTimeoutMs,
   containsMaterialConsentTerm,
@@ -370,6 +371,46 @@ const DEEP_HIT_TEST_HELPER = `
   };
 `;
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const GENERAL_CONSENT_CUE_PATTERNS = [
+  "consent",
+  "permissions?",
+  "authoriz(e|ation)",
+  "authoris(e|ation)",
+  "cookie policy",
+  "user agreement",
+  "i agree",
+  "i accept",
+  "accept (and|&) continue",
+  "agree (and|&) continue",
+  "approve(?!d\\b)",
+  "approval",
+  "grant(ed)? (access|admin|permission)",
+  "access your account",
+  "requesting access",
+  "wants to access",
+  "would like to access",
+  "keep this browser session",
+  "continue to workspace",
+  "session confirm(ation)?",
+  "confirm (workspace|access|sign[- ]?in|login|authorization|permission|consent|billing|payment|purchase)",
+  "trust this device",
+  "remember this device",
+  "stay signed in",
+  "keep me signed in",
+  "policy agreement",
+  "privacy notice",
+  "data sharing",
+] as const;
+
+const CONSENT_CUE_REGEX_SOURCE = `\\b(${[
+  ...GENERAL_CONSENT_CUE_PATTERNS,
+  ...MATERIAL_CONSENT_TERMS.map((term) => `${escapeRegExp(term)}s?`),
+].join("|")})\\b`;
+
 /**
  * Self-contained non-secret DOM probe expression evaluated via Runtime.evaluate on an isolated
  * internal debugger session.
@@ -448,7 +489,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   const MFA_TEXT_RE = /\\b(two[- ]?factor|multi[- ]?factor|one[- ]?time[- ]?(code|passcode|password)|verification[- ]?code|authenticator[- ]?app|enter[- ]+(the[- ]+)?(6[- ]?digit|security)[- ]?code|security[- ]?key|passkey|webauthn|biometric|touch[- ]?id|face[- ]?id|verify[- ]+you[- ]+are[- ]+human|complete[- ]+(the[- ]+)?captcha|i'?m[- ]+not[- ]+a[- ]+robot)\\b/i;
   const CAPTCHA_RE = /recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha|captcha/i;
   const REJECT_RE = /\\b(invalid (credentials|password|username|email|login)|incorrect (password|username|credentials)|wrong password|authentication failed|login failed|sign[- ]?in failed|account locked|too many attempts)\\b/i;
-  const CONSENT_CUE_RE = /\\b(consent|permissions?|authoriz(e|ation)|authoris(e|ation)|terms of service|terms and conditions|privacy policy|cookie policy|legal agreement|user agreement|binding contract|accept terms|agree to terms|i agree|i accept|accept (and|&) continue|agree (and|&) continue|approve(?!d\\b)|approval|grant(ed)? (access|admin|permission)|payment|billing|credit card|debit card|purchase|buy now|subscribe|subscription|fees?|charges?|invoice|wire transfer|bank transfer|transfer funds|delete account|permanently delete|erase|irreversible|admin access|full access|write access|manage account|authorize app|access your data|access your account|requesting access|wants to access|would like to access|keep this browser session|continue to workspace|session confirm(ation)?|confirm (workspace|access|sign[- ]?in|login|authorization|permission|consent|billing|payment|purchase)|trust this device|remember this device|stay signed in|keep me signed in|policy agreement|privacy notice|data sharing)\\b/i;
+  const CONSENT_CUE_RE = new RegExp(${JSON.stringify(CONSENT_CUE_REGEX_SOURCE)}, "i");
   const CONSENT_ATTR_RE = /(consent|authoriz|permission|policy|agreement|approval)/i;
   const CONSENT_BUTTON_RE = /\\b(accept|agree|approve|authorize|authorise|grant|allow access|consent|subscribe|buy now|confirm purchase|confirm billing|confirm payment|stay signed in|trust device)\\b/i;
   const SECRET_INPUT_RE = /\\b(pass(word|wd|code|phrase)?|pwd|secret|token|pin|cvv|cvc|ssn|otp|2fa|mfa|totp|security[-_ ]?code)\\b/i;
