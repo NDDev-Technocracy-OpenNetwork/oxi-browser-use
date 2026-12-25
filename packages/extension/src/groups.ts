@@ -3,14 +3,36 @@
 // the browser restarts, so restored groups can never be mistaken for owned ones.
 
 import type { ChromeApi, ChromeTab, ChromeTabGroup } from "./chrome.ts";
-import { MAX_SESSIONS_PER_PROFILE, MAX_TABS_PER_SESSION } from "./contract.generated.ts";
-import type { CleanupReportMessage, OwnerReviewGroup, OwnershipProof } from "./protocol.ts";
+import type { OwnerTabAuditEntry } from "./contract.generated.ts";
+import {
+  MAX_OWNER_TAB_AUDIT_ENTRIES,
+  MAX_SESSIONS_PER_PROFILE,
+  MAX_TABS_PER_SESSION,
+} from "./contract.generated.ts";
+import {
+  clampOwnerTabTtlSecs,
+  matchesOwnerTabUrl,
+  normalizeUrlPrefix,
+  parseAllowedOrigin,
+  validateOwnerTabPurpose,
+} from "./policy.ts";
+import type {
+  CleanupReportMessage,
+  OwnerReviewGroup,
+  OwnershipProof,
+  OwnerTabAttachRequest,
+} from "./protocol.ts";
 import { ExtensionError, isObject } from "./protocol.ts";
 import { withTimeout } from "./restore.ts";
 
 const SESSION_KEY = "ownedGroups";
 const REVIEW_KEY = "ownerReview";
 const ANCHOR_KEY = "groupAnchors";
+const BORROWED_KEY = "ownerBorrowedLeases";
+const AUDIT_KEY = "ownerTabAudit";
+export const OWNER_LEASE_ALARM = "owner-lease-sweep";
+const OWNER_LEASE_ALARM_MINUTES = 0.5;
+const BORROWED_BADGE_COLOR = "#b3261e";
 const NO_GROUP = -1;
 const MAX_ANCHORS = 128;
 const MAX_TITLE_LENGTH = 40;
@@ -595,4 +617,451 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+/** Active task-scoped lease over one existing owner tab (`owner_borrowed`). Never closed or grouped. */
+export interface BorrowedOwnerTab {
+  readonly leaseId: string;
+  readonly sessionId: string;
+  readonly reclaimDigest: string;
+  readonly tabId: number;
+  readonly taskId: string;
+  readonly agentId: string;
+  readonly allowedOrigin: string;
+  readonly urlPrefix: string | undefined;
+  readonly purpose: string;
+  readonly grantedAt: number;
+  readonly expiresAt: number;
+}
+
+/** Metadata-only view of an active borrowed owner tab shown in the extension popup. */
+export interface BorrowedTabSummary {
+  readonly leaseId: string;
+  readonly tabId: number;
+  readonly taskId: string;
+  readonly agentId: string;
+  readonly origin: string;
+  readonly purpose: string;
+  readonly grantedAt: number;
+  readonly expiresAt: number;
+}
+
+export interface OwnerBorrowedListener {
+  /** Runs when a lease ends. Must strictly detach `chrome.debugger` ONLY and NEVER close the tab. */
+  onDetached(lease: BorrowedOwnerTab, reason: string, tabPreserved: boolean): Promise<void>;
+}
+
+function isBorrowedOwnerTab(value: unknown): value is BorrowedOwnerTab {
+  return (
+    isObject(value) &&
+    typeof value.leaseId === "string" &&
+    typeof value.sessionId === "string" &&
+    typeof value.reclaimDigest === "string" &&
+    typeof value.tabId === "number" &&
+    typeof value.taskId === "string" &&
+    typeof value.agentId === "string" &&
+    typeof value.allowedOrigin === "string" &&
+    typeof value.purpose === "string" &&
+    typeof value.grantedAt === "number" &&
+    typeof value.expiresAt === "number"
+  );
+}
+
+function isAuditEntry(value: unknown): value is OwnerTabAuditEntry {
+  return (
+    isObject(value) &&
+    typeof value.lease_id === "string" &&
+    typeof value.task_id === "string" &&
+    typeof value.agent_id === "string" &&
+    typeof value.origin === "string" &&
+    typeof value.purpose === "string" &&
+    typeof value.granted_at === "number" &&
+    (value.detached_at === null || typeof value.detached_at === "number") &&
+    typeof value.reason === "string"
+  );
+}
+
+/**
+ * Manages task-scoped `owner_borrowed` tab leases and bounded metadata-only local audit records.
+ *
+ * Invariants:
+ * - Least-data local matching: never discloses unmatched tabs to the host.
+ * - Never adds/removes borrowed tabs from any `SessionGroup` or calls `chrome.tabs.remove`.
+ * - Bounded TTL enforced by both exact in-memory timers and periodic `chrome.alarms` sweeps.
+ */
+export class OwnerBorrowedRegistry {
+  private readonly api: ChromeApi;
+  private readonly listener: OwnerBorrowedListener;
+  private readonly now: () => number;
+  private readonly leases = new Map<string, BorrowedOwnerTab>();
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private audit: OwnerTabAuditEntry[] = [];
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(api: ChromeApi, listener: OwnerBorrowedListener, now: () => number = Date.now) {
+    this.api = api;
+    this.listener = listener;
+    this.now = now;
+  }
+
+  get activeCount(): number {
+    return this.leases.size;
+  }
+
+  summaries(): BorrowedTabSummary[] {
+    return [...this.leases.values()].map((lease) => ({
+      leaseId: lease.leaseId,
+      tabId: lease.tabId,
+      taskId: lease.taskId,
+      agentId: lease.agentId,
+      origin: lease.allowedOrigin,
+      purpose: lease.purpose,
+      grantedAt: lease.grantedAt,
+      expiresAt: lease.expiresAt,
+    }));
+  }
+
+  auditEntries(limit?: number): OwnerTabAuditEntry[] {
+    const cap =
+      limit === undefined
+        ? MAX_OWNER_TAB_AUDIT_ENTRIES
+        : Math.max(0, Math.min(limit, MAX_OWNER_TAB_AUDIT_ENTRIES));
+    return this.audit.slice(0, cap).map((entry) => ({ ...entry }));
+  }
+
+  allows(sessionId: string, tabId: number): boolean {
+    for (const lease of this.leases.values()) {
+      if (lease.sessionId === sessionId && lease.tabId === tabId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  hasSession(sessionId: string): boolean {
+    return this.bySession(sessionId) !== undefined;
+  }
+
+  hasTab(tabId: number): boolean {
+    return this.byTab(tabId) !== undefined;
+  }
+
+  sessionOf(tabId: number): string | undefined {
+    return this.byTab(tabId)?.sessionId;
+  }
+
+  byTab(tabId: number): BorrowedOwnerTab | undefined {
+    for (const lease of this.leases.values()) {
+      if (lease.tabId === tabId) {
+        return lease;
+      }
+    }
+    return undefined;
+  }
+
+  bySession(sessionId: string): BorrowedOwnerTab | undefined {
+    for (const lease of this.leases.values()) {
+      if (lease.sessionId === sessionId) {
+        return lease;
+      }
+    }
+    return undefined;
+  }
+
+  byLease(leaseId: string): BorrowedOwnerTab | undefined {
+    return this.leases.get(leaseId);
+  }
+
+  activeLeases(): BorrowedOwnerTab[] {
+    return [...this.leases.values()];
+  }
+
+  load(): Promise<void> {
+    return this.exclusive(async () => {
+      const [session, local] = await Promise.all([
+        this.call(this.api.storage.session.get(BORROWED_KEY)),
+        this.call(this.api.storage.local.get(AUDIT_KEY)),
+      ]);
+      this.audit = listOf(local[AUDIT_KEY], isAuditEntry).slice(0, MAX_OWNER_TAB_AUDIT_ENTRIES);
+      this.clearAllTimers();
+      this.leases.clear();
+      const loaded = listOf(session[BORROWED_KEY], isBorrowedOwnerTab);
+      const current = this.now();
+      for (const lease of loaded) {
+        if (lease.expiresAt <= current) {
+          await this.finalizeDetach(lease, "lease_expired");
+        } else {
+          this.leases.set(lease.leaseId, lease);
+          this.armTimer(lease);
+        }
+      }
+      await this.syncAlarm();
+      await this.save();
+    });
+  }
+
+  /** Locally match one eligible owner tab without ever disclosing unrelated tabs. */
+  attach(
+    request: OwnerTabAttachRequest,
+    options: {
+      protectedDomains: readonly string[];
+      isExcludedTab: (tabId: number) => boolean;
+      totalActiveSessions: number;
+    },
+  ): Promise<{ lease: BorrowedOwnerTab; tab: ChromeTab }> {
+    return this.exclusive(async () => {
+      await this.sweepExpiredLocked();
+      if (request.proof.generation === "" || !(await isConsistent(request.proof))) {
+        throw new ExtensionError("unauthorized_caller", "generation does not match its digest");
+      }
+      if (this.leases.has(request.leaseId) || this.hasSession(request.proof.sessionId)) {
+        throw new ExtensionError("invalid_configuration", "lease or session is already active");
+      }
+      if (options.totalActiveSessions >= MAX_SESSIONS_PER_PROFILE) {
+        throw new ExtensionError("browser_unavailable", "too many sessions on this profile");
+      }
+      const canonicalOrigin = parseAllowedOrigin(request.allowedOrigin, options.protectedDomains);
+      const normalizedPrefix = normalizeUrlPrefix(
+        request.urlPrefix,
+        canonicalOrigin,
+        options.protectedDomains,
+      );
+      const purpose = validateOwnerTabPurpose(request.purpose);
+      const ttlSecs = clampOwnerTabTtlSecs(request.leaseTtlSecs);
+
+      const allTabs = await this.call(this.api.tabs.query({}));
+      const candidates = allTabs.filter((tab) => {
+        if (tab.id === undefined) {
+          return false;
+        }
+        if (options.isExcludedTab(tab.id) || this.hasTab(tab.id)) {
+          return false;
+        }
+        if (request.tabId !== undefined && tab.id !== request.tabId) {
+          return false;
+        }
+        return matchesOwnerTabUrl(
+          tab.url ?? "",
+          canonicalOrigin,
+          normalizedPrefix,
+          options.protectedDomains,
+        );
+      });
+
+      if (candidates.length === 0) {
+        throw new ExtensionError("target_not_found", "no matching owner tab found");
+      }
+
+      candidates.sort((a, b) => {
+        if (a.active !== b.active) {
+          return a.active ? -1 : 1;
+        }
+        return (a.id ?? 0) - (b.id ?? 0);
+      });
+      const matched = candidates[0];
+      if (matched === undefined || matched.id === undefined) {
+        throw new ExtensionError("target_not_found", "no matching owner tab found");
+      }
+
+      const grantedAt = this.now();
+      const expiresAt = grantedAt + ttlSecs * 1_000;
+      const lease: BorrowedOwnerTab = {
+        leaseId: request.leaseId,
+        sessionId: request.proof.sessionId,
+        reclaimDigest: request.proof.reclaimDigest,
+        tabId: matched.id,
+        taskId: request.taskId,
+        agentId: request.agentId,
+        allowedOrigin: canonicalOrigin,
+        urlPrefix: normalizedPrefix,
+        purpose,
+        grantedAt,
+        expiresAt,
+      };
+      this.leases.set(lease.leaseId, lease);
+      this.audit = [
+        {
+          lease_id: lease.leaseId,
+          task_id: lease.taskId,
+          agent_id: lease.agentId,
+          origin: lease.allowedOrigin,
+          purpose: lease.purpose,
+          granted_at: grantedAt,
+          detached_at: null,
+          reason: "active",
+        },
+        ...this.audit,
+      ].slice(0, MAX_OWNER_TAB_AUDIT_ENTRIES);
+      this.armTimer(lease);
+      await this.syncAlarm();
+      await this.save();
+      await this.showIndicator(lease.tabId);
+      return { lease, tab: matched };
+    });
+  }
+
+  /** Strictly detach a borrowed lease (never closes the tab). */
+  detach(
+    leaseOrSessionId: string,
+    reason: string,
+    proof?: OwnershipProof,
+  ): Promise<{ lease: BorrowedOwnerTab; tabPreserved: boolean } | undefined> {
+    return this.exclusive(async () => {
+      const lease = this.leases.get(leaseOrSessionId) ?? this.bySession(leaseOrSessionId);
+      if (lease === undefined) {
+        return undefined;
+      }
+      if (proof !== undefined) {
+        const valid =
+          proof.sessionId === lease.sessionId &&
+          proof.reclaimDigest === lease.reclaimDigest &&
+          (await isConsistent(proof));
+        if (!valid) {
+          throw new ExtensionError("unauthorized_caller", "recovery digest mismatch");
+        }
+      }
+      const tabPreserved = await this.finalizeDetach(lease, reason);
+      await this.syncAlarm();
+      await this.save();
+      return { lease, tabPreserved };
+    });
+  }
+
+  detachByTab(tabId: number, reason: string): Promise<boolean> {
+    return this.exclusive(async () => {
+      const lease = this.byTab(tabId);
+      if (lease === undefined) {
+        return false;
+      }
+      await this.finalizeDetach(lease, reason);
+      await this.syncAlarm();
+      await this.save();
+      return true;
+    });
+  }
+
+  detachAll(reason: string): Promise<void> {
+    return this.exclusive(async () => {
+      const active = [...this.leases.values()];
+      if (active.length === 0) {
+        return;
+      }
+      for (const lease of active) {
+        await this.finalizeDetach(lease, reason);
+      }
+      await this.syncAlarm();
+      await this.save();
+    });
+  }
+
+  sweepExpired(): Promise<void> {
+    return this.exclusive(async () => {
+      await this.sweepExpiredLocked();
+    });
+  }
+
+  /** Re-apply the visible borrowed indicator after a page load clears Chrome's tab badge. */
+  async showIndicator(tabId: number): Promise<void> {
+    const title = this.api.i18n.getMessage("borrowedTabTitle");
+    await Promise.allSettled([
+      this.api.action.setBadgeText({ tabId, text: "ON" }),
+      this.api.action.setBadgeBackgroundColor({ tabId, color: BORROWED_BADGE_COLOR }),
+      this.api.action.setTitle({ tabId, title }),
+    ]);
+  }
+
+  private async clearIndicator(tabId: number): Promise<void> {
+    const title = this.api.i18n.getMessage("extName");
+    await Promise.allSettled([
+      this.api.action.setBadgeText({ tabId, text: "" }),
+      this.api.action.setTitle({ tabId, title }),
+    ]);
+  }
+
+  private async sweepExpiredLocked(): Promise<void> {
+    const current = this.now();
+    const expired = [...this.leases.values()].filter((lease) => lease.expiresAt <= current);
+    if (expired.length === 0) {
+      return;
+    }
+    for (const lease of expired) {
+      await this.finalizeDetach(lease, "lease_expired");
+    }
+    await this.syncAlarm();
+    await this.save();
+  }
+
+  private async finalizeDetach(lease: BorrowedOwnerTab, reason: string): Promise<boolean> {
+    this.leases.delete(lease.leaseId);
+    const timer = this.timers.get(lease.leaseId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.timers.delete(lease.leaseId);
+    }
+    const tabPreserved =
+      reason === "tab_closed"
+        ? false
+        : await this.call(this.api.tabs.get(lease.tabId))
+            .then(() => true)
+            .catch(() => false);
+    const detachedAt = this.now();
+    const entry = this.audit.find((item) => item.lease_id === lease.leaseId);
+    if (entry !== undefined && entry.detached_at === null) {
+      entry.detached_at = detachedAt;
+      entry.reason = reason;
+    }
+    await this.listener.onDetached(lease, reason, tabPreserved);
+    if (tabPreserved) {
+      await this.clearIndicator(lease.tabId);
+    }
+    return tabPreserved;
+  }
+
+  private armTimer(lease: BorrowedOwnerTab): void {
+    const existing = this.timers.get(lease.leaseId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+    }
+    const waitMs = Math.max(0, lease.expiresAt - this.now());
+    const timer = setTimeout(() => {
+      this.detach(lease.leaseId, "lease_expired").catch(() => undefined);
+    }, waitMs);
+    this.timers.set(lease.leaseId, timer);
+  }
+
+  private clearAllTimers(): void {
+    for (const timer of this.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+  }
+
+  private async syncAlarm(): Promise<void> {
+    if (this.leases.size > 0) {
+      await this.call(
+        this.api.alarms.create(OWNER_LEASE_ALARM, { periodInMinutes: OWNER_LEASE_ALARM_MINUTES }),
+      ).catch(() => undefined);
+    } else {
+      await this.call(this.api.alarms.clear(OWNER_LEASE_ALARM)).catch(() => undefined);
+    }
+  }
+
+  private exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(operation);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  private call<T>(promise: Promise<T>): Promise<T> {
+    return withTimeout(promise, API_TIMEOUT_MS, "browser call");
+  }
+
+  private async save(): Promise<void> {
+    await this.call(
+      this.api.storage.session.set({
+        [BORROWED_KEY]: [...this.leases.values()],
+      }),
+    );
+    await this.call(this.api.storage.local.set({ [AUDIT_KEY]: this.audit }));
+  }
 }

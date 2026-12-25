@@ -124,5 +124,29 @@
   },
   "handoffDone": {
     "message": "Дайын"
+  },
+  "allowOwnerTabsLabel": {
+    "message": "Тапсырмаларға ашық қойындыларға уақытша рұқсат беру"
+  },
+  "borrowedTabsTitle": {
+    "message": "Пайдаланылып жатқан иесінің қойындылары"
+  },
+  "detachTab": {
+    "message": "Ажырату"
+  },
+  "detachAllBorrowed": {
+    "message": "Барлығын ажырату"
+  },
+  "borrowedTabTitle": {
+    "message": "Агентте бұл қойындыға уақытша рұқсат бар. Ол автоматты түрде жабылмайды."
+  },
+  "ownerTabAuditTitle": {
+    "message": "Қойындыларға қол жеткізу журналы"
+  },
+  "auditActive": {
+    "message": "Белсенді"
+  },
+  "auditDetached": {
+    "message": "Ажыратылды ($1)"
   }
 }

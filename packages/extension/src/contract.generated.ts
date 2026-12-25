@@ -5,6 +5,10 @@
 export const PROTOCOL_VERSION = 1;
 export const MAX_SESSIONS_PER_PROFILE = 8;
 export const MAX_TABS_PER_SESSION = 32;
+export const MAX_OWNER_TAB_PURPOSE_CHARS = 120;
+export const DEFAULT_OWNER_TAB_LEASE_TTL_SECS = 300;
+export const MAX_OWNER_TAB_LEASE_TTL_SECS = 900;
+export const MAX_OWNER_TAB_AUDIT_ENTRIES = 256;
 export const NATIVE_HOST_NAME = "ai.nddev.oxi.browser_use";
 
 export type BrowserChannel = "chrome-beta" | "chrome" | "chrome-dev" | "chrome-canary" | "chrome-for-testing" | "chromium" | "edge" | "brave";
@@ -111,7 +115,125 @@ detail: string, } | { "code": "timeout",
 /**
  * Configured timeout in milliseconds.
  */
-timeout_ms: number, };
+timeout_ms: number, } | { "code": "target_not_found",
+/**
+ * Safe machine-readable reason without disclosing unrelated tabs.
+ */
+reason: string, };
+
+export type OwnerTabRequest = {
+/**
+ * Explicit destination device, browser, and profile.
+ */
+target: TargetRef,
+/**
+ * Explicit task identifier authorizing the borrow.
+ */
+task_id: string,
+/**
+ * Agent or harness identifier (opaque, non-secret).
+ */
+agent_id: string,
+/**
+ * Exact allowed web origin (`scheme://host[:port]`) to match.
+ */
+allowed_origin: string,
+/**
+ * Optional URL path or origin-scoped URL prefix constraint within `allowed_origin`.
+ */
+url_prefix: string | null,
+/**
+ * Optional specific browser tab identifier to match within `allowed_origin`.
+ */
+tab_id: number | null,
+/**
+ * Bounded non-secret human-readable purpose (at most 120 characters).
+ */
+purpose: string,
+/**
+ * Requested lease duration in seconds (default 300, capped at 900).
+ */
+lease_ttl_secs: number, };
+
+export type OwnerTabLease = {
+/**
+ * Unique lease identifier.
+ */
+lease_id: string,
+/**
+ * Session identifier usable with session CDP/detach flows.
+ */
+session_id: string,
+/**
+ * SHA-256 hex digest proving lease ownership (never raw secret).
+ */
+recovery_digest: string,
+/**
+ * Matched browser tab identifier (`owner_borrowed`, never closed).
+ */
+tab_id: number,
+/**
+ * Canonical allowed web origin enforced for the lifetime of this lease.
+ */
+allowed_origin: string,
+/**
+ * Optional URL prefix enforced on match.
+ */
+url_prefix: string | null,
+/**
+ * Bounded non-secret purpose recorded in audit metadata and shown in extension UI.
+ */
+purpose: string,
+/**
+ * Authorized task identifier.
+ */
+task_id: string,
+/**
+ * Authorized agent identifier.
+ */
+agent_id: string,
+/**
+ * Unix timestamp in milliseconds when access was granted.
+ */
+granted_at_unix_ms: number,
+/**
+ * Unix timestamp in milliseconds when the lease automatically detaches.
+ */
+expires_at_unix_ms: number, };
+
+export type OwnerTabAuditEntry = {
+/**
+ * Unique lease identifier.
+ */
+lease_id: string,
+/**
+ * Authorized task identifier.
+ */
+task_id: string,
+/**
+ * Authorized agent identifier.
+ */
+agent_id: string,
+/**
+ * Canonical web origin (`scheme://host[:port]`) of the borrowed tab.
+ */
+origin: string,
+/**
+ * Bounded non-secret purpose string (at most 120 characters).
+ */
+purpose: string,
+/**
+ * Unix timestamp in milliseconds when access was granted.
+ */
+granted_at: number,
+/**
+ * Unix timestamp in milliseconds when `chrome.debugger` was detached, or `null` if active.
+ */
+detached_at: number | null,
+/**
+ * Safe machine-readable status or detach reason.
+ */
+reason: string, };
 
 export type Request = { "type": "status",
 /**
@@ -153,7 +275,47 @@ target: TargetRef,
 /**
  * Human-readable audit reason (non-secret).
  */
-reason: string, };
+reason: string, } | { "type": "attach_owner_tab",
+/**
+ * Narrow owner-tab match selector and bounded lease parameters.
+ */
+request: OwnerTabRequest,
+/**
+ * Caller task authorization identity.
+ */
+caller: TaskIdentity, } | { "type": "detach_owner_tab",
+/**
+ * Target where the borrowed lease lives.
+ */
+target: TargetRef,
+/**
+ * Caller task authorization identity.
+ */
+caller: TaskIdentity,
+/**
+ * Lease or session identifier to detach.
+ */
+lease_id: string,
+/**
+ * SHA-256 digest proving lease ownership.
+ */
+recovery_digest: string,
+/**
+ * Non-secret reason for detaching.
+ */
+reason: string, } | { "type": "owner_tab_audit",
+/**
+ * Target device, browser, and profile to inspect.
+ */
+target: TargetRef,
+/**
+ * Caller task authorization identity.
+ */
+caller: TaskIdentity,
+/**
+ * Optional maximum number of recent entries to return.
+ */
+limit: number | null, };
 
 export type TargetStatus = {
 /**
@@ -243,4 +405,28 @@ recovery_digest: string, } | { "type": "session_closed" } & CleanupReport | { "t
 /**
  * Number of drained sessions.
  */
-drained_sessions: number, } | { "type": "refused" } & Refusal;
+drained_sessions: number, } | { "type": "owner_tab_attached" } & OwnerTabLease | { "type": "owner_tab_detached",
+/**
+ * Lease identifier that was detached.
+ */
+lease_id: string,
+/**
+ * Session identifier that ended.
+ */
+session_id: string,
+/**
+ * Borrowed tab identifier whose debugger was detached.
+ */
+tab_id: number,
+/**
+ * Whether the owner's tab remained open.
+ */
+tab_preserved: boolean,
+/**
+ * Safe detach reason recorded in the audit trail.
+ */
+reason: string, } | { "type": "owner_tab_audit",
+/**
+ * Metadata-only audit entries, newest first.
+ */
+entries: Array<OwnerTabAuditEntry>, } | { "type": "refused" } & Refusal;

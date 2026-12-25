@@ -4,13 +4,18 @@ import {
   addProtectedDomain,
   CONSENT_REVISION,
   checkCdpAllowed,
+  clampOwnerTabTtlSecs,
   isDomainProtected,
   isRestrictedUrl,
   isSameSite,
   isUrlProtected,
+  matchesOwnerTabUrl,
+  normalizeUrlPrefix,
   overlaySettings,
+  parseAllowedOrigin,
   parseManagedSettings,
   parseOwnerSettings,
+  validateOwnerTabPurpose,
 } from "./policy.ts";
 
 describe("URL checks", () => {
@@ -271,5 +276,110 @@ describe("settings overlay", () => {
       "b.example",
     ]);
     expect(() => addProtectedDomain([], "not a domain")).toThrow("not a valid domain");
+  });
+
+  test("gates allowTaskScopedOwnerTabs fail-closed by default and respects managed policy", () => {
+    expect(overlaySettings(consented, unmanaged, undefined)).toMatchObject({
+      allowTaskScopedOwnerTabs: false,
+      ownerTabsLocked: false,
+    });
+    const ownerEnabled = { ...consented, allowTaskScopedOwnerTabs: true };
+    expect(overlaySettings(ownerEnabled, unmanaged, undefined)).toMatchObject({
+      allowTaskScopedOwnerTabs: true,
+      ownerTabsLocked: false,
+    });
+    const managedOff = parseManagedSettings({ allowTaskScopedOwnerTabs: false });
+    expect(overlaySettings(ownerEnabled, managedOff, undefined)).toMatchObject({
+      allowTaskScopedOwnerTabs: false,
+      ownerTabsLocked: true,
+    });
+    const managedOn = parseManagedSettings({ allowTaskScopedOwnerTabs: true });
+    expect(overlaySettings(consented, managedOn, undefined)).toMatchObject({
+      allowTaskScopedOwnerTabs: true,
+      ownerTabsLocked: true,
+    });
+    // Pausing via kill switch turns owner-tab borrowing off even if managed allowed it.
+    expect(overlaySettings({ ...consented, enabled: false }, managedOn, undefined)).toMatchObject({
+      allowed: false,
+      allowTaskScopedOwnerTabs: false,
+    });
+  });
+});
+
+describe("owner-tab origin, prefix, purpose, and TTL validation", () => {
+  const protectedDomains = ["bank.example"];
+
+  test("canonicalizes valid http(s) origins and rejects restricted or protected ones", () => {
+    expect(parseAllowedOrigin("HTTPS://App.Example:443/", protectedDomains)).toBe(
+      "https://app.example",
+    );
+    expect(parseAllowedOrigin("http://127.0.0.1:8080", protectedDomains)).toBe(
+      "http://127.0.0.1:8080",
+    );
+    for (const blocked of [
+      "chrome://settings",
+      "chrome-extension://abcdef/popup.html",
+      "devtools://devtools",
+      "file:///etc/hosts",
+      "javascript:alert(1)",
+      "https://bank.example",
+      "https://login.bank.example",
+    ]) {
+      expect(() => parseAllowedOrigin(blocked, protectedDomains)).toThrow("protected");
+    }
+    for (const invalid of [
+      "",
+      "https://app.example/path",
+      "https://user:pass@app.example",
+      "https://app.example?x=1",
+    ]) {
+      expect(() => parseAllowedOrigin(invalid, protectedDomains)).toThrow();
+    }
+  });
+
+  test("normalizes url_prefix strictly within allowed_origin", () => {
+    const origin = "https://app.example";
+    expect(normalizeUrlPrefix("/orders", origin, protectedDomains)).toBe(
+      "https://app.example/orders",
+    );
+    expect(normalizeUrlPrefix("https://app.example/orders", origin, protectedDomains)).toBe(
+      "https://app.example/orders",
+    );
+    expect(() => normalizeUrlPrefix("//evil.example/a", origin, protectedDomains)).toThrow(
+      "protocol-relative",
+    );
+    expect(() => normalizeUrlPrefix("https://other.example/a", origin, protectedDomains)).toThrow(
+      "match allowed_origin",
+    );
+    expect(() => normalizeUrlPrefix("https://bank.example/a", origin, protectedDomains)).toThrow(
+      "protected",
+    );
+    expect(
+      matchesOwnerTabUrl(
+        "https://app.example/orders/42",
+        origin,
+        "https://app.example/orders",
+        protectedDomains,
+      ),
+    ).toBe(true);
+    expect(
+      matchesOwnerTabUrl(
+        "https://app.example.evil.test/orders/42",
+        origin,
+        "https://app.example/orders",
+        protectedDomains,
+      ),
+    ).toBe(false);
+  });
+
+  test("enforces bounded non-secret purpose and capped TTL", () => {
+    expect(validateOwnerTabPurpose("  Verify order status  ")).toBe("Verify order status");
+    expect(() => validateOwnerTabPurpose("")).toThrow();
+    expect(() => validateOwnerTabPurpose("a".repeat(121))).toThrow();
+    expect(() => validateOwnerTabPurpose("Authorization: synthetic")).toThrow("secrets");
+    expect(clampOwnerTabTtlSecs(undefined)).toBe(300);
+    expect(clampOwnerTabTtlSecs(120)).toBe(120);
+    expect(clampOwnerTabTtlSecs(3600)).toBe(900);
+    expect(() => clampOwnerTabTtlSecs(0)).toThrow();
   });
 });

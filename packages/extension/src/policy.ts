@@ -1,6 +1,11 @@
 // Fail-closed URL, domain, and CDP checks, and the overlay of managed, owner, and host settings.
 
 import type { TelemetryMode } from "./contract.generated.ts";
+import {
+  DEFAULT_OWNER_TAB_LEASE_TTL_SECS,
+  MAX_OWNER_TAB_LEASE_TTL_SECS,
+  MAX_OWNER_TAB_PURPOSE_CHARS,
+} from "./contract.generated.ts";
 import type { HostPolicy, JsonObject } from "./protocol.ts";
 import { ExtensionError, isObject, isTelemetryMode, stringList } from "./protocol.ts";
 
@@ -15,6 +20,42 @@ export const RESTRICTED_SCHEMES = [
   "view-source:",
   "javascript:",
 ] as const;
+
+const OWNER_TAB_RESTRICTED_SCHEMES = [
+  ...RESTRICTED_SCHEMES,
+  "file:",
+  "data:",
+  "about:",
+  "blob:",
+  "filesystem:",
+] as const;
+
+const PURPOSE_SECRET_MARKERS = [
+  "bearer ",
+  "authorization:",
+  "password=",
+  "password:",
+  "cookie=",
+  "cookie:",
+  "-----begin ",
+  "api_key=",
+] as const;
+
+const PURPOSE_SECRET_PREFIXES = [
+  "sk-",
+  "sk_",
+  "ghp_",
+  "gho_",
+  "ghu_",
+  "ghs_",
+  "ghr_",
+  "github_pat_",
+  "glpat-",
+  "xox",
+  "eyj",
+] as const;
+
+const MAX_URL_PREFIX_CHARS = 512;
 
 /** Revision of the consent text in `_locales`. Raise it when the text changes in substance. */
 export const CONSENT_REVISION = 1;
@@ -77,6 +118,147 @@ export function assertUrlAllowed(rawUrl: string, protectedDomains: readonly stri
   if (isRestrictedUrl(rawUrl) || isUrlProtected(rawUrl, protectedDomains)) {
     throw protectedDomainError();
   }
+}
+
+/** Validate and canonicalize an `http(s)` origin for task-scoped owner-tab matching. */
+export function parseAllowedOrigin(rawOrigin: string, protectedDomains: readonly string[]): string {
+  const trimmed = rawOrigin.trim();
+  if (trimmed.length === 0 || Array.from(rawOrigin).some((ch) => ch < " ")) {
+    throw new ExtensionError("invalid_configuration", "allowed_origin must be a valid origin");
+  }
+  const compact = compactUrl(trimmed);
+  if (OWNER_TAB_RESTRICTED_SCHEMES.some((scheme) => compact.startsWith(scheme))) {
+    throw protectedDomainError();
+  }
+  if (!URL.canParse(trimmed)) {
+    throw new ExtensionError("invalid_configuration", "allowed_origin is malformed");
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw protectedDomainError();
+  }
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    (parsed.pathname !== "/" && parsed.pathname !== "")
+  ) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      "allowed_origin must contain only scheme, host, and optional port",
+    );
+  }
+  if (isDomainProtected(parsed.hostname, protectedDomains)) {
+    throw protectedDomainError();
+  }
+  return parsed.origin;
+}
+
+/** Validate and normalize an optional URL prefix within `canonicalOrigin`. */
+export function normalizeUrlPrefix(
+  rawPrefix: string | undefined,
+  canonicalOrigin: string,
+  protectedDomains: readonly string[],
+): string | undefined {
+  if (rawPrefix === undefined) {
+    return undefined;
+  }
+  if (
+    rawPrefix.length === 0 ||
+    rawPrefix.length > MAX_URL_PREFIX_CHARS ||
+    Array.from(rawPrefix).some((ch) => ch < " ")
+  ) {
+    throw new ExtensionError("invalid_configuration", "invalid url_prefix");
+  }
+  const compact = compactUrl(rawPrefix);
+  if (OWNER_TAB_RESTRICTED_SCHEMES.some((scheme) => compact.startsWith(scheme))) {
+    throw protectedDomainError();
+  }
+  if (rawPrefix.startsWith("//")) {
+    throw new ExtensionError("invalid_configuration", "url_prefix must not be protocol-relative");
+  }
+  const candidate = rawPrefix.startsWith("/") ? `${canonicalOrigin}${rawPrefix}` : rawPrefix;
+  if (!URL.canParse(candidate)) {
+    throw new ExtensionError("invalid_configuration", "url_prefix is malformed");
+  }
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw protectedDomainError();
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new ExtensionError("invalid_configuration", "url_prefix must not embed credentials");
+  }
+  if (isDomainProtected(parsed.hostname, protectedDomains)) {
+    throw protectedDomainError();
+  }
+  if (parsed.origin !== canonicalOrigin) {
+    throw new ExtensionError(
+      "invalid_configuration",
+      "url_prefix origin must match allowed_origin",
+    );
+  }
+  return parsed.href;
+}
+
+/** Whether a live tab URL falls strictly inside `canonicalOrigin`, optional prefix, and policy. */
+export function matchesOwnerTabUrl(
+  tabUrl: string,
+  canonicalOrigin: string,
+  normalizedPrefix: string | undefined,
+  protectedDomains: readonly string[],
+): boolean {
+  if (
+    tabUrl === "" ||
+    isRestrictedUrl(tabUrl) ||
+    isUrlProtected(tabUrl, protectedDomains) ||
+    !URL.canParse(tabUrl)
+  ) {
+    return false;
+  }
+  const parsed = new URL(tabUrl);
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.origin !== canonicalOrigin
+  ) {
+    return false;
+  }
+  return normalizedPrefix === undefined || parsed.href.startsWith(normalizedPrefix);
+}
+
+/** Validate a bounded, non-secret purpose string for audit logs and extension UI. */
+export function validateOwnerTabPurpose(purpose: string): string {
+  const trimmed = purpose.trim();
+  const chars = Array.from(trimmed);
+  if (
+    chars.length === 0 ||
+    chars.length > MAX_OWNER_TAB_PURPOSE_CHARS ||
+    Array.from(purpose).some((ch) => ch < " ")
+  ) {
+    throw new ExtensionError("invalid_configuration", "invalid owner tab purpose");
+  }
+  const lower = trimmed.toLowerCase();
+  if (PURPOSE_SECRET_MARKERS.some((marker) => lower.includes(marker))) {
+    throw new ExtensionError("invalid_configuration", "purpose must not contain secrets");
+  }
+  for (const token of lower.split(/[\s=:,;"']+/)) {
+    if (PURPOSE_SECRET_PREFIXES.some((prefix) => token.startsWith(prefix))) {
+      throw new ExtensionError("invalid_configuration", "purpose must not contain secret tokens");
+    }
+    if (token.length >= 32 && /^[a-z0-9]+$/.test(token)) {
+      throw new ExtensionError("invalid_configuration", "purpose must not contain opaque keys");
+    }
+  }
+  return trimmed;
+}
+
+/** Clamp requested lease TTL to `[1, MAX_OWNER_TAB_LEASE_TTL_SECS]`. */
+export function clampOwnerTabTtlSecs(ttlSecs: number | undefined): number {
+  const value = ttlSecs ?? DEFAULT_OWNER_TAB_LEASE_TTL_SECS;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ExtensionError("invalid_configuration", "lease_ttl_secs must be positive");
+  }
+  return Math.min(value, MAX_OWNER_TAB_LEASE_TTL_SECS);
 }
 
 const BLOCKED_METHODS = new Set([
@@ -256,6 +438,7 @@ export interface OwnerSettings {
   readonly acceptedConsent: number;
   readonly telemetryMode: TelemetryMode | undefined;
   readonly protectedDomains: readonly string[];
+  readonly allowTaskScopedOwnerTabs: boolean;
 }
 
 export interface ManagedSettings {
@@ -263,6 +446,7 @@ export interface ManagedSettings {
   readonly telemetryMode: TelemetryMode | undefined;
   readonly consented: boolean;
   readonly protectedDomains: readonly string[];
+  readonly allowTaskScopedOwnerTabs: boolean | undefined;
 }
 
 export interface EffectiveSettings {
@@ -274,6 +458,9 @@ export interface EffectiveSettings {
   readonly enabledLocked: boolean;
   readonly protectedDomains: readonly string[];
   readonly managedDomains: readonly string[];
+  /** Explicit gate for task-scoped existing owner-tab borrowing (default `false`). */
+  readonly allowTaskScopedOwnerTabs: boolean;
+  readonly ownerTabsLocked: boolean;
 }
 
 export function parseOwnerSettings(raw: unknown): OwnerSettings {
@@ -284,6 +471,7 @@ export function parseOwnerSettings(raw: unknown): OwnerSettings {
     acceptedConsent: typeof consent === "number" ? consent : 0,
     telemetryMode: isTelemetryMode(value.telemetryMode) ? value.telemetryMode : undefined,
     protectedDomains: stringList(value.protectedDomains),
+    allowTaskScopedOwnerTabs: value.allowTaskScopedOwnerTabs === true,
   };
 }
 
@@ -297,6 +485,8 @@ export function parseManagedSettings(raw: JsonObject): ManagedSettings {
       typeof revision === "number" &&
       revision >= CONSENT_REVISION,
     protectedDomains: stringList(raw.protectedDomains),
+    allowTaskScopedOwnerTabs:
+      typeof raw.allowTaskScopedOwnerTabs === "boolean" ? raw.allowTaskScopedOwnerTabs : undefined,
   };
 }
 
@@ -316,8 +506,9 @@ export function overlaySettings(
 ): EffectiveSettings {
   const managedDomains = normalizedDomains(managed.protectedDomains);
   const consented = managed.consented || owner.acceptedConsent >= CONSENT_REVISION;
+  const allowed = consented && owner.enabled && managed.enabled !== false;
   return {
-    allowed: consented && owner.enabled && managed.enabled !== false,
+    allowed,
     consented,
     telemetryMode:
       managed.telemetryMode ?? owner.telemetryMode ?? host?.telemetryMode ?? "standard",
@@ -329,6 +520,9 @@ export function overlaySettings(
       ...(host?.protectedDomains ?? []),
     ]),
     managedDomains,
+    allowTaskScopedOwnerTabs:
+      allowed && (managed.allowTaskScopedOwnerTabs ?? owner.allowTaskScopedOwnerTabs),
+    ownerTabsLocked: managed.allowTaskScopedOwnerTabs !== undefined,
   };
 }
 

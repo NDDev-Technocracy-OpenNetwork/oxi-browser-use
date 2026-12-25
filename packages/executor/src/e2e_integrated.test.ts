@@ -28,6 +28,18 @@ import {
 const NO_GROUP = -1;
 const APP_COLOR = [18, 160, 92] as const;
 
+function toOpenedSession(reply: JsonObject): OpenedSession {
+  if (!isObject(reply.cdp)) {
+    throw new Error(`owner tab attach failed: ${JSON.stringify(reply)}`);
+  }
+  return {
+    sessionId: String(reply.session_id),
+    digest: String(reply.recovery_digest),
+    socketPath: String(reply.cdp.socket_path),
+    token: String(reply.cdp.path).replace("/session/", ""),
+  };
+}
+
 function page(title: string, body: string): Response {
   const [r, g, b] = APP_COLOR;
   return new Response(
@@ -549,6 +561,232 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     },
     LAUNCH_TIMEOUT_MS + 30_000,
   );
+
+  test("borrows a matching owner tab with least-data scoping, never closes it, and records audit", async () => {
+    const widgetOrigin = fixtures.url.replace("127.0.0.1", "widget.example");
+    const protectedOrigin = fixtures.url.replace("127.0.0.1", "localhost");
+    const borrowedPage = await chrome.context.newPage();
+    try {
+      await borrowedPage.goto(`${widgetOrigin}/app`);
+      const borrowedTab = (await chrome.tabs()).find(({ url }) => url === `${widgetOrigin}/app`);
+      const borrowedTabId = borrowedTab?.id ?? 0;
+      expect(borrowedTabId).toBeGreaterThan(0);
+
+      const attach = (...extra: string[]): Promise<JsonObject> =>
+        stack.cli(
+          "session",
+          "attach-owner-tab",
+          "--cdp",
+          "--origin",
+          widgetOrigin,
+          "--url-prefix",
+          "/app",
+          "--purpose",
+          "Verify order button",
+          "--ttl",
+          "60",
+          ...extra,
+          ...stack.targetArgs(chrome),
+        );
+
+      // 1. Fails closed by default until the owner explicitly enables task-scoped owner tabs.
+      const disabled = await attach();
+      expect(isObject(disabled.error) && disabled.error.code).toBe("unauthorized_caller");
+
+      // 2. Enable in the real extension popup.
+      await chrome.withPopup(async (popup) => {
+        await popup.locator("#allow-owner-tabs").check();
+        await waitFor("owner tabs toggle checked", async () =>
+          (await popup.locator("#allow-owner-tabs").isChecked()) ? true : undefined,
+        );
+      });
+
+      // 3. Protected domains and restricted browser schemes fail closed.
+      for (const forbidden of [protectedOrigin, "chrome://settings"]) {
+        const refused = await stack.cli(
+          "session",
+          "attach-owner-tab",
+          "--origin",
+          forbidden,
+          "--purpose",
+          "Blocked check",
+          ...stack.targetArgs(chrome),
+        );
+        expect(isObject(refused.error) && refused.error.code).toBe("protected_domain");
+      }
+
+      // 4. Least-data matching: zero matches return target_not_found with zero unrelated-tab disclosure.
+      const missed = await stack.cli(
+        "session",
+        "attach-owner-tab",
+        "--origin",
+        "http://unmatched.example",
+        "--purpose",
+        "Check missing",
+        ...stack.targetArgs(chrome),
+      );
+      expect(isObject(missed.error) && missed.error.code).toBe("target_not_found");
+      const missedText = JSON.stringify(missed);
+      expect(missedText).not.toContain("127.0.0.1");
+      expect(missedText).not.toContain("widget.example");
+      expect(missedText).not.toContain("/owner");
+
+      const wrongPrefix = await stack.cli(
+        "session",
+        "attach-owner-tab",
+        "--origin",
+        widgetOrigin,
+        "--url-prefix",
+        "/other-path",
+        "--purpose",
+        "Check prefix",
+        ...stack.targetArgs(chrome),
+      );
+      expect(isObject(wrongPrefix.error) && wrongPrefix.error.code).toBe("target_not_found");
+
+      const assertOwnerBorrowedAlive = async (expectedUrl: string): Promise<void> => {
+        const live = (await chrome.tabs()).find(({ id }) => id === borrowedTabId);
+        expect(live).toEqual({ id: borrowedTabId, groupId: NO_GROUP, url: expectedUrl });
+        expect(await chrome.groups()).toEqual([]);
+      };
+
+      const waitNoSessions = (): Promise<true> =>
+        waitFor("borrowed session detached", async () => {
+          const { sessions } = await stack.cli("session", "list");
+          return Array.isArray(sessions) && sessions.length === 0 ? true : undefined;
+        });
+
+      // 5. Matching owner tab attaches without grouping, works with Playwright snapshot/click,
+      //    never exposes unrelated ownerTab, and page.close() detaches without closing the tab.
+      const lease1 = await attach();
+      expect(lease1.tab_id).toBe(borrowedTabId);
+      expect(lease1.allowed_origin).toBe(widgetOrigin);
+      await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
+
+      await chrome.withPopup(async (popup) => {
+        await popup.locator("#borrowed:not([hidden])").waitFor({ timeout: 10_000 });
+        const text = await popup.locator("#borrowed-list").innerText();
+        expect(text).toContain(widgetOrigin);
+        expect(text).toContain("Verify order button");
+      });
+
+      const exec1 = await stack.connect(toOpenedSession(lease1));
+      expect(exec1.browser.contexts().flatMap((c) => c.pages())).toHaveLength(1);
+      const agent = await exec1.ensurePage();
+      const { refs, fullText } = await captureAccessibilitySnapshot(agent, {
+        cdpSessions: exec1.cdpSessions,
+      });
+      expect(fullText).toContain("Save order");
+      expect(fullText).not.toContain("Private notes");
+      const byName = (name: string): string =>
+        [...refs.values()].find((entry) => entry.name.includes(name))?.ref ?? `no ${name}`;
+      await refToLocator(agent, byName("Customer"), refs).fill("Ada");
+      await refToLocator(agent, byName("Save order"), refs).click();
+      expect(await agent.locator("output").textContent()).toBe("Saved Ada");
+
+      // Fail-closed CDP & off-origin navigation remain enforced on borrowed owner tabs.
+      const cdp = await exec1.context.newCDPSession(agent);
+      await expect(cdp.send("Network.getAllCookies")).rejects.toThrow("blocked CDP operation");
+      await expect(cdp.send("Storage.getCookies")).rejects.toThrow("blocked CDP operation");
+      await expect(agent.goto(`${fixtures.url}/owner`)).rejects.toThrow();
+
+      // Closing via Playwright strictly detaches chrome.debugger ONLY and NEVER closes the tab.
+      await agent.close();
+      await waitNoSessions();
+      await exec1.close();
+      await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
+
+      // 6. Navigating away from allowed_origin detaches immediately without closing or redirecting.
+      const lease2 = await attach();
+      const exec2 = await stack.connect(toOpenedSession(lease2));
+      expect(await (await exec2.ensurePage()).title()).toBe("Agent app");
+      await borrowedPage.goto(`${fixtures.url}/owner`);
+      await waitNoSessions();
+      await exec2.close();
+      await assertOwnerBorrowedAlive(`${fixtures.url}/owner`);
+      await borrowedPage.goto(`${widgetOrigin}/app`);
+
+      // 7. Executor crash (SIGKILL) strictly detaches without closing the owner tab.
+      const lease3 = await attach();
+      const opened3 = toOpenedSession(lease3);
+      const artifacts = join(stack.root, "artifacts");
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "index.ts"),
+          "--cdp-socket",
+          opened3.socketPath,
+          "--session-token",
+          opened3.token,
+          "--artifacts-dir",
+          artifacts,
+        ],
+        {
+          env: buildMinimalExecutorEnv(artifacts),
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "inherit",
+        },
+      );
+      child.stdin.write(`${JSON.stringify({ id: "1", code: "return page.title()" })}\n`);
+      child.stdin.flush();
+      let output = "";
+      for await (const chunk of child.stdout) {
+        output += new TextDecoder().decode(chunk);
+        if (output.includes('"id":"1"')) {
+          break;
+        }
+      }
+      expect(output).toContain('"output":"Agent app"');
+      child.kill("SIGKILL");
+      await child.exited;
+      await waitNoSessions();
+      await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
+
+      // 8. Revoke strictly detaches without closing the owner tab.
+      await attach();
+      const revoked = await stack.cli("revoke", ...stack.targetArgs(chrome));
+      expect(revoked.drained_sessions).toBe(1);
+      await waitNoSessions();
+      await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
+
+      // 9. Popup one-click Detach button detaches without closing the owner tab.
+      await attach();
+      await chrome.withPopup(async (popup) => {
+        const detachBtn = popup.locator("#borrowed-list button").first();
+        await detachBtn.waitFor({ timeout: 10_000 });
+        await detachBtn.click();
+        await popup.locator("#borrowed").waitFor({ state: "hidden", timeout: 10_000 });
+      });
+      await waitNoSessions();
+      await assertOwnerBorrowedAlive(`${widgetOrigin}/app`);
+
+      // 10. Metadata-only audit trail is readable via CLI and omits page content/cookies/paths.
+      const audit = await stack.cli("session", "audit", ...stack.targetArgs(chrome));
+      const entries = objects(audit.entries);
+      expect(entries.length).toBeGreaterThanOrEqual(5);
+      for (const entry of entries.slice(0, 5)) {
+        expect(entry.origin).toBe(widgetOrigin);
+        expect(entry.purpose).toBe("Verify order button");
+        expect(typeof entry.granted_at).toBe("number");
+        expect(typeof entry.detached_at).toBe("number");
+      }
+      const auditText = JSON.stringify(audit);
+      expect(auditText).not.toContain("Private notes");
+      expect(auditText).not.toContain("visited=yes");
+      expect(auditText).not.toContain("/owner");
+    } finally {
+      await chrome
+        .withPopup(async (popup) => {
+          const toggle = popup.locator("#allow-owner-tabs");
+          if (await toggle.isChecked()) {
+            await toggle.uncheck();
+          }
+        })
+        .catch(() => undefined);
+      await borrowedPage.close().catch(() => undefined);
+    }
+  }, 90_000);
 
   test("cleans up an idle session", async () => {
     stack.writeConfig(3_000);

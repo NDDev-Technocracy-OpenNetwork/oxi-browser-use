@@ -34,6 +34,26 @@
         <input id="enabled" type="checkbox" />
       </label>
 
+      <label class="row">
+        <span data-i18n="allowOwnerTabsLabel">__MSG_allowOwnerTabsLabel__</span>
+        <input id="allow-owner-tabs" type="checkbox" />
+      </label>
+
+      <section id="borrowed" aria-labelledby="borrowed-title" hidden>
+        <div class="row">
+          <h2 id="borrowed-title" data-i18n="borrowedTabsTitle">__MSG_borrowedTabsTitle__</h2>
+          <button id="detach-all-borrowed" class="danger" type="button" data-i18n="detachAllBorrowed">
+            __MSG_detachAllBorrowed__
+          </button>
+        </div>
+        <ul id="borrowed-list"></ul>
+      </section>
+
+      <section id="audit" aria-labelledby="audit-title" hidden>
+        <h2 id="audit-title" data-i18n="ownerTabAuditTitle">__MSG_ownerTabAuditTitle__</h2>
+        <ul id="audit-list"></ul>
+      </section>
+
       <label id="share-choice" class="row" hidden>
         <span data-i18n="shareWith">__MSG_shareWith__</span>
         <select id="share-session"></select>

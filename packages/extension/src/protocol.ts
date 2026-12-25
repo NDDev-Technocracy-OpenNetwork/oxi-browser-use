@@ -1,7 +1,7 @@
 // Native Messaging envelope shared with crates/oxi-browser-use/src/wire.rs. Chrome frames the
 // messages; host messages above 500 KiB arrive as base64 `part` slices.
 
-import type { TelemetryMode } from "./contract.generated.ts";
+import type { OwnerTabAuditEntry, TelemetryMode } from "./contract.generated.ts";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -86,7 +86,49 @@ export type ExtensionMessage =
     }
   | { type: "update_status"; state: "pending" | "ready"; version: string }
   | { type: "settings_update"; telemetry_mode: TelemetryMode }
-  | { type: "pong"; ts_ms: number };
+  | { type: "pong"; ts_ms: number }
+  | {
+      type: "owner_tab_attached";
+      lease_id: string;
+      session_id: string;
+      tab?: TabInfo;
+      allowed_origin?: string;
+      granted_at_unix_ms?: number;
+      expires_at_unix_ms?: number;
+      error?: WireError;
+    }
+  | {
+      type: "owner_tab_detached";
+      lease_id: string;
+      session_id: string;
+      tab_id: number;
+      tab_preserved?: boolean;
+      reason?: string;
+      error?: WireError;
+    }
+  | {
+      type: "owner_tab_audit_result";
+      request_id: string;
+      entries: OwnerTabAuditEntry[];
+    };
+
+export interface OwnerTabAttachRequest {
+  readonly leaseId: string;
+  readonly proof: OwnershipProof;
+  readonly taskId: string;
+  readonly agentId: string;
+  readonly allowedOrigin: string;
+  readonly urlPrefix: string | undefined;
+  readonly tabId: number | undefined;
+  readonly purpose: string;
+  readonly leaseTtlSecs: number;
+}
+
+export interface OwnerTabDetachRequest {
+  readonly leaseId: string;
+  readonly proof: OwnershipProof;
+  readonly reason: string;
+}
 
 export interface HostPolicy {
   enabled: boolean;
@@ -133,7 +175,10 @@ export type HostMessage =
   | { type: "reclaim_verify"; proof: OwnershipProof }
   | { type: "cdp_command"; command: CdpCommand }
   | { type: "handoff_request"; sessionId: string; tabId: number; message: string }
-  | { type: "ping"; tsMs: number };
+  | { type: "ping"; tsMs: number }
+  | { type: "owner_tab_attach"; request: OwnerTabAttachRequest }
+  | { type: "owner_tab_detach"; request: OwnerTabDetachRequest }
+  | { type: "owner_tab_audit_query"; requestId: string; limit: number | undefined };
 
 /** Failure with a stable code that is safe to report to the host. */
 export class ExtensionError extends Error {
@@ -271,6 +316,58 @@ export function parseHostMessage(raw: unknown): HostMessage | undefined {
       };
     case "ping":
       return { type: "ping", tsMs: integer(raw, "ts_ms") };
+    case "owner_tab_attach": {
+      const urlPrefix = raw.url_prefix;
+      if (urlPrefix !== undefined && urlPrefix !== null && typeof urlPrefix !== "string") {
+        throw malformed("url_prefix");
+      }
+      const tabId = raw.tab_id;
+      if (
+        tabId !== undefined &&
+        tabId !== null &&
+        (typeof tabId !== "number" || !Number.isSafeInteger(tabId) || tabId <= 0)
+      ) {
+        throw malformed("tab_id");
+      }
+      return {
+        type: "owner_tab_attach",
+        request: {
+          leaseId: text(raw, "lease_id"),
+          proof: proof(raw),
+          taskId: text(raw, "task_id"),
+          agentId: text(raw, "agent_id"),
+          allowedOrigin: text(raw, "allowed_origin"),
+          urlPrefix: typeof urlPrefix === "string" ? urlPrefix : undefined,
+          tabId: typeof tabId === "number" ? tabId : undefined,
+          purpose: text(raw, "purpose"),
+          leaseTtlSecs: integer(raw, "lease_ttl_secs"),
+        },
+      };
+    }
+    case "owner_tab_detach":
+      return {
+        type: "owner_tab_detach",
+        request: {
+          leaseId: text(raw, "lease_id"),
+          proof: proof(raw),
+          reason: typeof raw.reason === "string" && raw.reason !== "" ? raw.reason : "normal",
+        },
+      };
+    case "owner_tab_audit_query": {
+      const limit = raw.limit;
+      if (
+        limit !== undefined &&
+        limit !== null &&
+        (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
+      ) {
+        throw malformed("limit");
+      }
+      return {
+        type: "owner_tab_audit_query",
+        requestId: text(raw, "request_id"),
+        limit: typeof limit === "number" ? limit : undefined,
+      };
+    }
     default:
       return undefined;
   }

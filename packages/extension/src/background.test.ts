@@ -131,7 +131,7 @@ describe("connection", () => {
       type: "hello",
       protocol_version: 1,
       extension_version: "0.1.0",
-      capabilities: ["cdp", "tab_groups", "handoff"],
+      capabilities: ["cdp", "tab_groups", "handoff", "owner_tabs"],
     });
     const { opened } = await openSession(chrome);
     expect(opened.error?.code).toBe("browser_unavailable");
@@ -916,4 +916,203 @@ test("describes the browser brand and measures large results", () => {
   expect(browserChannel([])).toBe("chromium");
   expect(exceedsFrame({ a: ["12345", { b: "67890" }] }, 9)).toBe(true);
   expect(exceedsFrame({ a: ["12345", { b: "67890" }] }, 10)).toBe(false);
+});
+
+async function attachOwnerTab(
+  chrome: FakeChrome,
+  overrides: Partial<JsonObject> = {},
+): Promise<{
+  proof: { session_id: string; generation: string; reclaim_digest: string };
+  reply: JsonObject;
+}> {
+  const id = String(overrides.session_id ?? "owner-s1");
+  const generation = `gen-${id}`;
+  const proof = { session_id: id, generation, reclaim_digest: await sha256Hex(generation) };
+  await host(chrome, {
+    type: "owner_tab_attach",
+    lease_id: `lease-${id}`,
+    ...proof,
+    task_id: "task-18",
+    agent_id: "agent-18",
+    allowed_origin: "https://app.example",
+    purpose: "Inspect order page",
+    lease_ttl_secs: 60,
+    ...overrides,
+  });
+  const reply = chrome.port.ofType("owner_tab_attached").at(-1) ?? {};
+  return { proof, reply };
+}
+
+describe("task-scoped owner-borrowed tabs", () => {
+  test("fails closed until enabled, matches least-data locally, and never discloses other tabs", async () => {
+    const { chrome } = await start();
+    const privateTab = chrome.openUserTab("https://private.example/notes");
+    const appTab = chrome.openUserTab("https://app.example/orders/42");
+
+    // Disabled by default in unmanaged local mode.
+    const denied = await attachOwnerTab(chrome, { session_id: "denied-1" });
+    expect((denied.reply.error as WireError | undefined)?.code).toBe("unauthorized_caller");
+
+    // Owner enables task-scoped owner tabs in popup.
+    const enabled = await popup(chrome, "popup.allowOwnerTabs", true);
+    expect(enabled.state.allowTaskScopedOwnerTabs).toBe(true);
+
+    // Zero match returns target_not_found without leaking privateTab or appTab.
+    const miss = await attachOwnerTab(chrome, {
+      session_id: "miss-1",
+      allowed_origin: "https://other.example",
+    });
+    expect((miss.reply.error as WireError | undefined)?.code).toBe("target_not_found");
+    expect(JSON.stringify(miss.reply)).not.toContain("private.example");
+    expect(JSON.stringify(miss.reply)).not.toContain("app.example");
+
+    // Protected origin fails closed with protected_domain.
+    const prot = await attachOwnerTab(chrome, {
+      session_id: "prot-1",
+      allowed_origin: "https://bank.example",
+    });
+    expect((prot.reply.error as WireError | undefined)?.code).toBe("protected_domain");
+
+    // Matching origin attaches ONLY appTab, never groups it, and allows scoped CDP.
+    const ok = await attachOwnerTab(chrome, { session_id: "ok-1", url_prefix: "/orders" });
+    expect(ok.reply.error).toBeUndefined();
+    expect((ok.reply.tab as TabInfo | undefined)?.tab_id).toBe(appTab);
+    expect(chrome.groups.size).toBe(0);
+    expect(chrome.tabs.get(appTab)?.groupId).toBe(-1);
+
+    // CDP works on borrowed tab, but Target.createTarget and off-origin Page.navigate are blocked.
+    expect(
+      (await cdp(chrome, { session_id: "ok-1", tab_id: appTab, method: "Runtime.evaluate" })).error,
+    ).toBeUndefined();
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "ok-1",
+          tab_id: null,
+          method: "Target.createTarget",
+          params: { url: "https://app.example/" },
+        })
+      ).error?.code,
+    ).toBe("cookie_policy_blocked");
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "ok-1",
+          tab_id: appTab,
+          method: "Page.navigate",
+          params: { url: "https://other.example/" },
+        })
+      ).error?.code,
+    ).toBe("unauthorized_caller");
+    // Unrelated privateTab remains unreachable.
+    expect(
+      (await cdp(chrome, { session_id: "ok-1", tab_id: privateTab, method: "Runtime.evaluate" }))
+        .error?.code,
+    ).toBe("unauthorized_caller");
+
+    // Popup exposes borrowed tab metadata and audit log (zero full paths/secrets).
+    const state = (await popup(chrome, "popup.state")).state;
+    expect(state.borrowedTabs).toHaveLength(1);
+    expect(state.borrowedTabs[0]).toMatchObject({
+      leaseId: "lease-ok-1",
+      origin: "https://app.example",
+      purpose: "Inspect order page",
+    });
+
+    // Target.closeTarget strictly detaches debugger ONLY and NEVER calls chrome.tabs.remove.
+    chrome.log.length = 0;
+    const closeCmd = await cdp(chrome, {
+      session_id: "ok-1",
+      tab_id: appTab,
+      method: "Target.closeTarget",
+    });
+    expect(closeCmd.error).toBeUndefined();
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.log).toContain(`detach:${appTab}`);
+    expect(chrome.log.filter((entry) => entry.startsWith("remove:"))).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([privateTab, appTab]);
+
+    // Audit query returns metadata-only record marked detached.
+    await host(chrome, { type: "owner_tab_audit_query", request_id: "req-audit-1", limit: 5 });
+    const auditReply = chrome.port.ofType("owner_tab_audit_result").at(-1);
+    expect(auditReply?.request_id).toBe("req-audit-1");
+    expect(auditReply?.entries).toMatchObject([
+      {
+        lease_id: "lease-ok-1",
+        task_id: "task-18",
+        agent_id: "agent-18",
+        origin: "https://app.example",
+        purpose: "Inspect order page",
+        reason: "close_requested",
+      },
+    ]);
+    expect(JSON.stringify(auditReply)).not.toContain("/orders/42");
+  });
+
+  test("detaches immediately without closing or redirecting on origin drift, protected domain, popup detach, or kill switch", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/dashboard");
+
+    // 1. Navigating away from allowed_origin detaches immediately without redirecting/closing tab.
+    await attachOwnerTab(chrome, { session_id: "drift-1" });
+    await cdp(chrome, { session_id: "drift-1", tab_id: appTab, method: "Page.enable" });
+    chrome.log.length = 0;
+    chrome.events.beforeNavigate.emit({
+      tabId: appTab,
+      frameId: 0,
+      url: "https://other.example/landing",
+    });
+    await settle();
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.log).toEqual([`detach:${appTab}`]);
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+    expect(chrome.port.ofType("owner_tab_detached").at(-1)).toMatchObject({
+      lease_id: "lease-drift-1",
+      tab_preserved: true,
+      reason: "origin_changed",
+    });
+
+    // 2. Navigating onto a protected domain detaches immediately without redirecting/closing tab.
+    await attachOwnerTab(chrome, { session_id: "prot-nav-1" });
+    await cdp(chrome, { session_id: "prot-nav-1", tab_id: appTab, method: "Page.enable" });
+    chrome.log.length = 0;
+    chrome.events.beforeNavigate.emit({
+      tabId: appTab,
+      frameId: 0,
+      url: "https://bank.example/vault",
+    });
+    await settle();
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.log).toEqual([`detach:${appTab}`]);
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+    expect(chrome.port.ofType("owner_tab_detached").at(-1)).toMatchObject({
+      lease_id: "lease-prot-nav-1",
+      tab_preserved: true,
+      reason: "protected_domain",
+    });
+
+    // 3. Per-tab popup Detach strictly detaches debugger only.
+    await attachOwnerTab(chrome, { session_id: "pop-1" });
+    await cdp(chrome, { session_id: "pop-1", tab_id: appTab, method: "Page.enable" });
+    const afterDetach = await popup(chrome, "popup.detachBorrowed", "lease-pop-1");
+    expect(afterDetach.state.borrowedTabs).toEqual([]);
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+
+    // 4. session_close on a borrowed session also strictly detaches only.
+    const { proof } = await attachOwnerTab(chrome, { session_id: "close-1" });
+    await cdp(chrome, { session_id: "close-1", tab_id: appTab, method: "Page.enable" });
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+
+    // 5. Global Kill Switch detaches all borrowed tabs immediately without closing them.
+    await attachOwnerTab(chrome, { session_id: "kill-1" });
+    await cdp(chrome, { session_id: "kill-1", tab_id: appTab, method: "Page.enable" });
+    const killed = await popup(chrome, "popup.enabled", false);
+    expect(killed.state.borrowedTabs).toEqual([]);
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+  });
 });

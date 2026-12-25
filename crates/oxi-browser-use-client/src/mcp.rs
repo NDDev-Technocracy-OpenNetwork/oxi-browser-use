@@ -1,7 +1,9 @@
 //! Optional opt-in JSON-RPC 2.0 stdio MCP server exposing compact browser-control
 //! tools over any [`OxiBrowserUse`] client or router with zero open TCP ports.
 
-use oxi_browser_use_contract::{Refusal, TargetRef, TaskIdentity};
+use oxi_browser_use_contract::{
+    DEFAULT_OWNER_TAB_LEASE_TTL_SECS, OwnerTabRequest, Refusal, TargetRef, TaskIdentity,
+};
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, write_json_line,
 };
@@ -31,6 +33,15 @@ pub const TOOL_SESSION_CLOSE: &str = "session_close";
 
 /// Tool name immediately revoking active agent sessions on a target.
 pub const TOOL_REVOKE: &str = "revoke";
+
+/// Tool name borrowing an existing owner tab matching a narrow origin selector (detach-only).
+pub const TOOL_OWNER_TAB_ATTACH: &str = "owner_tab_attach";
+
+/// Tool name detaching `chrome.debugger` from a borrowed owner tab without closing it.
+pub const TOOL_OWNER_TAB_DETACH: &str = "owner_tab_detach";
+
+/// Tool name querying bounded metadata-only owner-tab audit entries.
+pub const TOOL_OWNER_TAB_AUDIT: &str = "owner_tab_audit";
 
 const JSONRPC_VERSION: &str = "2.0";
 const ERR_PARSE: i64 = -32700;
@@ -112,6 +123,52 @@ struct SessionCloseArgs {
 struct RevokeArgs {
     target: TargetRef,
     reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerTabAttachArgs {
+    target: TargetRef,
+    #[serde(default)]
+    caller: Option<TaskIdentity>,
+    allowed_origin: String,
+    #[serde(default)]
+    url_prefix: Option<String>,
+    #[serde(default)]
+    tab_id: Option<i64>,
+    purpose: String,
+    #[serde(default = "default_mcp_lease_ttl_secs")]
+    lease_ttl_secs: u32,
+}
+
+const fn default_mcp_lease_ttl_secs() -> u32 {
+    DEFAULT_OWNER_TAB_LEASE_TTL_SECS
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerTabDetachArgs {
+    target: TargetRef,
+    #[serde(default)]
+    caller: Option<TaskIdentity>,
+    lease_id: String,
+    recovery_digest: String,
+    #[serde(default = "default_mcp_detach_reason")]
+    reason: String,
+}
+
+fn default_mcp_detach_reason() -> String {
+    "normal".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerTabAuditArgs {
+    target: TargetRef,
+    #[serde(default)]
+    caller: Option<TaskIdentity>,
+    #[serde(default)]
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -456,11 +513,139 @@ where
                 }
                 tool_outcome_response(id, self.client.revoke(parsed.target, parsed.reason).await)
             }
+            TOOL_OWNER_TAB_ATTACH => {
+                let parsed: OwnerTabAttachArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid owner_tab_attach arguments: {err}"),
+                        );
+                    }
+                };
+                let caller = match self.resolve_caller(&id, TOOL_OWNER_TAB_ATTACH, parsed.caller) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
+                };
+                let base_task_id = caller
+                    .task_id
+                    .split_once(':')
+                    .map_or(caller.task_id.as_str(), |(base, _)| base)
+                    .to_owned();
+                let request = OwnerTabRequest {
+                    target: parsed.target,
+                    task_id: base_task_id,
+                    agent_id: caller.agent_id.clone(),
+                    allowed_origin: parsed.allowed_origin,
+                    url_prefix: parsed.url_prefix,
+                    tab_id: parsed.tab_id,
+                    purpose: parsed.purpose,
+                    lease_ttl_secs: parsed.lease_ttl_secs,
+                };
+                tool_outcome_response(id, self.client.attach_owner_tab(request, caller).await)
+            }
+            TOOL_OWNER_TAB_DETACH => {
+                let parsed: OwnerTabDetachArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid owner_tab_detach arguments: {err}"),
+                        );
+                    }
+                };
+                if parsed.lease_id.is_empty() || parsed.recovery_digest.is_empty() {
+                    return jsonrpc_error(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "owner_tab_detach requires non-empty lease_id and recovery_digest",
+                    );
+                }
+                let caller = match self.resolve_caller(&id, TOOL_OWNER_TAB_DETACH, parsed.caller) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
+                };
+                tool_outcome_response(
+                    id,
+                    self.client
+                        .detach_owner_tab(
+                            parsed.target,
+                            caller,
+                            parsed.lease_id,
+                            parsed.recovery_digest,
+                            parsed.reason,
+                        )
+                        .await,
+                )
+            }
+            TOOL_OWNER_TAB_AUDIT => {
+                let parsed: OwnerTabAuditArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid owner_tab_audit arguments: {err}"),
+                        );
+                    }
+                };
+                let caller = match self.resolve_caller(&id, TOOL_OWNER_TAB_AUDIT, parsed.caller) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
+                };
+                tool_outcome_response(
+                    id,
+                    self.client
+                        .owner_tab_audit(parsed.target, caller, parsed.limit)
+                        .await
+                        .map(|entries| json!({ "entries": entries })),
+                )
+            }
             unknown => jsonrpc_error(
                 id,
                 ERR_INVALID_PARAMS,
                 &format!("unknown MCP tool: {unknown}"),
             ),
+        }
+    }
+
+    fn resolve_caller(
+        &self,
+        id: &Value,
+        tool: &str,
+        requested: Option<TaskIdentity>,
+    ) -> Result<TaskIdentity, Value> {
+        if self.enforce_default_caller {
+            let Some(enforced) = self.default_caller.clone() else {
+                return Err(jsonrpc_error(
+                    id.clone(),
+                    ERR_INVALID_PARAMS,
+                    &format!("{tool} requires caller TaskIdentity"),
+                ));
+            };
+            if let Some(requested) = requested
+                && requested != enforced
+            {
+                return Err(tool_outcome_response::<OpenedSession>(
+                    id.clone(),
+                    Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                        reason: "mcp_caller_mismatch".to_owned(),
+                    })),
+                ));
+            }
+            Ok(enforced)
+        } else {
+            requested
+                .or_else(|| self.default_caller.clone())
+                .ok_or_else(|| {
+                    jsonrpc_error(
+                        id.clone(),
+                        ERR_INVALID_PARAMS,
+                        &format!("{tool} requires caller TaskIdentity"),
+                    )
+                })
         }
     }
 
@@ -539,6 +724,69 @@ where
                 }
             }));
         }
+        let owner_tab_attach_required = if self.default_caller.is_some() {
+            json!(["target", "allowed_origin", "purpose"])
+        } else {
+            json!(["target", "caller", "allowed_origin", "purpose"])
+        };
+        let owner_tab_detach_required = if self.default_caller.is_some() {
+            json!(["target", "lease_id", "recovery_digest"])
+        } else {
+            json!(["target", "caller", "lease_id", "recovery_digest"])
+        };
+        let owner_tab_audit_required = if self.default_caller.is_some() {
+            json!(["target"])
+        } else {
+            json!(["target", "caller"])
+        };
+        tools.push(json!({
+            "name": TOOL_OWNER_TAB_ATTACH,
+            "description": "Borrow a single existing owner tab matching a narrow origin/prefix selector (detach-only, never closed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": target_ref_schema(),
+                    "caller": task_identity_schema(),
+                    "allowed_origin": { "type": "string", "minLength": 1 },
+                    "url_prefix": { "type": "string", "minLength": 1 },
+                    "tab_id": { "type": "integer", "minimum": 1 },
+                    "purpose": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "lease_ttl_secs": { "type": "integer", "minimum": 1, "maximum": 900 }
+                },
+                "required": owner_tab_attach_required,
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": TOOL_OWNER_TAB_DETACH,
+            "description": "Detach chrome.debugger from a borrowed owner tab and end its lease without closing the tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": target_ref_schema(),
+                    "caller": task_identity_schema(),
+                    "lease_id": { "type": "string", "minLength": 1 },
+                    "recovery_digest": { "type": "string", "minLength": 1 },
+                    "reason": { "type": "string", "minLength": 1 }
+                },
+                "required": owner_tab_detach_required,
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": TOOL_OWNER_TAB_AUDIT,
+            "description": "Query bounded metadata-only audit entries for task-scoped owner-tab borrows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": target_ref_schema(),
+                    "caller": task_identity_schema(),
+                    "limit": { "type": "integer", "minimum": 1 }
+                },
+                "required": owner_tab_audit_required,
+                "additionalProperties": false
+            }
+        }));
         tools
     }
 }
@@ -705,9 +953,12 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientFuture, OpenedSession, RevokeReport, StatusResponse};
+    use crate::{
+        ClientFuture, OpenedSession, OwnerTabDetachedReport, RevokeReport, StatusResponse,
+    };
     use oxi_browser_use_contract::{
-        BrowserChannel, CleanupReport, PROTOCOL_VERSION, Refusal, TargetStatus,
+        BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabLease, PROTOCOL_VERSION,
+        Refusal, TargetStatus,
     };
 
     struct MockClient;
@@ -799,6 +1050,67 @@ mod tests {
                 })
             })
         }
+
+        fn attach_owner_tab<'a>(
+            &'a self,
+            request: OwnerTabRequest,
+            _caller: TaskIdentity,
+        ) -> ClientFuture<'a, Result<OwnerTabLease, ClientError>> {
+            Box::pin(async move {
+                Ok(OwnerTabLease {
+                    lease_id: "lease-1".to_owned(),
+                    session_id: "sess-owner-1".to_owned(),
+                    recovery_digest: "b".repeat(64),
+                    tab_id: 42,
+                    allowed_origin: request.allowed_origin,
+                    url_prefix: request.url_prefix,
+                    purpose: request.purpose,
+                    task_id: request.task_id,
+                    agent_id: request.agent_id,
+                    granted_at_unix_ms: 1_000,
+                    expires_at_unix_ms: 301_000,
+                })
+            })
+        }
+
+        fn detach_owner_tab<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            lease_id: String,
+            _recovery_digest: String,
+            reason: String,
+        ) -> ClientFuture<'a, Result<OwnerTabDetachedReport, ClientError>> {
+            Box::pin(async move {
+                Ok(OwnerTabDetachedReport {
+                    lease_id,
+                    session_id: "sess-owner-1".to_owned(),
+                    tab_id: 42,
+                    tab_preserved: true,
+                    reason,
+                })
+            })
+        }
+
+        fn owner_tab_audit<'a>(
+            &'a self,
+            _target: TargetRef,
+            _caller: TaskIdentity,
+            _limit: Option<u32>,
+        ) -> ClientFuture<'a, Result<Vec<OwnerTabAuditEntry>, ClientError>> {
+            Box::pin(async {
+                Ok(vec![OwnerTabAuditEntry {
+                    lease_id: "lease-1".to_owned(),
+                    task_id: "bound-task".to_owned(),
+                    agent_id: "bound-agent".to_owned(),
+                    origin: "https://app.example".to_owned(),
+                    purpose: "inspect".to_owned(),
+                    granted_at: 1_000,
+                    detached_at: Some(2_000),
+                    reason: "normal".to_owned(),
+                }])
+            })
+        }
     }
 
     #[tokio::test]
@@ -833,7 +1145,10 @@ mod tests {
                 "status",
                 "session_new",
                 "session_close",
-                "revoke"
+                "revoke",
+                "owner_tab_attach",
+                "owner_tab_detach",
+                "owner_tab_audit"
             ]
         );
     }
@@ -893,5 +1208,41 @@ mod tests {
             .await
             .expect("valid response");
         assert_eq!(valid_call["result"]["isError"], false);
+
+        let attach_call = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owner_tab_attach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"allowed_origin":"https://app.example","purpose":"inspect"}}}"#,
+            )
+            .await
+            .expect("attach response");
+        assert_eq!(attach_call["result"]["isError"], false);
+        assert_eq!(
+            attach_call["result"]["structuredContent"]["lease_id"],
+            "lease-1"
+        );
+
+        let detach_call = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owner_tab_detach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"lease_id":"lease-1","recovery_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}"#,
+            )
+            .await
+            .expect("detach response");
+        assert_eq!(detach_call["result"]["isError"], false);
+        assert_eq!(
+            detach_call["result"]["structuredContent"]["tab_preserved"],
+            true
+        );
+
+        let audit_call = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"owner_tab_audit","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"}}}}"#,
+            )
+            .await
+            .expect("audit response");
+        assert_eq!(audit_call["result"]["isError"], false);
+        assert_eq!(
+            audit_call["result"]["structuredContent"]["entries"][0]["origin"],
+            "https://app.example"
+        );
     }
 }

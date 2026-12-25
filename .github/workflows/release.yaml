@@ -107,7 +107,8 @@ jobs:
             pkg_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
             release_tag="v${pkg_version}-dryrun"
           fi
-          stage_name="oxi-browser-use-${release_tag}-${TARGET}"
+          safe_tag="${release_tag//\//-}"
+          stage_name="oxi-browser-use-${safe_tag}-${TARGET}"
           stage_root="$(mktemp -d "${RUNNER_TEMP}/stage.XXXXXX")"
           trap 'rm -rf "$stage_root"' EXIT
           mkdir -p "${stage_root}/${stage_name}" release-binaries

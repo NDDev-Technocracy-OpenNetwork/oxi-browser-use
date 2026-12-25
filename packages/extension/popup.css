@@ -115,9 +115,12 @@ button.primary {
   font-weight: 600;
 }
 
-#share[data-shared="true"] {
+#share[data-shared="true"],
+button.danger {
+  border-color: transparent;
   background: var(--danger);
   color: light-dark(#ffffff, #601410);
+  font-weight: 600;
 }
 
 button:disabled {
@@ -130,9 +133,38 @@ button:disabled {
   outline-offset: 2px;
 }
 
-#enabled {
+#enabled,
+#allow-owner-tabs {
   width: 20px;
   height: 20px;
+}
+
+#borrowed-list,
+#audit-list {
+  max-height: 110px;
+  overflow-y: auto;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+
+#borrowed-list li,
+#audit-list li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.borrowed-meta,
+.audit-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
 }
 
 #share-session {
@@ -162,6 +194,8 @@ button:disabled {
 #share-choice[hidden],
 #consent[hidden],
 #controls[hidden],
-#review[hidden] {
+#review[hidden],
+#borrowed[hidden],
+#audit[hidden] {
   display: none;
 }

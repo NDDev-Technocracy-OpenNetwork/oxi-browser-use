@@ -20,7 +20,8 @@ use oxi_browser_use::route::{Route, answer_stdio, load_fleet, serve_router};
 use oxi_browser_use::wire::{HandoffKind, HostReply, HostRequest};
 use oxi_browser_use_client::mcp::McpServer;
 use oxi_browser_use_contract::{
-    BrowserChannel, PROTOCOL_VERSION, Reply, Request, TargetRef, TaskIdentity,
+    BrowserChannel, DEFAULT_OWNER_TAB_LEASE_TTL_SECS, OwnerTabRequest, PROTOCOL_VERSION, Reply,
+    Request, TargetRef, TaskIdentity,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -224,6 +225,69 @@ enum SessionCommand {
     Reclaim {
         #[command(flatten)]
         proof: ProofArgs,
+    },
+    /// Borrow an existing owner tab matching a narrow origin selector (detach-only, never closed).
+    AttachOwnerTab {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Exact allowed web origin (`scheme://host[:port]`).
+        #[arg(long)]
+        origin: String,
+        /// Bounded non-secret purpose (<= 120 chars).
+        #[arg(long)]
+        purpose: String,
+        /// Optional URL path or prefix constraint within `--origin`.
+        #[arg(long)]
+        url_prefix: Option<String>,
+        /// Optional specific browser tab identifier within `--origin`.
+        #[arg(long)]
+        tab_id: Option<i64>,
+        /// Lease TTL in seconds (default 300, capped at 900).
+        #[arg(long, default_value_t = DEFAULT_OWNER_TAB_LEASE_TTL_SECS)]
+        ttl: u32,
+        /// Agent identifier.
+        #[arg(long, default_value = "cli")]
+        agent_id: String,
+        /// Task identifier.
+        #[arg(long, default_value = "manual")]
+        task_id: String,
+        /// Also print the secret CDP endpoint (local daemon only).
+        #[arg(long)]
+        cdp: bool,
+    },
+    /// Detach `chrome.debugger` from a borrowed owner tab without closing the tab.
+    #[command(visible_alias = "detach")]
+    DetachOwnerTab {
+        /// Lease or session identifier printed by `session attach-owner-tab`.
+        lease_id: String,
+        /// Recovery digest printed by `session attach-owner-tab`.
+        #[arg(long)]
+        digest: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Agent identifier.
+        #[arg(long, default_value = "cli")]
+        agent_id: String,
+        /// Task identifier.
+        #[arg(long, default_value = "manual")]
+        task_id: String,
+        /// Non-secret reason for detaching.
+        #[arg(long, default_value = "normal")]
+        reason: String,
+    },
+    /// Read bounded metadata-only owner-tab access audit entries for a target.
+    Audit {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Agent identifier.
+        #[arg(long, default_value = "cli")]
+        agent_id: String,
+        /// Task identifier.
+        #[arg(long, default_value = "manual")]
+        task_id: String,
+        /// Maximum number of recent entries to display.
+        #[arg(long)]
+        limit: Option<u32>,
     },
 }
 
@@ -617,6 +681,137 @@ async fn run_session(
                 json,
                 describe_closed,
             )
+        }
+        SessionCommand::AttachOwnerTab {
+            target,
+            origin,
+            purpose,
+            url_prefix,
+            tab_id,
+            ttl,
+            agent_id,
+            task_id,
+            cdp,
+        } => {
+            let route = args.open(paths, target.device.as_deref())?;
+            let cdp = cdp.then(|| route.socket()).transpose()?;
+            let caller = TaskIdentity {
+                caller_device: caller_device(paths, &route)?,
+                agent_id: agent_id.clone(),
+                task_id: task_id.clone(),
+                scoped_ci_task: false,
+            };
+            let base_task_id = task_id
+                .split_once(':')
+                .map_or(task_id.as_str(), |(base, _)| base)
+                .to_owned();
+            let req = Request::AttachOwnerTab {
+                request: OwnerTabRequest {
+                    target: target.into_target(&route),
+                    task_id: base_task_id,
+                    agent_id,
+                    allowed_origin: origin,
+                    url_prefix,
+                    tab_id,
+                    purpose,
+                    lease_ttl_secs: ttl,
+                },
+                caller,
+            };
+            let Reply::OwnerTabAttached(lease) = route.request(req).await? else {
+                return Err(HostError::Invalid(UNEXPECTED_REPLY.into()));
+            };
+            let mut out = serde_json::to_value(&lease)?;
+            if let Some(socket) = cdp {
+                let endpoint = HostRequest::CdpEndpoint {
+                    session_id: lease.session_id,
+                    recovery_digest: lease.recovery_digest,
+                };
+                if let HostReply::CdpEndpoint { socket_path, path } =
+                    host_request(socket, &endpoint, CONTROL_TIMEOUT).await?
+                {
+                    out["cdp"] = json!({"socket_path": socket_path, "path": path});
+                }
+            }
+            print_json(&out)
+        }
+        SessionCommand::DetachOwnerTab {
+            lease_id,
+            digest,
+            target,
+            agent_id,
+            task_id,
+            reason,
+        } => {
+            let route = args.open(paths, target.device.as_deref())?;
+            let req = Request::DetachOwnerTab {
+                target: target.into_target(&route),
+                caller: TaskIdentity {
+                    caller_device: caller_device(paths, &route)?,
+                    agent_id,
+                    task_id,
+                    scoped_ci_task: false,
+                },
+                lease_id,
+                recovery_digest: digest,
+                reason,
+            };
+            show(&route.request(req).await?, json, |reply| match reply {
+                Reply::OwnerTabDetached {
+                    lease_id,
+                    tab_id,
+                    tab_preserved,
+                    reason,
+                    ..
+                } => format!(
+                    "detached owner tab {tab_id} (lease {lease_id}, preserved={tab_preserved}, reason={reason})"
+                ),
+                _ => UNEXPECTED_REPLY.to_owned(),
+            })
+        }
+        SessionCommand::Audit {
+            target,
+            agent_id,
+            task_id,
+            limit,
+        } => {
+            let route = args.open(paths, target.device.as_deref())?;
+            let req = Request::OwnerTabAudit {
+                target: target.into_target(&route),
+                caller: TaskIdentity {
+                    caller_device: caller_device(paths, &route)?,
+                    agent_id,
+                    task_id,
+                    scoped_ci_task: false,
+                },
+                limit,
+            };
+            show(&route.request(req).await?, json, |reply| match reply {
+                Reply::OwnerTabAudit { entries } if entries.is_empty() => {
+                    "no owner-tab audit entries".to_owned()
+                }
+                Reply::OwnerTabAudit { entries } => entries
+                    .iter()
+                    .map(|entry| {
+                        let status = if entry.detached_at.is_some() {
+                            format!("detached({})", entry.reason)
+                        } else {
+                            "active".to_owned()
+                        };
+                        format!(
+                            "{}  {}  {}/{}  {}  {}",
+                            entry.lease_id,
+                            entry.origin,
+                            entry.task_id,
+                            entry.agent_id,
+                            status,
+                            entry.purpose
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => UNEXPECTED_REPLY.to_owned(),
+            })
         }
     }
 }

@@ -113,4 +113,80 @@ describe("parseHostMessage", () => {
       command: { tabId: null, params: {} },
     });
   });
+
+  test("parses owner-tab attach, detach, and audit query host messages", () => {
+    const attach = parseHostMessage({
+      type: "owner_tab_attach",
+      lease_id: "lease-1",
+      session_id: "s1",
+      generation: "g",
+      reclaim_digest: "d",
+      task_id: "t1",
+      agent_id: "a1",
+      allowed_origin: "https://app.example",
+      url_prefix: "/orders",
+      tab_id: 7,
+      purpose: "Inspect order",
+      lease_ttl_secs: 300,
+    });
+    expect(attach).toEqual({
+      type: "owner_tab_attach",
+      request: {
+        leaseId: "lease-1",
+        proof: { sessionId: "s1", generation: "g", reclaimDigest: "d" },
+        taskId: "t1",
+        agentId: "a1",
+        allowedOrigin: "https://app.example",
+        urlPrefix: "/orders",
+        tabId: 7,
+        purpose: "Inspect order",
+        leaseTtlSecs: 300,
+      },
+    });
+    expect(() =>
+      parseHostMessage({
+        type: "owner_tab_attach",
+        lease_id: "lease-1",
+        session_id: "s1",
+        generation: "g",
+        reclaim_digest: "d",
+        task_id: "t1",
+        agent_id: "a1",
+        allowed_origin: "https://app.example",
+        tab_id: 0,
+        purpose: "Inspect",
+        lease_ttl_secs: 60,
+      }),
+    ).toThrow("tab_id");
+
+    expect(
+      parseHostMessage({
+        type: "owner_tab_detach",
+        lease_id: "lease-1",
+        session_id: "s1",
+        generation: "g",
+        reclaim_digest: "d",
+        reason: "normal",
+      }),
+    ).toEqual({
+      type: "owner_tab_detach",
+      request: {
+        leaseId: "lease-1",
+        proof: { sessionId: "s1", generation: "g", reclaimDigest: "d" },
+        reason: "normal",
+      },
+    });
+
+    expect(
+      parseHostMessage({
+        type: "owner_tab_audit_query",
+        request_id: "req-1",
+        limit: 10,
+      }),
+    ).toEqual({
+      type: "owner_tab_audit_query",
+      requestId: "req-1",
+      limit: 10,
+    });
+  });
 });

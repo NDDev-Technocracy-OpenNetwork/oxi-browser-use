@@ -17,6 +17,18 @@ pub const MAX_SESSIONS_PER_PROFILE: usize = 8;
 /// Maximum agent-owned tabs permitted per session.
 pub const MAX_TABS_PER_SESSION: usize = 32;
 
+/// Maximum length in Unicode scalar values for an [`OwnerTabRequest::purpose`] string.
+pub const MAX_OWNER_TAB_PURPOSE_CHARS: usize = 120;
+
+/// Default lease TTL in seconds for task-scoped owner-tab access.
+pub const DEFAULT_OWNER_TAB_LEASE_TTL_SECS: u32 = 300;
+
+/// Maximum lease TTL in seconds for task-scoped owner-tab access.
+pub const MAX_OWNER_TAB_LEASE_TTL_SECS: u32 = 900;
+
+/// Maximum number of metadata-only owner-tab audit entries retained locally per profile.
+pub const MAX_OWNER_TAB_AUDIT_ENTRIES: usize = 256;
+
 /// Native messaging host identifier registered with Chromium browsers.
 pub const NATIVE_HOST_NAME: &str = "ai.nddev.oxi.browser_use";
 
@@ -216,6 +228,160 @@ pub enum Refusal {
         /// Configured timeout in milliseconds.
         timeout_ms: u32,
     },
+    /// No authorized owner tab matched the narrow selector (zero disclosure of other tabs).
+    #[error("target not found: {reason}")]
+    TargetNotFound {
+        /// Safe machine-readable reason without disclosing unrelated tabs.
+        reason: String,
+    },
+}
+
+const fn default_owner_tab_lease_ttl_secs() -> u32 {
+    DEFAULT_OWNER_TAB_LEASE_TTL_SECS
+}
+
+fn default_detach_reason() -> String {
+    "normal".to_owned()
+}
+
+/// Narrow, least-data request to borrow an existing owner-owned browser tab (`owner_borrowed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerTabRequest {
+    /// Explicit destination device, browser, and profile.
+    pub target: TargetRef,
+    /// Explicit task identifier authorizing the borrow.
+    pub task_id: String,
+    /// Agent or harness identifier (opaque, non-secret).
+    pub agent_id: String,
+    /// Exact allowed web origin (`scheme://host[:port]`) to match.
+    pub allowed_origin: String,
+    /// Optional URL path or origin-scoped URL prefix constraint within `allowed_origin`.
+    #[serde(default)]
+    pub url_prefix: Option<String>,
+    /// Optional specific browser tab identifier to match within `allowed_origin`.
+    #[serde(default)]
+    pub tab_id: Option<i64>,
+    /// Bounded non-secret human-readable purpose (at most 120 characters).
+    pub purpose: String,
+    /// Requested lease duration in seconds (default 300, capped at 900).
+    #[serde(default = "default_owner_tab_lease_ttl_secs")]
+    pub lease_ttl_secs: u32,
+}
+
+impl OwnerTabRequest {
+    /// Return the effective bounded lease TTL in seconds (capped at [`MAX_OWNER_TAB_LEASE_TTL_SECS`]).
+    #[must_use]
+    pub fn effective_lease_ttl_secs(&self) -> u32 {
+        self.lease_ttl_secs.clamp(1, MAX_OWNER_TAB_LEASE_TTL_SECS)
+    }
+
+    /// Validate structural, non-secret, and restricted-scheme constraints fail-closed.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        if self.task_id.is_empty()
+            || self.task_id.len() > 128
+            || self.task_id.contains(':')
+            || self
+                .task_id
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "owner tab task_id must be 1..=128 non-whitespace chars without ':'"
+                    .to_owned(),
+            });
+        }
+        if self.agent_id.is_empty()
+            || self.agent_id.len() > 128
+            || self
+                .agent_id
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "owner tab agent_id must be 1..=128 non-whitespace chars".to_owned(),
+            });
+        }
+        validate_owner_tab_purpose(&self.purpose)?;
+        if self.lease_ttl_secs == 0 {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "owner tab lease_ttl_secs must be positive".to_owned(),
+            });
+        }
+        if let Some(tab_id) = self.tab_id
+            && tab_id <= 0
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "owner tab tab_id must be positive".to_owned(),
+            });
+        }
+        validate_origin_scheme(&self.allowed_origin)?;
+        if let Some(prefix) = &self.url_prefix {
+            if prefix.is_empty() || prefix.len() > 512 || prefix.chars().any(char::is_control) {
+                return Err(Refusal::InvalidConfiguration {
+                    detail: "owner tab url_prefix must be 1..=512 non-control bytes".to_owned(),
+                });
+            }
+            if is_restricted_scheme(prefix) {
+                return Err(Refusal::ProtectedDomain);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Active task-scoped lease over a single borrowed owner tab (`owner_borrowed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerTabLease {
+    /// Unique lease identifier.
+    pub lease_id: String,
+    /// Session identifier usable with session CDP/detach flows.
+    pub session_id: String,
+    /// SHA-256 hex digest proving lease ownership (never raw secret).
+    pub recovery_digest: String,
+    /// Matched browser tab identifier (`owner_borrowed`, never closed).
+    pub tab_id: i64,
+    /// Canonical allowed web origin enforced for the lifetime of this lease.
+    pub allowed_origin: String,
+    /// Optional URL prefix enforced on match.
+    #[serde(default)]
+    pub url_prefix: Option<String>,
+    /// Bounded non-secret purpose recorded in audit metadata and shown in extension UI.
+    pub purpose: String,
+    /// Authorized task identifier.
+    pub task_id: String,
+    /// Authorized agent identifier.
+    pub agent_id: String,
+    /// Unix timestamp in milliseconds when access was granted.
+    pub granted_at_unix_ms: u64,
+    /// Unix timestamp in milliseconds when the lease automatically detaches.
+    pub expires_at_unix_ms: u64,
+}
+
+/// Bounded metadata-only audit entry for a task-scoped owner-tab borrow.
+///
+/// Structurally omits page titles, full URLs/queries, DOM payloads, cookies, and secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerTabAuditEntry {
+    /// Unique lease identifier.
+    pub lease_id: String,
+    /// Authorized task identifier.
+    pub task_id: String,
+    /// Authorized agent identifier.
+    pub agent_id: String,
+    /// Canonical web origin (`scheme://host[:port]`) of the borrowed tab.
+    pub origin: String,
+    /// Bounded non-secret purpose string (at most 120 characters).
+    pub purpose: String,
+    /// Unix timestamp in milliseconds when access was granted.
+    pub granted_at: u64,
+    /// Unix timestamp in milliseconds when `chrome.debugger` was detached, or `null` if active.
+    #[serde(default)]
+    pub detached_at: Option<u64>,
+    /// Safe machine-readable status or detach reason.
+    pub reason: String,
 }
 
 /// Control request sent over `AF_UNIX` or SSH-tunneled router channels.
@@ -256,6 +422,37 @@ pub enum Request {
         target: TargetRef,
         /// Human-readable audit reason (non-secret).
         reason: String,
+    },
+    /// Borrow an existing owner tab matching a narrow origin/prefix selector (detach-only).
+    AttachOwnerTab {
+        /// Narrow owner-tab match selector and bounded lease parameters.
+        request: OwnerTabRequest,
+        /// Caller task authorization identity.
+        caller: TaskIdentity,
+    },
+    /// Detach `chrome.debugger` from a borrowed owner tab without closing the tab.
+    DetachOwnerTab {
+        /// Target where the borrowed lease lives.
+        target: TargetRef,
+        /// Caller task authorization identity.
+        caller: TaskIdentity,
+        /// Lease or session identifier to detach.
+        lease_id: String,
+        /// SHA-256 digest proving lease ownership.
+        recovery_digest: String,
+        /// Non-secret reason for detaching.
+        #[serde(default = "default_detach_reason")]
+        reason: String,
+    },
+    /// Query bounded metadata-only owner-tab audit entries for a target.
+    OwnerTabAudit {
+        /// Target device, browser, and profile to inspect.
+        target: TargetRef,
+        /// Caller task authorization identity.
+        caller: TaskIdentity,
+        /// Optional maximum number of recent entries to return.
+        #[serde(default)]
+        limit: Option<u32>,
     },
 }
 
@@ -338,8 +535,149 @@ pub enum Reply {
         /// Number of drained sessions.
         drained_sessions: usize,
     },
+    /// Confirmed task-scoped lease over a single existing owner tab (`owner_borrowed`).
+    OwnerTabAttached(OwnerTabLease),
+    /// Confirmed detach-only release of a borrowed owner tab (never closed).
+    OwnerTabDetached {
+        /// Lease identifier that was detached.
+        lease_id: String,
+        /// Session identifier that ended.
+        session_id: String,
+        /// Borrowed tab identifier whose debugger was detached.
+        tab_id: i64,
+        /// Whether the owner's tab remained open.
+        tab_preserved: bool,
+        /// Safe detach reason recorded in the audit trail.
+        reason: String,
+    },
+    /// Bounded metadata-only audit log of owner-tab borrows.
+    OwnerTabAudit {
+        /// Metadata-only audit entries, newest first.
+        entries: Vec<OwnerTabAuditEntry>,
+    },
     /// Fail-closed refusal.
     Refused(Refusal),
+}
+
+const RESTRICTED_ORIGIN_SCHEMES: [&str; 14] = [
+    "chrome-extension:",
+    "chrome:",
+    "chrome-search:",
+    "chrome-untrusted:",
+    "devtools:",
+    "edge:",
+    "brave:",
+    "view-source:",
+    "javascript:",
+    "file:",
+    "data:",
+    "about:",
+    "blob:",
+    "filesystem:",
+];
+
+const PURPOSE_SECRET_PREFIXES: [&str; 11] = [
+    "sk-",
+    "sk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xox",
+    "eyj",
+];
+
+const PURPOSE_SECRET_MARKERS: [&str; 8] = [
+    "bearer ",
+    "authorization:",
+    "password=",
+    "password:",
+    "cookie=",
+    "cookie:",
+    "-----begin ",
+    "api_key=",
+];
+
+fn compact_lowercase(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| *ch > ' ')
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_restricted_scheme(raw: &str) -> bool {
+    let compact = compact_lowercase(raw);
+    RESTRICTED_ORIGIN_SCHEMES
+        .iter()
+        .any(|scheme| compact.starts_with(scheme))
+}
+
+fn validate_origin_scheme(raw_origin: &str) -> Result<(), Refusal> {
+    if raw_origin.trim().is_empty() || raw_origin.chars().any(char::is_control) {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "allowed_origin must be a non-empty http(s) origin".to_owned(),
+        });
+    }
+    if is_restricted_scheme(raw_origin) {
+        return Err(Refusal::ProtectedDomain);
+    }
+    let trimmed = raw_origin.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        if lower.contains(':') {
+            return Err(Refusal::ProtectedDomain);
+        }
+        return Err(Refusal::InvalidConfiguration {
+            detail: "allowed_origin must specify http:// or https://".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate that an owner-tab purpose string is non-empty, bounded to 120 characters,
+/// free of control characters, and contains no obvious secret material.
+pub fn validate_owner_tab_purpose(purpose: &str) -> Result<(), Refusal> {
+    let trimmed = purpose.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_OWNER_TAB_PURPOSE_CHARS
+        || purpose.chars().any(char::is_control)
+    {
+        return Err(Refusal::InvalidConfiguration {
+            detail: format!(
+                "owner tab purpose must be 1..={MAX_OWNER_TAB_PURPOSE_CHARS} non-control characters"
+            ),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if PURPOSE_SECRET_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return Err(Refusal::InvalidConfiguration {
+            detail: "owner tab purpose must not contain credentials or secrets".to_owned(),
+        });
+    }
+    for token in lower.split(|ch: char| {
+        ch.is_ascii_whitespace() || matches!(ch, '=' | ':' | ',' | ';' | '"' | '\'')
+    }) {
+        if PURPOSE_SECRET_PREFIXES
+            .iter()
+            .any(|prefix| token.starts_with(prefix))
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "owner tab purpose must not contain secret tokens".to_owned(),
+            });
+        }
+        if token.len() >= 32 && token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "owner tab purpose must not contain opaque keys or digests".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Compute the deterministic lowercase hex SHA-256 recovery digest for a session generation token.
@@ -406,5 +744,84 @@ mod tests {
         let encoded = serde_json::to_string(&req).expect("serialize request");
         let decoded: Request = serde_json::from_str(&encoded).expect("deserialize request");
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn owner_tab_request_defaults_bounds_and_roundtrip() {
+        let raw = r#"{
+            "target": {"device": "workstation-1", "browser": "chrome-beta", "profile": "Default"},
+            "task_id": "task-42",
+            "agent_id": "browser-agent",
+            "allowed_origin": "https://app.example",
+            "purpose": "Verify checkout state"
+        }"#;
+        let parsed: OwnerTabRequest = serde_json::from_str(raw).expect("parse owner tab request");
+        assert_eq!(parsed.lease_ttl_secs, DEFAULT_OWNER_TAB_LEASE_TTL_SECS);
+        assert_eq!(parsed.url_prefix, None);
+        assert_eq!(parsed.tab_id, None);
+        assert!(parsed.validate().is_ok());
+
+        let capped = OwnerTabRequest {
+            lease_ttl_secs: 3600,
+            ..parsed.clone()
+        };
+        assert_eq!(
+            capped.effective_lease_ttl_secs(),
+            MAX_OWNER_TAB_LEASE_TTL_SECS
+        );
+
+        let zero_ttl = OwnerTabRequest {
+            lease_ttl_secs: 0,
+            ..parsed.clone()
+        };
+        assert!(matches!(
+            zero_ttl.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        for scheme in [
+            "chrome://settings",
+            "chrome-extension://abcdef/popup.html",
+            "devtools://devtools",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+        ] {
+            let bad = OwnerTabRequest {
+                allowed_origin: scheme.to_owned(),
+                ..parsed.clone()
+            };
+            assert_eq!(bad.validate(), Err(Refusal::ProtectedDomain), "{scheme}");
+        }
+
+        let too_long = OwnerTabRequest {
+            purpose: "a".repeat(MAX_OWNER_TAB_PURPOSE_CHARS + 1),
+            ..parsed.clone()
+        };
+        assert!(matches!(
+            too_long.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        let secret_purpose = OwnerTabRequest {
+            purpose: "check with Authorization: synthetic".to_owned(),
+            ..parsed.clone()
+        };
+        assert!(matches!(
+            secret_purpose.validate(),
+            Err(Refusal::InvalidConfiguration { .. })
+        ));
+
+        let attach_req = Request::AttachOwnerTab {
+            request: parsed,
+            caller: TaskIdentity {
+                caller_device: "hub".to_owned(),
+                agent_id: "browser-agent".to_owned(),
+                task_id: "task-42".to_owned(),
+                scoped_ci_task: false,
+            },
+        };
+        let encoded = serde_json::to_string(&attach_req).expect("serialize attach");
+        let decoded: Request = serde_json::from_str(&encoded).expect("deserialize attach");
+        assert_eq!(decoded, attach_req);
     }
 }

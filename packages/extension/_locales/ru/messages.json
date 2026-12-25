@@ -124,5 +124,29 @@
   },
   "handoffDone": {
     "message": "Готово"
+  },
+  "allowOwnerTabsLabel": {
+    "message": "Разрешить задачам временный доступ к открытым вкладкам"
+  },
+  "borrowedTabsTitle": {
+    "message": "Задействованные вкладки владельца"
+  },
+  "detachTab": {
+    "message": "Отключить"
+  },
+  "detachAllBorrowed": {
+    "message": "Отключить все"
+  },
+  "borrowedTabTitle": {
+    "message": "У агента есть временный доступ к этой вкладке. Она не будет закрыта автоматически."
+  },
+  "ownerTabAuditTitle": {
+    "message": "Журнал доступа к вкладкам"
+  },
+  "auditActive": {
+    "message": "Активно"
+  },
+  "auditDetached": {
+    "message": "Отключено ($1)"
   }
 }
