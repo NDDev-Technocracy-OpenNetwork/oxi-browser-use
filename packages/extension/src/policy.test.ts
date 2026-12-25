@@ -49,19 +49,37 @@ describe("URL checks", () => {
 test("treats hosts that may share a process as one site", () => {
   for (const [first, second] of [
     ["bank.example", "bank.example"],
+    ["a.example.com", "b.example.com"],
     ["app.corp.example", "login.corp.example"],
     ["a.shop.co.uk", "shop.co.uk"],
+    ["a.app.ne.jp", "b.app.ne.jp"],
+    ["a.com.ca", "b.com.ca"],
+    ["a.com.de", "b.com.de"],
+    ["a.com.fr", "b.com.fr"],
+    ["A.COM.CA.", "b.com.ca"],
+    ["a.github.io", "b.github.io"],
+    ["a.pages.dev", "b.pages.dev"],
+    ["a.eu.org", "b.eu.org"],
     ["localhost", "localhost"],
     ["127.0.0.1", "127.0.0.1"],
+    ["[::1]", "[::1]"],
   ] as const) {
     expect(isSameSite(first, second)).toBe(true);
   }
   for (const [first, second] of [
     ["bank.example", "shop.example"],
     ["shop.co.uk", "bank.co.uk"],
+    ["a.co.uk", "b.co.uk"],
+    ["a.ne.jp", "b.ne.jp"],
+    ["a.or.jp", "b.or.jp"],
+    ["a.com.kz", "b.com.kz"],
+    ["a.com.au", "b.com.au"],
     ["127.0.0.1", "10.0.0.1"],
+    ["[::1]", "[::2]"],
     ["localhost", "127.0.0.1"],
     ["", ""],
+    [".", "."],
+    [" ", " "],
   ] as const) {
     expect(isSameSite(first, second)).toBe(false);
   }
@@ -202,6 +220,65 @@ describe("checkCdpAllowed", () => {
       }
       for (const change of changes({ domain: "bank.example" }, "https://bank.example/")) {
         expect(change).toThrow("protected");
+      }
+    });
+
+    test("blocks verified ccTLD and shared public suffixes while allowing real parents", () => {
+      for (const [page, domain] of [
+        ["https://x.ne.jp/", "ne.jp"],
+        ["https://x.ne.jp/", ".ne.jp"],
+        ["https://x.ne.jp./", "ne.jp."],
+        ["https://x.or.jp/", "or.jp"],
+        ["https://x.or.jp/", ".or.jp"],
+        ["https://x.go.jp/", "go.jp"],
+        ["https://x.ed.jp/", "ed.jp"],
+        ["https://x.gr.jp/", "gr.jp"],
+        ["https://x.lg.jp/", "lg.jp"],
+        ["https://x.com.kz/", "com.kz"],
+        ["https://x.org.kz/", "org.kz"],
+        ["https://x.eu.org/", "eu.org"],
+        ["https://x.github.io/", "github.io"],
+        ["https://x.github.io/", ".github.io"],
+        ["https://x.gitlab.io/", "gitlab.io"],
+        ["https://x.pages.dev/", "pages.dev"],
+        ["https://x.pages.dev/", ".pages.dev"],
+        ["https://x.workers.dev/", "workers.dev"],
+        ["https://x.vercel.app/", "vercel.app"],
+        ["https://x.netlify.app/", "netlify.app"],
+        ["https://x.herokuapp.com/", "herokuapp.com"],
+        ["https://x.appspot.com/", "appspot.com"],
+        ["https://x.cloudfront.net/", "cloudfront.net"],
+        ["https://x.amazonaws.com/", "amazonaws.com"],
+        ["https://bucket.s3.amazonaws.com/", "s3.amazonaws.com"],
+        ["https://bucket.s3.amazonaws.com/", ".s3.amazonaws.com"],
+        ["https://bucket.s3.amazonaws.com/", "amazonaws.com"],
+        ["https://x.azurewebsites.net/", "azurewebsites.net"],
+        ["https://x.web.app/", "web.app"],
+        ["https://x.firebaseapp.com/", "firebaseapp.com"],
+        ["https://x.fly.dev/", "fly.dev"],
+        ["https://x.onrender.com/", "onrender.com"],
+        ["https://x.blogspot.com/", "blogspot.com"],
+        ["https://x.wordpress.com/", "wordpress.com"],
+        ["https://app.uk./", "uk."],
+      ] as const) {
+        for (const change of changes({ domain }, page)) {
+          expect(change).toThrow("blocked CDP operation");
+        }
+      }
+      for (const [page, domain] of [
+        ["https://app.example.com/", "example.com"],
+        ["https://app.example.com/", ".example.com"],
+        ["https://app.com.ca/", "com.ca"],
+        ["https://app.com.ca/", ".com.ca"],
+        ["https://app.com.fr/", "com.fr"],
+        ["https://sub.app.ne.jp/", "app.ne.jp"],
+        ["https://sub.app.github.io/", "app.github.io"],
+        ["https://bucket.s3.amazonaws.com/", "bucket.s3.amazonaws.com"],
+        ["https://sub.bucket.s3.amazonaws.com/", "bucket.s3.amazonaws.com"],
+      ] as const) {
+        for (const change of changes({ domain }, page)) {
+          expect(change).not.toThrow();
+        }
       }
     });
 

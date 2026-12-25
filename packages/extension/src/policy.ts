@@ -311,18 +311,221 @@ function namedLocations(params: JsonObject): { urls: string[]; domains: string[]
   return { urls: stringList(urls), domains: stringList(domains) };
 }
 
-/** Second-level labels under which country registries sell names, as in `example.co.uk`. */
-const REGISTRY_LABELS = new Set(["ac", "co", "com", "edu", "gov", "mil", "net", "org"]);
+/**
+ * Verified ICANN ccTLD second-level registries where Chrome's site isolation separates sibling
+ * third-level domains (e.g. `a.co.uk` and `b.co.uk`) into distinct sites.
+ *
+ * Non-ICANN/private suffixes (such as `github.io` or `eu.org`) and unregistered pairs (such as
+ * `com.ca`, `com.de`, `com.fr`) are deliberately excluded so `isSameSite` fails closed whenever
+ * Chrome may render two hosts in one process. Kept strictly aligned with
+ * `VERIFIED_CCTLD_REGISTRIES` in `crates/oxi-browser-use/src/security.rs`.
+ */
+const VERIFIED_CCTLD_REGISTRIES = new Set([
+  "ac.cn",
+  "ac.id",
+  "ac.il",
+  "ac.in",
+  "ac.jp",
+  "ac.kr",
+  "ac.nz",
+  "ac.th",
+  "ac.uk",
+  "ac.za",
+  "ad.jp",
+  "asn.au",
+  "co.id",
+  "co.il",
+  "co.in",
+  "co.jp",
+  "co.kr",
+  "co.nz",
+  "co.th",
+  "co.uk",
+  "co.za",
+  "com.ar",
+  "com.au",
+  "com.br",
+  "com.cn",
+  "com.co",
+  "com.eg",
+  "com.hk",
+  "com.kz",
+  "com.mx",
+  "com.my",
+  "com.ng",
+  "com.pe",
+  "com.ph",
+  "com.pk",
+  "com.pl",
+  "com.sa",
+  "com.sg",
+  "com.tr",
+  "com.tw",
+  "com.ua",
+  "com.vn",
+  "ed.jp",
+  "edu.ar",
+  "edu.au",
+  "edu.br",
+  "edu.cn",
+  "edu.co",
+  "edu.eg",
+  "edu.hk",
+  "edu.in",
+  "edu.kz",
+  "edu.mx",
+  "edu.my",
+  "edu.ng",
+  "edu.pe",
+  "edu.ph",
+  "edu.pk",
+  "edu.pl",
+  "edu.sa",
+  "edu.sg",
+  "edu.tr",
+  "edu.tw",
+  "edu.ua",
+  "edu.vn",
+  "edu.za",
+  "go.id",
+  "go.jp",
+  "go.kr",
+  "go.th",
+  "gob.ar",
+  "gob.mx",
+  "gob.pe",
+  "gov.ar",
+  "gov.au",
+  "gov.br",
+  "gov.cn",
+  "gov.co",
+  "gov.eg",
+  "gov.hk",
+  "gov.il",
+  "gov.in",
+  "gov.kz",
+  "gov.my",
+  "gov.ng",
+  "gov.ph",
+  "gov.pk",
+  "gov.pl",
+  "gov.sa",
+  "gov.sg",
+  "gov.tr",
+  "gov.tw",
+  "gov.ua",
+  "gov.uk",
+  "gov.vn",
+  "gov.za",
+  "govt.nz",
+  "gr.jp",
+  "id.au",
+  "in.th",
+  "lg.jp",
+  "ltd.uk",
+  "me.uk",
+  "ne.jp",
+  "ne.kr",
+  "net.ar",
+  "net.au",
+  "net.br",
+  "net.cn",
+  "net.co",
+  "net.eg",
+  "net.hk",
+  "net.il",
+  "net.in",
+  "net.kz",
+  "net.mx",
+  "net.my",
+  "net.ng",
+  "net.nz",
+  "net.pe",
+  "net.ph",
+  "net.pk",
+  "net.pl",
+  "net.sa",
+  "net.sg",
+  "net.tr",
+  "net.tw",
+  "net.ua",
+  "net.uk",
+  "net.vn",
+  "net.za",
+  "nhs.uk",
+  "or.id",
+  "or.jp",
+  "or.kr",
+  "or.th",
+  "org.ar",
+  "org.au",
+  "org.br",
+  "org.cn",
+  "org.co",
+  "org.eg",
+  "org.hk",
+  "org.il",
+  "org.in",
+  "org.kz",
+  "org.mx",
+  "org.my",
+  "org.ng",
+  "org.nz",
+  "org.pe",
+  "org.ph",
+  "org.pk",
+  "org.pl",
+  "org.sa",
+  "org.sg",
+  "org.tr",
+  "org.tw",
+  "org.ua",
+  "org.uk",
+  "org.vn",
+  "org.za",
+  "plc.uk",
+  "police.uk",
+  "web.id",
+]);
+
+/**
+ * Shared hosting and private public suffixes refused as parent cookie domains in addition to
+ * `VERIFIED_CCTLD_REGISTRIES`. Never used by `siteOf` / `isSameSite`. Kept strictly aligned with
+ * `SHARED_PUBLIC_SUFFIXES` in `crates/oxi-browser-use/src/security.rs`.
+ */
+const SHARED_PUBLIC_SUFFIXES = new Set([
+  "amazonaws.com",
+  "appspot.com",
+  "azurewebsites.net",
+  "blogspot.com",
+  "cloudfront.net",
+  "eu.org",
+  "firebaseapp.com",
+  "fly.dev",
+  "github.io",
+  "gitlab.io",
+  "herokuapp.com",
+  "netlify.app",
+  "onrender.com",
+  "pages.dev",
+  "s3.amazonaws.com",
+  "vercel.app",
+  "web.app",
+  "wordpress.com",
+  "workers.dev",
+]);
 
 /**
  * Whether anyone can register names below `domain`. Chrome checks cookies against the complete
- * public suffix list; this recognizes the common shapes without shipping that list.
+ * public suffix list; this recognizes single-label TLDs, verified ccTLD registries, and common
+ * shared hosting suffixes without shipping the full list.
  */
 function isPublicSuffix(domain: string): boolean {
-  const labels = domain.split(".");
-  const [second = "", top = ""] = labels;
+  const normalized = domain.trim().toLowerCase().replace(/\.+$/, "");
   return (
-    labels.length < 2 || (labels.length === 2 && top.length === 2 && REGISTRY_LABELS.has(second))
+    !normalized.includes(".") ||
+    VERIFIED_CCTLD_REGISTRIES.has(normalized) ||
+    SHARED_PUBLIC_SUFFIXES.has(normalized)
   );
 }
 
@@ -330,23 +533,26 @@ function isIpAddress(host: string): boolean {
   return host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host);
 }
 
-/** Registrable domain, or a longer common part when the registry is unknown. */
+/** Registrable domain under verified ICANN registries, or the two-label suffix when unknown. */
 function siteOf(host: string): string {
   const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+  if (normalized === "" || isIpAddress(normalized)) {
+    return normalized;
+  }
   const labels = normalized.split(".");
-  const suffix = isPublicSuffix(labels.slice(-2).join(".")) ? 3 : 2;
-  return isIpAddress(normalized) ? normalized : labels.slice(-suffix).join(".");
+  const suffix = VERIFIED_CCTLD_REGISTRIES.has(labels.slice(-2).join(".")) ? 3 : 2;
+  return labels.slice(-suffix).join(".");
 }
 
 /**
  * Whether Chrome may render both hosts in one process. Site isolation separates only registrable
- * domains, so hosts that merely might share one count as the same site.
+ * domains under verified registries, so hosts that merely might share a site count as the same
+ * site.
  */
 export function isSameSite(first: string, second: string): boolean {
-  if (first === "" || second === "") {
-    return false;
-  }
-  return siteOf(first) === siteOf(second);
+  const left = siteOf(first);
+  const right = siteOf(second);
+  return left !== "" && right !== "" && left === right;
 }
 
 /** Host of a page that can have cookies, or an empty string. */
