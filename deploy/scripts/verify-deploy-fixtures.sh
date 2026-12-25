@@ -20,6 +20,10 @@
 # 9. Optional --allow-task-scoped-owner-tabs <true|false> emits schema-valid
 #    allowTaskScopedOwnerTabs only when explicitly passed, and Linux managed JSON
 #    rejects erroneous "policy" wrapper nesting.
+# 10. Repeatable --retire-extension-id <32-char-a-p> emits deduplicated
+#     ExtensionSettings "removed" entries alongside the active force_installed ID,
+#     leaves default output byte-for-byte unchanged when omitted, and fails closed
+#     on active-ID collision or malformed IDs.
 
 set -euo pipefail
 
@@ -34,6 +38,8 @@ NATIVE_HOST_TEMPLATE="${REPO_ROOT}/deploy/native-messaging/ai.nddev.oxi.browser_
 
 OFFICIAL_EXT_ID="ncglmljpkcjkpdcbhnhdajcbagigoble"
 DEV_EXT_ID_OVERRIDE="ponmlkjihgfedcbaponmlkjihgfedcba"
+RETIRE_EXT_ID_A="abcdefghijklmnopabcdefghijklmnop"
+RETIRE_EXT_ID_B="aabbccddeeffgghhiijjkkllmmnnoopp"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oxi-deploy-verify.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -90,8 +96,9 @@ validate_policy_json() {
   local policy_path="$1"
   local expected_id="${2:-}"
   local expected_owner_tabs="${3:-}"
+  local expected_retired="${4:-}"
   python3 -c 'import json, re, sys
-schema_path, policy_path, expected_id, expected_owner_tabs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+schema_path, policy_path, expected_id, expected_owner_tabs, expected_retired = sys.argv[1:6]
 with open(schema_path, "r", encoding="utf-8") as fh:
     schema = json.load(fh)
 with open(policy_path, "r", encoding="utf-8") as fh:
@@ -105,15 +112,36 @@ extensions = doc["3rdparty"].get("extensions")
 assert isinstance(extensions, dict) and len(extensions) > 0, "missing 3rdparty.extensions"
 
 schema_props = schema["properties"]
+force_installed_ids = []
+removed_ids = []
 for ext_id, ext_cfg in doc["ExtensionSettings"].items():
-    if expected_id:
-        assert ext_id == expected_id, f"unexpected extension id {ext_id}"
-        assert re.fullmatch(r"[a-p]{32}", ext_id), f"invalid extension id {ext_id}"
-    assert ext_cfg.get("installation_mode") == "force_installed", "installation_mode must be force_installed"
-    update_url = ext_cfg.get("update_url", "")
-    assert isinstance(update_url, str) and update_url.startswith("https://"), "update_url must be https://"
-    assert "@" not in update_url, "update_url must not embed credentials"
-    assert ext_id in extensions, f"{ext_id} missing from 3rdparty.extensions"
+    assert isinstance(ext_cfg, dict), f"ExtensionSettings.{ext_id} must be an object"
+    assert re.fullmatch(r"[a-p]{32}", ext_id), f"invalid extension id {ext_id}"
+    mode = ext_cfg.get("installation_mode")
+    if mode == "removed":
+        if expected_id:
+            assert ext_id != expected_id, f"retired extension id {ext_id} collides with active {expected_id}"
+        assert ext_id not in extensions, f"retired extension id {ext_id} must not appear in 3rdparty.extensions"
+        assert set(ext_cfg.keys()) == {"installation_mode"}, f"retired entry {ext_id} has unexpected keys: {sorted(ext_cfg.keys())}"
+        removed_ids.append(ext_id)
+    else:
+        assert mode == "force_installed", f"unexpected installation_mode {mode!r} for {ext_id}"
+        if expected_id:
+            assert ext_id == expected_id, f"unexpected extension id {ext_id}"
+        update_url = ext_cfg.get("update_url", "")
+        assert isinstance(update_url, str) and update_url.startswith("https://"), "update_url must be https://"
+        assert "@" not in update_url, "update_url must not embed credentials"
+        assert ext_id in extensions, f"{ext_id} missing from 3rdparty.extensions"
+        force_installed_ids.append(ext_id)
+
+assert len(force_installed_ids) > 0, "missing force_installed entry in ExtensionSettings"
+if expected_id:
+    assert force_installed_ids == [expected_id], f"expected active extension id {expected_id}, got {force_installed_ids}"
+if expected_retired == "none":
+    assert removed_ids == [], f"expected no retired extension ids, got {removed_ids}"
+elif expected_retired:
+    expected_retired_ids = expected_retired.split(",")
+    assert removed_ids == expected_retired_ids, f"expected retired extension ids {expected_retired_ids}, got {removed_ids}"
 
 for ext_id, pol in extensions.items():
     if expected_id:
@@ -149,7 +177,7 @@ for ext_id, pol in extensions.items():
             item_type = spec["items"]["type"]
             if item_type == "string":
                 assert all(isinstance(x, str) and len(x) > 0 for x in val), f"{key} items must be non-empty strings"
-' "$MANAGED_SCHEMA" "$policy_path" "$expected_id" "$expected_owner_tabs"
+' "$MANAGED_SCHEMA" "$policy_path" "$expected_id" "$expected_owner_tabs" "$expected_retired"
 }
 
 validate_native_manifest_json() {
@@ -188,7 +216,7 @@ assert re.fullmatch(r"[a-p]{32}", expected_id), f"invalid extension id {expected
 }
 
 printf '1. Validating static templates against managed_schema.json and official extension ID...\n'
-validate_policy_json "$LINUX_POLICY_TEMPLATE" "$OFFICIAL_EXT_ID" "absent"
+validate_policy_json "$LINUX_POLICY_TEMPLATE" "$OFFICIAL_EXT_ID" "absent" "none"
 validate_native_manifest_json "$NATIVE_HOST_TEMPLATE" "$OFFICIAL_EXT_ID"
 
 printf '2. Testing Linux --dry-run non-mutation and restrictive 0700 policy dir fixture...\n'
@@ -284,7 +312,8 @@ for pbase in \
   assert_mode "${pbase}/policies" "755"
   assert_mode "${pbase}/policies/managed" "755"
   assert_mode "${pbase}/policies/managed/oxi-browser-use.json" "644"
-  validate_policy_json "${pbase}/policies/managed/oxi-browser-use.json" "$OFFICIAL_EXT_ID" "absent"
+  validate_policy_json "${pbase}/policies/managed/oxi-browser-use.json" "$OFFICIAL_EXT_ID" "absent" "none"
+  assert_file_content "${pbase}/policies/managed/oxi-browser-use.json" "$(cat "$LINUX_POLICY_TEMPLATE")"
 done
 
 assert_mode "${LINUX_ROOT}/usr/local/bin/oxi-browser-use" "755"
@@ -538,6 +567,94 @@ printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "fo
 
 if validate_policy_json "$WRAPPED_POLICY" "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
   fail "accepted Linux managed policy wrapped in an erroneous policy object"
+fi
+
+printf '10. Testing repeatable --retire-extension-id emission, deduplication, and fail-closed guards...\n'
+RETIRE_ROOT="${WORK_DIR}/retire-root"
+RETIRE_HOME="${RETIRE_ROOT}/home/tester"
+RETIRE_POLICY="${RETIRE_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json"
+RETIRE_MANIFEST="${RETIRE_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json"
+RETIRE_ADMISSION="${RETIRE_HOME}/.config/oxi-browser-use/admission.json"
+
+mkdir -p \
+  "${RETIRE_HOME}/.config/google-chrome-beta/NativeMessagingHosts" \
+  "${RETIRE_ROOT}/etc/opt/chrome/policies/managed"
+printf '%s\n' "$OTHER_HOST_CONTENT" > "${RETIRE_HOME}/.config/google-chrome-beta/NativeMessagingHosts/other.vendor.host.json"
+printf '%s\n' "$OTHER_POLICY_CONTENT" > "${RETIRE_ROOT}/etc/opt/chrome/policies/managed/corp-baseline.json"
+
+"$INSTALL_SCRIPT" \
+  --root "$RETIRE_ROOT" \
+  --home "$RETIRE_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --install-policy \
+  --retire-extension-id "$RETIRE_EXT_ID_A" \
+  --retire-extension-id "$RETIRE_EXT_ID_B" >/dev/null
+
+assert_mode "$RETIRE_POLICY" "644"
+validate_policy_json "$RETIRE_POLICY" "$OFFICIAL_EXT_ID" "absent" "${RETIRE_EXT_ID_A},${RETIRE_EXT_ID_B}"
+validate_native_manifest_json "$RETIRE_MANIFEST" "$OFFICIAL_EXT_ID"
+validate_admission_json "$RETIRE_ADMISSION" "$OFFICIAL_EXT_ID"
+assert_file_content "${RETIRE_HOME}/.config/google-chrome-beta/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+assert_file_content "${RETIRE_ROOT}/etc/opt/chrome/policies/managed/corp-baseline.json" "$OTHER_POLICY_CONTENT"
+
+cp "$RETIRE_POLICY" "${WORK_DIR}/retire-expected.json"
+
+# Repeating an already-listed ID must deduplicate in stable order (byte-for-byte identical)
+"$INSTALL_SCRIPT" \
+  --root "$RETIRE_ROOT" \
+  --home "$RETIRE_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --install-policy \
+  --retire-extension-id "$RETIRE_EXT_ID_A" \
+  --retire-extension-id "$RETIRE_EXT_ID_B" \
+  --retire-extension-id "$RETIRE_EXT_ID_A" >/dev/null
+
+assert_files_identical "${WORK_DIR}/retire-expected.json" "$RETIRE_POLICY"
+
+# Fail-closed rejection: active extension ID collision and malformed IDs
+if "$INSTALL_SCRIPT" --dry-run --root "$RETIRE_ROOT" --install-policy --retire-extension-id "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
+  fail "accepted --retire-extension-id matching default official --extension-id"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$RETIRE_ROOT" --install-policy --retire-extension-id "$DEV_EXT_ID_OVERRIDE" --extension-id "$DEV_EXT_ID_OVERRIDE" >/dev/null 2>&1; then
+  fail "accepted --retire-extension-id matching custom --extension-id (before)"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$RETIRE_ROOT" --install-policy --extension-id "$DEV_EXT_ID_OVERRIDE" --retire-extension-id "$DEV_EXT_ID_OVERRIDE" >/dev/null 2>&1; then
+  fail "accepted --retire-extension-id matching custom --extension-id (after)"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$RETIRE_ROOT" --install-policy --retire-extension-id "invalid-id" >/dev/null 2>&1; then
+  fail "accepted malformed --retire-extension-id"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$RETIRE_ROOT" --install-policy --retire-extension-id "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" >/dev/null 2>&1; then
+  fail "accepted out-of-range --retire-extension-id"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$RETIRE_ROOT" --install-policy --retire-extension-id "" >/dev/null 2>&1; then
+  fail "accepted empty --retire-extension-id"
+fi
+
+# Validator fail-closed checks on malformed, 3rdparty-leaked, or active-colliding removed entries
+BAD_RETIRE_ID_POLICY="${WORK_DIR}/bad-retire-id.json"
+printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml"\n    },\n    "not-a-valid-extension-id": {\n      "installation_mode": "removed"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "enabled": true,\n        "telemetryMode": "standard",\n        "enterpriseConsent": true,\n        "consentRevision": 1,\n        "protectedDomains": []\n      }\n    }\n  }\n}\n' "$OFFICIAL_EXT_ID" "$OFFICIAL_EXT_ID" > "$BAD_RETIRE_ID_POLICY"
+
+if validate_policy_json "$BAD_RETIRE_ID_POLICY" "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
+  fail "accepted malformed retired extension ID in ExtensionSettings"
+fi
+
+RETIRED_IN_3RDPARTY_POLICY="${WORK_DIR}/retired-in-3rdparty.json"
+printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml"\n    },\n    "%s": {\n      "installation_mode": "removed"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "enabled": true,\n        "telemetryMode": "standard",\n        "enterpriseConsent": true,\n        "consentRevision": 1,\n        "protectedDomains": []\n      },\n      "%s": {\n        "enabled": false\n      }\n    }\n  }\n}\n' "$OFFICIAL_EXT_ID" "$RETIRE_EXT_ID_A" "$OFFICIAL_EXT_ID" "$RETIRE_EXT_ID_A" > "$RETIRED_IN_3RDPARTY_POLICY"
+
+if validate_policy_json "$RETIRED_IN_3RDPARTY_POLICY" "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
+  fail "accepted retired extension ID present in 3rdparty.extensions"
+fi
+
+ACTIVE_REMOVED_POLICY="${WORK_DIR}/active-removed.json"
+printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "removed"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "enabled": true,\n        "telemetryMode": "standard",\n        "enterpriseConsent": true,\n        "consentRevision": 1,\n        "protectedDomains": []\n      }\n    }\n  }\n}\n' "$OFFICIAL_EXT_ID" "$OFFICIAL_EXT_ID" > "$ACTIVE_REMOVED_POLICY"
+
+if validate_policy_json "$ACTIVE_REMOVED_POLICY" "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
+  fail "accepted active extension ID marked as removed"
 fi
 
 printf 'DEPLOY_FIXTURES_OK\n'
