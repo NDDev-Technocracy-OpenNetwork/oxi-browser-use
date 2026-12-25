@@ -30,15 +30,25 @@ third-party registry publishing until verified fleet rollout completes:
   `chrome-extension://ncglmljpkcjkpdcbhnhdajcbagigoble/`.
 - `scripts/install-host.sh` — Non-disruptive atomic installer for the host binary, Native Messaging
   manifest(s), per-user `admission.json`, and Linux managed policy JSON (`--dry-run`, `--root`,
-  `--channel`, optional `--extension-id` override). Preserves all unrelated manifests and policies
-  and never force-restarts Chrome.
+  `--channel`, optional `--extension-id` override, and repeatable `--retire-extension-id
+  <32-char-a-p>`). Preserves all unrelated manifests and policies and never force-restarts Chrome.
 - `scripts/rollback-host.sh` — One-command rollback restoring the previous host binary (`.previous`)
   and reverting only `oxi-browser-use`-owned manifests, `admission.json`, and Linux policy files
   (`--dry-run`, `--root`, `--rollback-policy`).
 - `scripts/verify-deploy-fixtures.sh` — Self-contained temp-directory validation suite checking
   JSON schema conformance against `packages/extension/managed_schema.json`, default official
-  extension ID install and `--extension-id` override/rollback, preservation of unrelated native
-  hosts and policies, and `0755`/`0644` permissions.
+  extension ID install and `--extension-id` override/rollback, `--retire-extension-id` policy
+  emission and fail-closed validation, preservation of unrelated native hosts and policies, and
+  `0755`/`0644` permissions.
+
+## Retiring Superseded Extension IDs
+
+Pass repeatable `--retire-extension-id <32-char-a-p>` flags to `scripts/install-host.sh
+--install-policy` to retire superseded Chromium extension IDs non-disruptively via Linux
+`ExtensionSettings` (`"installation_mode": "removed"`) without touching browser profile databases
+or restarting Chrome. Each ID is validated (`[a-p]{32}`), deduplicated in order, and rejected
+fail-closed if it matches the active `--extension-id`. When omitted, no `"removed"` entries are
+emitted.
 
 ## Native Messaging Manifest Paths
 

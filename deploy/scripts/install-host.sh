@@ -35,6 +35,7 @@ STATE_DIR=""
 
 CHANNELS=()
 PROTECTED_DOMAINS=()
+RETIRE_EXTENSION_IDS=()
 
 usage() {
   printf '%s\n' \
@@ -65,6 +66,9 @@ usage() {
     "  --protected-domain <domain>       Add protected domain to managed policy (repeatable)" \
     "  --allow-task-scoped-owner-tabs <true|false>" \
     "                                    Optional allowTaskScopedOwnerTabs policy flag (omitted by default)" \
+    "  --retire-extension-id <32-char-a-p>" \
+    "                                    Retire a superseded extension ID via Linux ExtensionSettings" \
+    "                                    (\"installation_mode\": \"removed\") (repeatable)" \
     "  --state-dir <dir>                 Directory for 1-command rollback backups" \
     "  -h, --help                        Show this help"
 }
@@ -108,9 +112,25 @@ validate_channel() {
 }
 
 validate_extension_id() {
-  if [[ ! "$1" =~ ^[a-p]{32}$ ]]; then
-    die "invalid --extension-id '$1': must be exactly 32 lowercase characters in range a-p"
+  local ext_id="$1"
+  local label="${2:---extension-id}"
+  if [[ ! "$ext_id" =~ ^[a-p]{32}$ ]]; then
+    die "invalid ${label} '${ext_id}': must be exactly 32 lowercase characters in range a-p"
   fi
+}
+
+add_retire_extension_id() {
+  local ext_id="$1"
+  local existing
+  validate_extension_id "$ext_id" "--retire-extension-id"
+  if [[ "${#RETIRE_EXTENSION_IDS[@]}" -gt 0 ]]; then
+    for existing in "${RETIRE_EXTENSION_IDS[@]}"; do
+      if [[ "$existing" == "$ext_id" ]]; then
+        return 0
+      fi
+    done
+  fi
+  RETIRE_EXTENSION_IDS+=("$ext_id")
 }
 
 validate_bool() {
@@ -320,9 +340,17 @@ render_admission_json() {
 render_linux_policy_json() {
   local ext_id="$1"
   local update_url="$2"
+  local retired_entries=""
+  local retired_id
   local domains_json=""
   local owner_tabs_entry=""
   local i
+  if [[ "${#RETIRE_EXTENSION_IDS[@]}" -gt 0 ]]; then
+    for retired_id in "${RETIRE_EXTENSION_IDS[@]}"; do
+      retired_entries="${retired_entries},"$'\n'"    \"${retired_id}\": {"$'\n'"      \"installation_mode\": \"removed\""$'\n'"    }"
+    done
+  fi
+
   if [[ "${#PROTECTED_DOMAINS[@]}" -eq 0 ]]; then
     domains_json="[]"
   else
@@ -341,8 +369,8 @@ render_linux_policy_json() {
     owner_tabs_entry=$',\n'"        \"allowTaskScopedOwnerTabs\": ${ALLOW_TASK_SCOPED_OWNER_TABS}"
   fi
 
-  printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "%s"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "enabled": %s,\n        "telemetryMode": "%s",\n        "enterpriseConsent": %s,\n        "consentRevision": %s,\n        "protectedDomains": %s%s\n      }\n    }\n  }\n}\n' \
-    "$ext_id" "$update_url" "$ext_id" "$POLICY_ENABLED" "$TELEMETRY_MODE" "$ENTERPRISE_CONSENT" "$CONSENT_REVISION" "$domains_json" "$owner_tabs_entry"
+  printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "%s"\n    }%s\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "enabled": %s,\n        "telemetryMode": "%s",\n        "enterpriseConsent": %s,\n        "consentRevision": %s,\n        "protectedDomains": %s%s\n      }\n    }\n  }\n}\n' \
+    "$ext_id" "$update_url" "$retired_entries" "$ext_id" "$POLICY_ENABLED" "$TELEMETRY_MODE" "$ENTERPRISE_CONSENT" "$CONSENT_REVISION" "$domains_json" "$owner_tabs_entry"
 }
 
 install_binary() {
@@ -473,6 +501,11 @@ while [[ $# -gt 0 ]]; do
       ALLOW_TASK_SCOPED_OWNER_TABS="$2"
       shift 2
       ;;
+    --retire-extension-id)
+      require_value "$@"
+      add_retire_extension_id "$2"
+      shift 2
+      ;;
     --state-dir)
       require_value "$@"
       STATE_DIR="${2%/}"
@@ -505,6 +538,13 @@ if [[ -z "$EXTENSION_ID" ]]; then
   EXTENSION_ID="$DEFAULT_EXTENSION_ID"
 fi
 validate_extension_id "$EXTENSION_ID"
+if [[ "${#RETIRE_EXTENSION_IDS[@]}" -gt 0 ]]; then
+  for retired_id in "${RETIRE_EXTENSION_IDS[@]}"; do
+    if [[ "$retired_id" == "$EXTENSION_ID" ]]; then
+      die "--retire-extension-id '${retired_id}' matches active --extension-id '${EXTENSION_ID}'; refusing to mark active extension as removed"
+    fi
+  done
+fi
 validate_https_url "$UPDATE_URL"
 
 if [[ "${#CHANNELS[@]}" -eq 0 ]]; then

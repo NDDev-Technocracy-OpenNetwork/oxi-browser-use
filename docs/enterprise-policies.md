@@ -64,6 +64,17 @@ Template: [deploy/policies/linux/oxi-browser-use.json.example](../deploy/policie
 }
 ```
 
+#### Retiring Superseded Extension IDs
+
+To retire superseded Chromium extension IDs non-disruptively on Linux without touching browser
+profile databases, removing unrelated extensions, or restarting Chrome, pass repeatable
+`--retire-extension-id <32-char-a-p>` flags to `deploy/scripts/install-host.sh --install-policy`.
+Each ID is validated (`[a-p]{32}`), deduplicated in stable order, and checked fail-closed so the
+active `--extension-id` can never be marked `"removed"`. Retired IDs are emitted strictly as
+`"<retired_id>": { "installation_mode": "removed" }` entries under `ExtensionSettings` alongside
+the active `force_installed` `oxi-browser-use` entry (never under `3rdparty.extensions`, Native
+Messaging manifests, or `admission.json`); omitting the flag emits zero `"removed"` entries.
+
 ### macOS: GoogleUpdater & Chrome Enterprise Core
 
 1. **Browser binary updates:** Official GoogleUpdater keeps Chrome Beta and Chrome Stable up to
