@@ -195,15 +195,15 @@ restore_or_remove_file() {
     mv -f "$tmp" "$target"
     rm -f "$bak"
     log "restored previous file: $target"
-  elif [[ -f "$target" || -f "$absent" ]]; then
+  elif [[ -f "$absent" ]]; then
     if [[ "$DRY_RUN" == "true" ]]; then
-      log "remove oxi-browser-use file $target (preserving unrelated files in $parent)"
+      log "remove freshly installed file $target (preserving unrelated files in $parent)"
       return 0
     fi
     rm -f "$target" "$absent"
-    log "removed oxi-browser-use file: $target"
+    log "removed freshly installed file: $target"
   else
-    log "nothing to roll back for $target"
+    log "no rollback backup or marker found for $target; leaving untouched"
   fi
 }
 

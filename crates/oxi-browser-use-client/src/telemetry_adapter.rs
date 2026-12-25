@@ -4,11 +4,15 @@
 //! OTLP/JSON bytes and sends those to its own collector. This module performs no network
 //! I/O, spawns no tasks, and installs no tracing subscriber.
 //!
-//! Every string passes [`sanitize_bounded_label`] before it is stored, so neither a buffered
-//! [`OtlpMetadataRecord`] nor an encoded batch can carry a URL, credential, or address.
-//! `standard` and `full` mode export exactly the same fields.
+//! Every string passes [`sanitize_bounded_label`] before it is stored, allowing bounded
+//! operational identifiers (`[A-Za-z0-9._-]`, `<= 64` bytes) such as device IDs, channel
+//! names, versions, and task IDs while rejecting URLs, email addresses, IPv4/IPv6 addresses,
+//! headers, markup, credential keywords, known token prefixes, JWT shapes, and opaque
+//! key/digest runs (`>= 32` alphanumeric chars). `standard` and `full` mode export exactly
+//! the same fields.
 
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,13 +79,15 @@ const REFUSAL_CODES: [&str; 12] = [
     "target_not_found",
 ];
 
-/// Return `raw` if it is a harmless operational label, and [`REDACTED_LABEL`] otherwise.
+/// Return `raw` if it is a bounded operational label, and [`REDACTED_LABEL`] otherwise.
 ///
-/// Accepted labels have 1 to [`MAX_TELEMETRY_LABEL_BYTES`] bytes of ASCII letters, digits,
-/// `.`, `_`, and `-`. This alone excludes URLs, email addresses, header values, and markup.
-/// Labels of that alphabet are still replaced when they contain a credential word, a known
-/// token prefix, a JWT shape, or a long unbroken run typical of digests and keys. The
-/// offending text is never truncated or partially kept.
+/// Accepted labels have 1 to [`MAX_TELEMETRY_LABEL_BYTES`] (`<= 64`) bytes of ASCII letters,
+/// digits, `.`, `_`, and `-` (`[A-Za-z0-9._-]`), allowing operational identifiers such as
+/// device IDs, channel names, versions, and task IDs. That alphabet alone rejects URLs, email
+/// addresses, IPv6 addresses, headers, and markup. Labels of that alphabet are still replaced
+/// when they parse as an IPv4 address or contain a credential keyword, a known token prefix,
+/// a JWT shape, or an opaque key/digest run (`>= 32` alphanumeric chars). The offending text
+/// is never truncated or partially kept.
 #[must_use]
 pub fn sanitize_bounded_label(raw: &str) -> &str {
     if is_safe_label(raw) {
@@ -97,6 +103,7 @@ fn is_safe_label(raw: &str) -> bool {
         || !raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || raw.parse::<Ipv4Addr>().is_ok()
     {
         return false;
     }
@@ -462,10 +469,35 @@ mod tests {
             "spoke-a",
             "desk-1.lab",
             "task-7",
+            "0.1.0",
             "3f0c1a52-9d1e-4a77-8a55-0d3c5a1b2c3d",
         ] {
             assert_eq!(sanitize_bounded_label(label), label);
         }
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_addresses_are_redacted() {
+        for ip in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "127.0.0.1",
+            "192.168.1.1",
+            "255.255.255.255",
+            "::1",
+            "2001:db8::1",
+        ] {
+            assert_eq!(sanitize_bounded_label(ip), REDACTED_LABEL);
+        }
+        assert_eq!(sanitize_bounded_label("0.1.0"), "0.1.0");
+        assert_eq!(sanitize_bounded_label("desk-1.lab"), "desk-1.lab");
+
+        let event = TelemetryEvent {
+            device_id: Some("10.0.0.1".to_owned()),
+            ..TelemetryEvent::new("status", TelemetryOutcome::Ok, 1)
+        };
+        let record = OtlpMetadataRecord::from_event(&event, 0);
+        assert_eq!(record.event().device_id.as_deref(), Some(REDACTED_LABEL));
     }
 
     #[test]
