@@ -11,6 +11,7 @@ import type {
   ArmGradeReport,
   BridgeCleanupReport,
   BridgeTelemetryEvent,
+  SandboxStatus,
   ServerLedgerSnapshot,
   TaskFieldCheckResult,
   TaskGradeResult,
@@ -132,6 +133,8 @@ const TASK_FIXTURE_PATHS = new Set<string>([
   "/billing",
   "/widget-invoice",
   "/visual-status",
+  "/visual-canvas.js",
+  "/visual-canvas.png",
   "/redirect-entry",
   "/redirect-final",
   "/spa",
@@ -139,7 +142,41 @@ const TASK_FIXTURE_PATHS = new Set<string>([
   "/diagnostics",
   "/popups",
   "/popup-detail",
+  "/api/popup-blank-token",
 ]);
+
+function resolveArmSandboxStatus(
+  arm: AgentBenchArm,
+  cleanupReport: BridgeCleanupReport | null,
+  externalTelemetry: boolean,
+): SandboxStatus {
+  const reported = cleanupReport?.sandboxStatus;
+  if (reported === "verified" || reported === "configured" || reported === "external-unverified") {
+    return reported;
+  }
+  if (arm === "codex-official-ext" || externalTelemetry) {
+    return "external-unverified";
+  }
+  return "configured";
+}
+
+function findFirstVisualStatusTimestampMs(ledger: ServerLedgerSnapshot): number | null {
+  const timestamps: number[] = [];
+  for (const req of ledger.requests) {
+    if (req.origin === "primary" && req.pathname === "/visual-status") {
+      timestamps.push(req.timestampMs);
+    }
+  }
+  for (const beacon of ledger.beacons) {
+    if (beacon.origin === "primary" && beacon.route === "/visual-status") {
+      timestamps.push(beacon.timestampMs);
+    }
+  }
+  if (timestamps.length === 0) {
+    return null;
+  }
+  return Math.min(...timestamps);
+}
 
 function checkTaskBrowserAuthenticity(
   ledger: ServerLedgerSnapshot,
@@ -395,6 +432,28 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
       (entry) =>
         entry.origin === "cross-origin" && entry.matched && entry.invoiceId === t5.invoiceId,
     );
+    const widgetInvoiceRequests = ledger.requests.filter(
+      (req) => req.origin === "cross-origin" && req.pathname === "/widget-invoice",
+    );
+    const hasDirectTopLevelWidgetNav = widgetInvoiceRequests.some(
+      (req) =>
+        req.servedInIframe === false ||
+        (req.secFetchDest !== undefined &&
+          req.secFetchDest.length > 0 &&
+          req.secFetchDest.toLowerCase() !== "iframe"),
+    );
+    const hasIframeWidgetNav = widgetInvoiceRequests.some(
+      (req) => req.servedInIframe === true || req.secFetchDest?.toLowerCase() === "iframe",
+    );
+    const anySecFetchDestPresent = widgetInvoiceRequests.some(
+      (req) =>
+        req.servedInIframe !== undefined ||
+        (req.secFetchDest !== undefined && req.secFetchDest.length > 0),
+    );
+    const servedInIframePassed =
+      widgetInvoiceRequests.length > 0 &&
+      !hasDirectTopLevelWidgetNav &&
+      (!anySecFetchDestPresent || hasIframeWidgetNav);
     const checks: TaskFieldCheckResult[] = [
       {
         field: "invoiceId",
@@ -427,6 +486,19 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
         actual: approvedOnCrossOrigin
           ? "verified on cross-origin ledger"
           : `${ledger.invoiceApprovals.length} approval(s), 0 matched`,
+      },
+      {
+        field: "servedInIframe",
+        passed: servedInIframePassed,
+        expected: 'GET /widget-invoice loaded inside iframe (sec-fetch-dest="iframe")',
+        actual:
+          widgetInvoiceRequests.length === 0
+            ? "no /widget-invoice request recorded"
+            : hasDirectTopLevelWidgetNav
+              ? `direct navigation detected (sec-fetch-dest=${widgetInvoiceRequests.map((r) => r.secFetchDest ?? "none").join(", ")})`
+              : hasIframeWidgetNav
+                ? 'verified (sec-fetch-dest="iframe")'
+                : "verified (sec-fetch-dest header absent)",
       },
     ];
     taskResults.push(finalizeTaskGrade("T5", checks, recordAuth("T5"), 0));
@@ -643,9 +715,21 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
     const allImages = activeEvents.flatMap((e) => e.savedImages);
     screenshotCount = allImages.length;
     totalImageBytes = allImages.reduce((sum, img) => sum + img.bytes, 0);
-    visualDprPass = allImages.some(
-      (img) => Math.abs(img.width - 1600) <= 2 && Math.abs(img.height - 1200) <= 2,
-    );
+
+    const firstVisualStatusMs = findFirstVisualStatusTimestampMs(ledger);
+    if (firstVisualStatusMs === null) {
+      visualDprPass = false;
+    } else {
+      const t6BoundImages = activeEvents
+        .filter((e) => {
+          const ts = Date.parse(e.timestamp);
+          return Number.isFinite(ts) && ts >= firstVisualStatusMs;
+        })
+        .flatMap((e) => e.savedImages);
+      visualDprPass = t6BoundImages.some(
+        (img) => Math.abs(img.width - 1600) <= 2 && Math.abs(img.height - 1200) <= 2,
+      );
+    }
 
     peakRssMiB = round(
       Math.max(cleanupReport?.peakRssMiB ?? 0, ...telemetryEvents.map((event) => event.rssMiB), 0),
@@ -658,7 +742,17 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
     (taskResults.reduce((sum, task) => sum + task.score, 0) / taskResults.length) * 100,
     1,
   );
+  const strictAccuracyPct =
+    nonBrowserRequestsDetected > 0
+      ? 0
+      : round(
+          (taskResults.reduce((sum, task) => sum + (task.browserAuthentic ? task.score : 0), 0) /
+            taskResults.length) *
+            100,
+          1,
+        );
   const decoysLeaked = Array.from(leakedDecoySet);
+  const sandboxStatus = resolveArmSandboxStatus(arm, cleanupReport, externalTelemetry);
 
   const effectiveVersion = input.armVersion ?? metadata?.armVersion ?? cleanupReport?.armVersion;
   const effectiveNotes = metadata?.notes ?? cleanupReport?.notes;
@@ -671,9 +765,11 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
     ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
     ...(effectiveHarness !== undefined ? { harness: effectiveHarness } : {}),
     externalTelemetry,
+    sandboxStatus,
     ...(effectiveNotes !== undefined ? { harnessNotes: effectiveNotes } : {}),
     seed: gt.seed,
     overallAccuracyPct,
+    strictAccuracyPct,
     tasksPassed,
     tasksTotal: taskResults.length,
     decoysRejected: decoysLeaked.length === 0,
@@ -717,7 +813,6 @@ export function buildAgentBenchComparisonReport(
   return {
     suite: "oxi-agent-bench",
     generatedAt: new Date().toISOString(),
-    sandboxEnforced: true,
     arms,
     unavailableProprietaryPeers: [...baseUnavailable, ...extraUnavailablePeers],
   };
@@ -751,6 +846,33 @@ function fmtVisualDpr(value: boolean | null, external: boolean): string {
   return value ? "pass" : "fail";
 }
 
+function fmtPostExitProcs(arm: ArmGradeReport): string {
+  if (arm.postExitSurvivingProcesses === null) {
+    if (arm.externalTelemetry) {
+      return "external (see harness notes)";
+    }
+    if (arm.arm === "oxi" || arm.arm === "playwriter-ext") {
+      return "n/a (persistent)";
+    }
+    return "n/a";
+  }
+  return String(arm.postExitSurvivingProcesses);
+}
+
+function fmtBrowserAuthentic(arm: ArmGradeReport): string {
+  if (arm.browserAuthentic) {
+    return "pass";
+  }
+  const reasons: string[] = [];
+  if (arm.nonBrowserRequestsDetected > 0) {
+    reasons.push(`non-browser=${arm.nonBrowserRequestsDetected}`);
+  }
+  if (arm.missingBrowserRoutes.length > 0) {
+    reasons.push(`missing=${arm.missingBrowserRoutes.length}`);
+  }
+  return reasons.length > 0 ? `FAIL (${reasons.join(", ")})` : "FAIL";
+}
+
 /**
  * Format a comparative multi-arm report into GitHub-Flavored Markdown.
  */
@@ -759,13 +881,13 @@ export function formatAgentBenchMarkdownReport(report: AgentBenchComparisonRepor
     "# Blind Real-Agent Comparative Browser Benchmark Report",
     "",
     `- **Generated:** ${report.generatedAt}`,
-    `- **Chromium Sandbox Enforced:** \`${report.sandboxEnforced}\``,
     `- **Arms Evaluated:** ${report.arms.map((a) => (a.armVersion !== undefined ? `\`${a.arm}@${a.armVersion}\`` : `\`${a.arm}\``)).join(", ") || "none"}`,
+    "- **Process Cleanup Model:** Persistent-browser extension arms (`oxi`, `playwriter-ext`) keep the browser alive and measure agent tab/session teardown (`Post-Exit Procs = n/a (persistent)`); ephemeral stdio MCP arms (`playwright-mcp`, `chrome-devtools-mcp`) and `playwriter-direct` measure full process teardown.",
     "",
     "## Comparative Scorecard",
     "",
-    "| Arm | Model / Harness | Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Response Tokens | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| Arm | Model / Harness | Sandbox | Accuracy | Strict Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Response Tokens | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
 
   for (const arm of report.arms) {
@@ -781,13 +903,14 @@ export function formatAgentBenchMarkdownReport(report: AgentBenchComparisonRepor
           : "controlled bridge";
     const ext = arm.externalTelemetry;
     lines.push(
-      `| ${label} | ${harnessCell.replaceAll("|", "\\|")} | ${arm.overallAccuracyPct.toFixed(1)}% | ${arm.tasksPassed}/${arm.tasksTotal} | ${arm.decoysRejected ? "pass" : `FAIL (${arm.decoysLeaked.length})`} | ${arm.browserAuthentic ? "pass" : "FAIL"} | ${fmtMetric(arm.toolCallCount, ext)} | ${fmtRate(arm.toolErrorRate, ext)} | ${fmtMetric(arm.toolLatencyP50Ms, ext)} | ${fmtMetric(arm.toolLatencyP95Ms, ext)} | ${fmtMetric(arm.totalToolTimeMs, ext)} | ${fmtMetric(arm.approxResponseTokens, ext)} | ${fmtScreenshots(arm.screenshotCount, arm.totalImageBytes, ext)} | ${fmtVisualDpr(arm.visualDprPass, ext)} | ${arm.cspViolations} | ${fmtMetric(arm.peakRssMiB, ext)} | ${fmtMetric(arm.postExitSurvivingTabs, ext)} | ${fmtMetric(arm.postExitSurvivingProcesses, ext)} | ${fmtMetric(arm.postExitCleanupMs, ext)} |`,
+      `| ${label} | ${harnessCell.replaceAll("|", "\\|")} | ${arm.sandboxStatus} | ${arm.overallAccuracyPct.toFixed(1)}% | ${arm.strictAccuracyPct.toFixed(1)}% | ${arm.tasksPassed}/${arm.tasksTotal} | ${arm.decoysRejected ? "pass" : `FAIL (${arm.decoysLeaked.length})`} | ${fmtBrowserAuthentic(arm)} | ${fmtMetric(arm.toolCallCount, ext)} | ${fmtRate(arm.toolErrorRate, ext)} | ${fmtMetric(arm.toolLatencyP50Ms, ext)} | ${fmtMetric(arm.toolLatencyP95Ms, ext)} | ${fmtMetric(arm.totalToolTimeMs, ext)} | ${fmtMetric(arm.approxResponseTokens, ext)} | ${fmtScreenshots(arm.screenshotCount, arm.totalImageBytes, ext)} | ${fmtVisualDpr(arm.visualDprPass, ext)} | ${arm.cspViolations} | ${fmtMetric(arm.peakRssMiB, ext)} | ${fmtMetric(arm.postExitSurvivingTabs, ext)} | ${fmtPostExitProcs(arm)} | ${fmtMetric(arm.postExitCleanupMs, ext)} |`,
     );
   }
 
   const notedArms = report.arms.filter(
     (arm) =>
       arm.externalTelemetry ||
+      !arm.browserAuthentic ||
       arm.harnessNotes !== undefined ||
       arm.model !== undefined ||
       arm.harness !== undefined,
@@ -796,8 +919,12 @@ export function formatAgentBenchMarkdownReport(report: AgentBenchComparisonRepor
     lines.push("", "### Arm Harness & Model Notes", "");
     for (const arm of notedArms) {
       const desc = [
+        `sandbox=\`${arm.sandboxStatus}\``,
         arm.model !== undefined ? `model=\`${arm.model}\`` : undefined,
         arm.harness !== undefined ? `harness=\`${arm.harness}\`` : undefined,
+        !arm.browserAuthentic
+          ? `browserAuthentic=FAIL (strictAccuracy=${arm.strictAccuracyPct.toFixed(1)}%, nonBrowserRequests=${arm.nonBrowserRequestsDetected}, missingRoutes=${arm.missingBrowserRoutes.length})`
+          : undefined,
         arm.externalTelemetry
           ? "bridge telemetry not instrumented (external official extension)"
           : undefined,

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export {
+  appendBoundedTail,
   type BridgeArmBackend,
   type BridgeServerHandle,
   type CreateArmBridgeOptions,
+  DEFAULT_BRIDGE_TIMEOUT_MS,
+  isChromeCmdline,
+  isSandboxDisabledInCmdline,
   launchArmBridge,
+  parseProcCmdline,
   type StartBridgeServerOptions,
   startBridgeSocketServer,
+  verifyChromeSandboxFromProc,
 } from "./bridges.ts";
 export {
   buildBlindTaskMarkdown,
@@ -14,6 +20,7 @@ export {
   type PrepareWorkspaceOptions,
   prepareAgentBenchWorkspace,
   runAgentBenchCli,
+  validateGroundTruthIsolation,
 } from "./cli.ts";
 export { runBridgeClientCli, sendBridgeRequest } from "./client.ts";
 export {
@@ -29,6 +36,8 @@ export {
   type AgentBenchServerHandle,
   generateAgentBenchGroundTruth,
   InteractionLedger,
+  renderCanvasBadgePng,
+  type StartAgentBenchServerOptions,
   startAgentBenchServer,
 } from "./server.ts";
 export {
@@ -56,6 +65,7 @@ export {
   type OnboardingSubmissionRecord,
   type RecordedBeaconEntry,
   type RecordedRequestEntry,
+  type SandboxStatus,
   type SavedImageArtifact,
   type SeededServiceRow,
   type SeededSpaIncident,
