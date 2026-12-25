@@ -907,8 +907,8 @@ async fn telemetry_observer_emits_strictly_bounded_zero_pii_metadata() {
     };
     let caller = TaskIdentity {
         caller_device: "hub".to_owned(),
-        agent_id: "secret-agent-id-99".to_owned(),
-        task_id: "secret-task-id-88".to_owned(),
+        agent_id: "synthetic-agent-id-99".to_owned(),
+        task_id: "synthetic-task-id-88".to_owned(),
         scoped_ci_task: false,
     };
 
@@ -968,16 +968,16 @@ async fn telemetry_observer_emits_strictly_bounded_zero_pii_metadata() {
     .into_iter()
     .collect();
 
-    let forbidden_substrings = [
-        "SensitiveProfileName",
-        "secret-agent-id-99",
-        "secret-task-id-88",
-        "private.example",
-        "do-not-leak",
-        "private-revoke-reason-xyz",
-        "external-attacker",
-        opened.recovery_digest.as_str(),
-        opened.session_id.as_str(),
+    let forbidden_checks = [
+        ("profile_name", "SensitiveProfileName"),
+        ("agent_id", "synthetic-agent-id-99"),
+        ("task_id", "synthetic-task-id-88"),
+        ("private_host", "private.example"),
+        ("query_param", "do-not-leak"),
+        ("revoke_reason", "private-revoke-reason-xyz"),
+        ("caller_device", "external-attacker"),
+        ("recovery_digest", opened.recovery_digest.as_str()),
+        ("session_id", opened.session_id.as_str()),
     ];
 
     for event in &events {
@@ -990,10 +990,10 @@ async fn telemetry_observer_emits_strictly_bounded_zero_pii_metadata() {
         );
 
         let json_str = serde_json::to_string(&encoded).expect("event string");
-        for forbidden in forbidden_substrings {
+        for (field_label, needle) in forbidden_checks {
             assert!(
-                !json_str.contains(forbidden),
-                "telemetry event leaked forbidden field {forbidden:?}: {json_str}"
+                !json_str.contains(needle),
+                "telemetry event unexpectedly contained {field_label}"
             );
         }
     }
