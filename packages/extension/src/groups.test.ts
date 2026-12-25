@@ -62,10 +62,203 @@ describe("tab ownership", () => {
     await registry.load();
   });
 
-  test("owns only tabs it created and leaves the owner's tabs alone", async () => {
+  test("defaults to ungrouped ephemeral background tabs with zero tab-group calls or local anchors", async () => {
     const userTab = chrome.openUserTab("https://mail.example/");
     const proof = await proofFor("s1");
     const { groupId } = await registry.open(proof, "Checkout test", "green");
+    const [agentTab = -1] = registry.tabIds("s1");
+    const { id: secondTab = -1 } = await registry.createTab("s1", "https://example.com/");
+
+    expect(groupId).toBe(-1);
+    expect(chrome.groupCalls).toBe(0);
+    expect(chrome.groupUpdateCalls).toBe(0);
+    expect(chrome.groups.size).toBe(0);
+    expect("groupAnchors" in chrome.local.data).toBe(false);
+    expect(registry.owns("s1", agentTab)).toBe(true);
+    expect(registry.owns("s1", secondTab)).toBe(true);
+    expect(registry.owns("s1", userTab)).toBe(false);
+    expect(registry.owns("s2", agentTab)).toBe(false);
+    expect(chrome.tabs.get(agentTab)?.active).toBe(false);
+    expect(chrome.tabs.get(agentTab)?.groupId).toBe(-1);
+    expect(chrome.tabs.get(secondTab)?.active).toBe(false);
+    expect(chrome.tabs.get(secondTab)?.groupId).toBe(-1);
+
+    chrome.log.length = 0;
+    const report = await registry.close(proof, false, noDetach);
+    expect(report.closed_tabs.toSorted()).toEqual([agentTab, secondTab].toSorted());
+    expect(report.surviving_tabs).toEqual([]);
+    expect(chrome.log).toEqual([`remove:${agentTab}`, `remove:${secondTab}`]);
+    expect(chrome.groupCalls).toBe(0);
+    expect(chrome.groupUpdateCalls).toBe(0);
+    expect(chrome.ghosts).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([userTab]);
+  });
+
+  test("releases an ungrouped agent tab immediately when pinned or moved into a personal group and re-verifies right before remove", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "Ungrouped", "blue");
+    const [pinnedTab = -1] = registry.tabIds("s1");
+    const { id: groupedTab = -1 } = await registry.createTab("s1", "https://example.com/group");
+    const { id: racePinnedTab = -1 } = await registry.createTab("s1", "https://example.com/race");
+    const { id: closedTab = -1 } = await registry.createTab("s1", "https://example.com/close");
+
+    // 1. Owner pins `pinnedTab`: immediately released, closeTab refuses, never closed or unpinned.
+    await chrome.api.tabs.update(pinnedTab, { pinned: true });
+    await registry.tabPinned(pinnedTab);
+    expect(registry.owns("s1", pinnedTab)).toBe(false);
+    expect(released).toContain(pinnedTab);
+    await expect(registry.closeTab("s1", pinnedTab)).rejects.toThrow(
+      "tab does not belong to this session",
+    );
+
+    // 2. Owner drags `groupedTab` into a personal tab group: immediately released, never closed or ungrouped.
+    const ownerAnchor = chrome.openUserTab("https://owner.example/");
+    const ownerGroupId = await chrome.api.tabs.group({ tabIds: [ownerAnchor, groupedTab] });
+    await registry.regrouped(groupedTab);
+    expect(registry.owns("s1", groupedTab)).toBe(false);
+    expect(released).toContain(groupedTab);
+    await expect(registry.closeTab("s1", groupedTab)).rejects.toThrow(
+      "tab does not belong to this session",
+    );
+
+    // 3. Concurrent pin race right before `chrome.tabs.remove([racePinnedTab])` during close:
+    //    `racePinnedTab` is pinned right as `tabs.get` runs inside `removeTabs` (after `save()`).
+    let getCount = 0;
+    const realGet = chrome.api.tabs.get;
+    chrome.api.tabs.get = async (id) => {
+      if (id === racePinnedTab) {
+        getCount += 1;
+        if (getCount === 2) {
+          const entry = chrome.tabs.get(racePinnedTab);
+          if (entry !== undefined) {
+            entry.pinned = true;
+          }
+        }
+      }
+      return realGet(id);
+    };
+
+    chrome.log.length = 0;
+    const report = await registry.close(proof, false, noDetach);
+    chrome.api.tabs.get = realGet;
+
+    expect(report.closed_tabs).toEqual([closedTab]);
+    expect(report.surviving_tabs).toEqual([]);
+    expect(chrome.log).toEqual([`remove:${closedTab}`]);
+    expect(chrome.liveTabIds().toSorted()).toEqual(
+      [ownerAnchor, pinnedTab, groupedTab, racePinnedTab].toSorted(),
+    );
+    expect(chrome.tabs.get(pinnedTab)?.pinned).toBe(true);
+    expect(chrome.tabs.get(racePinnedTab)?.pinned).toBe(true);
+    expect(chrome.tabs.get(groupedTab)?.groupId).toBe(ownerGroupId);
+    expect(released).toContain(racePinnedTab);
+    // Race-released tab must NOT be tombstoned so its future popups are never discarded.
+    const ownerChild = chrome.openUserTab("https://example.com/owner-child");
+    await registry.adopt(racePinnedTab, ownerChild);
+    expect(chrome.liveTabIds()).toContain(ownerChild);
+  });
+
+  test("preserves ungrouped tabs untouched on keep_tabs handoff and adopts page popups without grouping", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "Popup ungrouped", "blue");
+    const [agentTab = -1] = registry.tabIds("s1");
+    const popup = chrome.openUserTab("https://example.com/popup", -1, agentTab);
+    const blankPopup = chrome.openUserTab("", -1, agentTab);
+    const newTab = chrome.openUserTab("", -1, agentTab);
+    const loadingBlankNewTab = chrome.openUserTab("", -1, agentTab);
+    const pinnedNew = chrome.openUserTab("", -1, agentTab, true);
+    const newTabEntry = chrome.tabs.get(newTab);
+    if (newTabEntry !== undefined) {
+      newTabEntry.pendingUrl = "chrome://newtab/";
+      await registry.adoptFromCreated(agentTab, { ...newTabEntry });
+    }
+    const loadingBlankEntry = chrome.tabs.get(loadingBlankNewTab);
+    if (loadingBlankEntry !== undefined) {
+      loadingBlankEntry.status = "loading";
+      loadingBlankEntry.pendingUrl = "about:blank";
+      await registry.adoptFromCreated(agentTab, { ...loadingBlankEntry });
+    }
+    const crossWindowLoadingBlank = chrome.openUserTab("", -1, agentTab);
+    const crossWindowLoadingEntry = chrome.tabs.get(crossWindowLoadingBlank);
+    if (crossWindowLoadingEntry !== undefined) {
+      crossWindowLoadingEntry.windowId = 2;
+      crossWindowLoadingEntry.status = "loading";
+      crossWindowLoadingEntry.pendingUrl = "about:blank";
+      await registry.adoptFromCreated(agentTab, { ...crossWindowLoadingEntry });
+    }
+    const pinnedEntry = chrome.tabs.get(pinnedNew);
+    if (pinnedEntry !== undefined) {
+      await registry.adoptFromCreated(agentTab, { ...pinnedEntry });
+    }
+    const blankEntry = chrome.tabs.get(blankPopup);
+    if (blankEntry !== undefined) {
+      await registry.adoptFromCreated(agentTab, { ...blankEntry });
+    }
+    await registry.adopt(agentTab, popup);
+
+    expect(chrome.groupCalls).toBe(0);
+    expect(chrome.groupUpdateCalls).toBe(0);
+    expect(registry.owns("s1", popup)).toBe(true);
+    expect(registry.owns("s1", blankPopup)).toBe(true);
+    expect(registry.owns("s1", newTab)).toBe(false);
+    expect(registry.owns("s1", loadingBlankNewTab)).toBe(false);
+    expect(registry.owns("s1", crossWindowLoadingBlank)).toBe(false);
+    expect(registry.owns("s1", pinnedNew)).toBe(false);
+
+    const closed = await registry.close(proof, false, noDetach);
+    expect(closed.closed_tabs.toSorted()).toEqual([agentTab, popup, blankPopup].toSorted());
+    expect(closed.surviving_tabs).toEqual([]);
+    expect(chrome.liveTabIds().toSorted()).toEqual(
+      [newTab, loadingBlankNewTab, crossWindowLoadingBlank, pinnedNew].toSorted(),
+    );
+
+    // Tombstone path also refuses browser-created loading about:blank tabs.
+    const lateLoadingBlank = chrome.openUserTab("", -1, agentTab);
+    const lateLoadingEntry = chrome.tabs.get(lateLoadingBlank);
+    if (lateLoadingEntry !== undefined) {
+      lateLoadingEntry.status = "loading";
+      lateLoadingEntry.pendingUrl = "about:blank";
+      await registry.adoptFromCreated(agentTab, { ...lateLoadingEntry });
+    }
+    expect(chrome.liveTabIds()).toContain(lateLoadingBlank);
+
+    // Explicit keep_tabs handoff releases ungrouped tabs untouched.
+    const keepProof = await proofFor("s2");
+    await registry.open(keepProof, "Keep ungrouped", "blue");
+    const [keptTab = -1] = registry.tabIds("s2");
+    chrome.log.length = 0;
+    const keptReport = await registry.close(keepProof, true, noDetach);
+    expect(keptReport.closed_tabs).toEqual([]);
+    expect(keptReport.surviving_tabs).toEqual([]);
+    expect(chrome.log).toEqual([]);
+    expect(chrome.liveTabIds()).toContain(keptTab);
+    expect(registry.activeCount).toBe(0);
+  });
+
+  test("browser restart while an ungrouped session is open clears proof, leaves zero review groups, and never closes restored tabs", async () => {
+    const proof = await proofFor("s-restart");
+    await registry.open(proof, "Ungrouped restart", "blue");
+    chrome.restart();
+    const restoredIds = chrome.liveTabIds();
+    registry = createRegistry();
+    await registry.load();
+
+    expect(registry.activeCount).toBe(0);
+    expect(registry.reviewCount).toBe(0);
+    expect("groupAnchors" in chrome.local.data).toBe(false);
+    const report = await registry.close(proof, false, noDetach);
+    expect(report.closed_tabs).toEqual([]);
+    expect(report.owner_review_groups).toEqual([]);
+    expect(await registry.closeAllOwned(noDetach)).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual(restoredIds);
+  });
+
+  test("opt-in useTabGroups owns only tabs it created, groups them, and leaves the owner's tabs alone", async () => {
+    const userTab = chrome.openUserTab("https://mail.example/");
+    const proof = await proofFor("s1");
+    const { groupId } = await registry.open(proof, "Checkout test", "green", {
+      useTabGroups: true,
+    });
     const [agentTab = -1] = registry.tabIds("s1");
 
     expect(registry.owns("s1", agentTab)).toBe(true);
@@ -81,14 +274,16 @@ describe("tab ownership", () => {
   });
 
   test("never stores the raw generation", async () => {
-    await registry.open(await proofFor("s1", "top-secret-generation"), "t", "blue");
+    await registry.open(await proofFor("s1", "top-secret-generation"), "t", "blue", {
+      useTabGroups: true,
+    });
     const stored = JSON.stringify([chrome.session.data, chrome.local.data]);
     expect(stored).not.toContain("top-secret-generation");
   });
 
   test("ungroups before it removes, so no saved group is left behind", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const second = await registry.createTab("s1", "https://example.com/");
     const ids = registry.tabIds("s1");
     chrome.log.length = 0;
@@ -102,7 +297,7 @@ describe("tab ownership", () => {
   });
 
   test("ungroups every single tab before it removes it", async () => {
-    await registry.open(await proofFor("s1"), "t", "blue");
+    await registry.open(await proofFor("s1"), "t", "blue", { useTabGroups: true });
     const [first = -1] = registry.tabIds("s1");
     const { id: second = -1 } = await registry.createTab("s1", "https://example.com/");
     chrome.log.length = 0;
@@ -118,7 +313,7 @@ describe("tab ownership", () => {
   });
 
   test("leaves no ghost when the other tab vanishes while one is being closed", async () => {
-    await registry.open(await proofFor("s1"), "t", "blue");
+    await registry.open(await proofFor("s1"), "t", "blue", { useTabGroups: true });
     const [first = -1] = registry.tabIds("s1");
     const { id: second = -1 } = await registry.createTab("s1", "https://example.com/");
     const { remove } = chrome.api.tabs;
@@ -133,7 +328,7 @@ describe("tab ownership", () => {
   });
 
   test("keeps a tab that Chrome does not ungroup instead of leaving a ghost", async () => {
-    await registry.open(await proofFor("s1"), "t", "blue");
+    await registry.open(await proofFor("s1"), "t", "blue", { useTabGroups: true });
     const [tab = -1] = registry.tabIds("s1");
     chrome.ungroupFailures = 5;
     expect(registry.closeTab("s1", tab)).rejects.toThrow("dragging");
@@ -155,7 +350,7 @@ describe("tab ownership", () => {
 
   test("closes popups that Chrome reports during or after the end of their session", async () => {
     const proof = await proofFor("s1");
-    const { groupId } = await registry.open(proof, "t", "blue");
+    const { groupId } = await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [source = -1] = registry.tabIds("s1");
     const userTab = chrome.openUserTab("https://mail.example/");
     const during = chrome.openUserTab("https://example.com/during");
@@ -226,7 +421,7 @@ describe("tab ownership", () => {
 
   test("retries while the owner drags a tab, then keeps the tabs instead of leaving a ghost", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const ids = registry.tabIds("s1");
     chrome.ungroupFailures = 5;
     expect((await registry.close(proof, false, noDetach)).surviving_tabs).toEqual(ids);
@@ -239,7 +434,7 @@ describe("tab ownership", () => {
 
   test("keep_tabs releases the tabs to the owner", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const ids = registry.tabIds("s1");
     const report = await registry.close(proof, true, noDetach);
     expect(report.closed_tabs).toEqual([]);
@@ -283,10 +478,11 @@ describe("tab ownership", () => {
     const proof = await proofFor("s1");
     await registry.open(proof, "t", "blue");
     const ids = registry.tabIds("s1");
-    // Pre-upgrade session records may omit the `closing` flag.
+    // Pre-upgrade session records may omit the `closing` and `useTabGroups` flags.
     const stored = chrome.session.data.ownedGroups as Record<string, unknown>[];
     if (stored[0] !== undefined) {
       delete stored[0].closing;
+      delete stored[0].useTabGroups;
     }
     registry = createRegistry();
     await registry.load();
@@ -298,7 +494,7 @@ describe("tab ownership", () => {
 
   test("quarantines groups restored after a browser restart and never deletes them", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const userGroup = await chrome.api.tabs.group({
       tabIds: [chrome.openUserTab("https://a.test/")],
     });
@@ -324,7 +520,7 @@ describe("tab ownership", () => {
   });
 
   test("quarantines a group that Chrome restores later", async () => {
-    await registry.open(await proofFor("s1"), "t", "blue");
+    await registry.open(await proofFor("s1"), "t", "blue", { useTabGroups: true });
     const title = [...chrome.groups.values()][0]?.title ?? "";
     chrome.session.data = {};
     chrome.tabs.clear();
@@ -339,7 +535,7 @@ describe("tab ownership", () => {
   });
 
   test("adopts tabs opened by an owned page, but not by the owner's pages", async () => {
-    await registry.open(await proofFor("s1"), "t", "blue");
+    await registry.open(await proofFor("s1"), "t", "blue", { useTabGroups: true });
     const [agentTab = -1] = registry.tabIds("s1");
     const userTab = chrome.openUserTab("https://mail.example/");
     const popup = chrome.openUserTab("https://example.com/popup");
@@ -354,7 +550,7 @@ describe("tab ownership", () => {
 
   test("releases a tab the owner drags out and ignores tabs the owner drags in", async () => {
     const proof = await proofFor("s1");
-    const { groupId } = await registry.open(proof, "t", "blue");
+    const { groupId } = await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [first = -1] = registry.tabIds("s1");
     const { id: taken = -1 } = await registry.createTab("s1", "https://example.com/");
     const guest = chrome.openUserTab("https://mail.example/", groupId);
@@ -373,7 +569,9 @@ describe("tab ownership", () => {
     chrome.api.tabs.group = async () => {
       throw new Error("boom");
     };
-    expect(registry.open(await proofFor("s1"), "t", "blue")).rejects.toThrow("boom");
+    expect(
+      registry.open(await proofFor("s1"), "t", "blue", { useTabGroups: true }),
+    ).rejects.toThrow("boom");
     await settle();
     expect(chrome.liveTabIds()).toEqual([]);
     expect(registry.activeCount).toBe(0);
@@ -387,7 +585,7 @@ describe("tab ownership", () => {
       throw new Error("tab strip busy");
     };
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [tabId = -1] = registry.tabIds("s1");
     expect(savedBeforeUpdate).toMatchObject([
       { sessionId: "s1", tabs: [{ id: tabId, grouped: true }] },
@@ -404,7 +602,7 @@ describe("tab ownership", () => {
 
   test("per-tab ungroup continues closing remaining tabs when one tab vanished or cannot ungroup", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [first = -1] = registry.tabIds("s1");
     const { id: second = -1 } = await registry.createTab("s1", "https://example.com/2");
     const { id: third = -1 } = await registry.createTab("s1", "https://example.com/3");
@@ -509,7 +707,7 @@ describe("tab ownership", () => {
 
   test("discard never creates saved-group ghosts and tracks surviving popups on closing sessions", async () => {
     const proof = await proofFor("s1");
-    const { groupId } = await registry.open(proof, "t", "blue");
+    const { groupId } = await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [stuck = -1] = registry.tabIds("s1");
     chrome.stuckTabs.add(stuck);
     await registry.close(proof, false, noDetach);
@@ -542,7 +740,7 @@ describe("tab ownership", () => {
   });
 
   test("closeOrphanSessions and closeAllOwned close only verified sessions and preserve owner_review", async () => {
-    await registry.open(await proofFor("review-old"), "old", "blue");
+    await registry.open(await proofFor("review-old"), "old", "blue", { useTabGroups: true });
     chrome.restart();
     registry = createRegistry();
     await registry.load();
@@ -569,7 +767,7 @@ describe("tab ownership", () => {
 
   test("never adopts browser-internal/new-tab URLs or unrelated same-window tabs from ungrouped agent popups while adopting real blank and cross-window popups", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [agentTab = -1] = registry.tabIds("s1");
 
     // Simulate an ungrouped agent popup window (`grouped: false`, `windowId: 2`, `groupId: -1`).
@@ -713,7 +911,7 @@ describe("tab ownership", () => {
 
   test("never ungroups or closes a grouped tab the owner dragged out to NO_GROUP or another group during cleanup", async () => {
     const proof = await proofFor("s1");
-    await registry.open(proof, "t", "blue");
+    await registry.open(proof, "t", "blue", { useTabGroups: true });
     const [first = -1] = registry.tabIds("s1");
     const { id: draggedToNone = -1 } = await registry.createTab("s1", "https://example.com/2");
     const { id: draggedToOther = -1 } = await registry.createTab("s1", "https://example.com/3");
@@ -777,7 +975,7 @@ describe("tab ownership", () => {
 
     // Single-tab `closeTab` also refuses to ungroup or close a tab the owner dragged out during close.
     const proof2 = await proofFor("s2");
-    await registry.open(proof2, "t2", "green");
+    await registry.open(proof2, "t2", "green", { useTabGroups: true });
     const [tabToDrag = -1] = registry.tabIds("s2");
     const realGet = chrome.api.tabs.get;
     let moved = false;
@@ -802,7 +1000,9 @@ describe("tab ownership", () => {
 
   test("persists tombstone-discard survivors strictly in storage.session, retries with closing sessions, and clears on browser restart", async () => {
     const proof1 = await proofFor("s1");
-    const { groupId: s1GroupId } = await registry.open(proof1, "one", "blue");
+    const { groupId: s1GroupId } = await registry.open(proof1, "one", "blue", {
+      useTabGroups: true,
+    });
     const [s1Tab = -1] = registry.tabIds("s1");
     const proof2 = await proofFor("s2");
     await registry.open(proof2, "two", "green");

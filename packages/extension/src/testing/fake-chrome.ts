@@ -72,12 +72,14 @@ export class FakePort implements ChromePort {
   }
 }
 
+type MutableChromeTab = { -readonly [K in keyof ChromeTab]: ChromeTab[K] } & { id: number };
+
 export class FakeChrome {
   /** Order of calls that change the browser, for example `ungroup:1`. */
   readonly log: string[] = [];
   /** Groups whose last tab was removed while still grouped. Chrome would keep them as ghosts. */
   readonly ghosts: number[] = [];
-  readonly tabs = new Map<number, ChromeTab & { id: number }>();
+  readonly tabs = new Map<number, MutableChromeTab>();
   readonly groups = new Map<number, ChromeTabGroup>();
   readonly session = new FakeStorage();
   readonly local = new FakeStorage();
@@ -95,6 +97,8 @@ export class FakeChrome {
   reloads = 0;
   ungroupFailures = 0;
   attachFailures = 0;
+  groupCalls = 0;
+  groupUpdateCalls = 0;
   respondToCommand: (method: string, params: JsonObject) => JsonObject = () => ({});
   readonly api: ChromeApi;
   private nextId = 100;
@@ -106,7 +110,17 @@ export class FakeChrome {
     installed: new FakeEvent<[]>(),
     tabCreated: new FakeEvent<[ChromeTab]>(),
     tabUpdated: new FakeEvent<
-      [number, { url?: string; title?: string; groupId?: number; status?: string }, ChromeTab]
+      [
+        number,
+        {
+          url?: string;
+          title?: string;
+          groupId?: number;
+          status?: string;
+          readonly pinned?: boolean;
+        },
+        ChromeTab,
+      ]
     >(),
     tabRemoved: new FakeEvent<[number]>(),
     tabReplaced: new FakeEvent<[number, number]>(),
@@ -131,7 +145,7 @@ export class FakeChrome {
   }
 
   /** Add a tab the way a person would. */
-  openUserTab(url: string, groupId = -1, openerTabId?: number): number {
+  openUserTab(url: string, groupId = -1, openerTabId?: number, pinned = false): number {
     const id = this.nextId;
     this.nextId += 1;
     this.tabs.set(id, {
@@ -139,6 +153,7 @@ export class FakeChrome {
       windowId: 1,
       groupId,
       active: false,
+      pinned,
       url,
       title: url,
       ...(openerTabId === undefined ? {} : { openerTabId }),
@@ -164,7 +179,12 @@ export class FakeChrome {
       this.groups.set(id, { ...group, id });
     }
     for (const tab of tabs) {
-      this.openUserTab(tab.url ?? "", newIds.get(tab.groupId) ?? -1);
+      this.openUserTab(
+        tab.url ?? "",
+        newIds.get(tab.groupId) ?? -1,
+        undefined,
+        tab.pinned === true,
+      );
     }
   }
 
@@ -176,7 +196,7 @@ export class FakeChrome {
     return port;
   }
 
-  private tab(tabId: number): ChromeTab & { id: number } {
+  private tab(tabId: number): MutableChromeTab {
     const tab = this.tabs.get(tabId);
     if (tab === undefined) {
       throw new Error(`No tab with id: ${tabId}.`);
@@ -184,7 +204,7 @@ export class FakeChrome {
     return tab;
   }
 
-  private setGroup(tab: ChromeTab & { id: number }, groupId: number): void {
+  private setGroup(tab: MutableChromeTab, groupId: number): void {
     const previous = tab.groupId;
     tab.groupId = groupId;
     this.dropEmptyGroup(previous);
@@ -239,6 +259,7 @@ export class FakeChrome {
             .filter((tab) => groupId === undefined || tab.groupId === groupId)
             .map((tab) => ({ ...tab })),
         group: async ({ tabIds, groupId }) => {
+          this.groupCalls += 1;
           const tabs = tabIds.map((id) => this.tab(id));
           const id = groupId ?? this.nextId;
           if (groupId === undefined) {
@@ -273,13 +294,20 @@ export class FakeChrome {
             }
           }
         },
-        update: async (tabId, { active, url }) => {
+        update: async (tabId, { active, url, pinned }) => {
           const tab = this.tab(tabId);
           tab.active = active ?? tab.active;
           if (url !== undefined) {
             this.log.push(`navigate:${tabId}:${url}`);
             tab.url = url;
             tab.title = url;
+          }
+          if (pinned !== undefined && tab.pinned !== pinned) {
+            tab.pinned = pinned;
+            if (pinned && tab.groupId !== -1) {
+              this.setGroup(tab, -1);
+            }
+            events.tabUpdated.emit(tabId, { pinned }, { ...tab });
           }
         },
         onCreated: events.tabCreated,
@@ -290,6 +318,7 @@ export class FakeChrome {
       tabGroups: {
         query: async () => [...this.groups.values()].map((group) => ({ ...group })),
         update: async (groupId, options) => {
+          this.groupUpdateCalls += 1;
           const group = this.groups.get(groupId);
           if (group === undefined) {
             throw new Error(`No group with id: ${groupId}.`);

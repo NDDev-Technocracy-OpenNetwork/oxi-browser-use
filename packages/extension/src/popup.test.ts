@@ -27,6 +27,8 @@ const READY: PopupState = {
   enforcedDomains: [],
   allowTaskScopedOwnerTabs: false,
   ownerTabsLocked: false,
+  useTabGroups: false,
+  useTabGroupsLocked: false,
   borrowedTabs: [],
   ownerTabAudit: [],
 };
@@ -125,6 +127,18 @@ describe("consent scrolling", () => {
 
   test("the popup stays inside Chrome's height limit", () => {
     expect(readFileSync(join(ROOT, "popup.css"), "utf8")).toContain("max-height: 600px");
+  });
+
+  test("popup exposes opt-in tab grouping toggle with caveat and managed schema key", () => {
+    const html = readFileSync(join(ROOT, "popup.html"), "utf8");
+    expect(html).toContain('id="use-tab-groups"');
+    expect(html).toContain('id="use-tab-groups-caveat"');
+    expect(html).toContain('data-i18n="useTabGroupsLabel"');
+    expect(html).toContain('data-i18n="useTabGroupsCaveat"');
+    const schema = JSON.parse(readFileSync(join(ROOT, "managed_schema.json"), "utf8")) as {
+      properties?: Record<string, { type?: string }>;
+    };
+    expect(schema.properties?.useTabGroups?.type).toBe("boolean");
   });
 });
 

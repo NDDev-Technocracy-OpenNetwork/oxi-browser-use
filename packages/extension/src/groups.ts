@@ -78,6 +78,24 @@ function isBlankTab(tab: Pick<ChromeTab, "url" | "pendingUrl">): boolean {
   return isBlankPopupUrl(tab.pendingUrl) && isBlankPopupUrl(tab.url);
 }
 
+/**
+ * Browser-initiated blank tabs (such as CDP `Target.createTarget({ url: "about:blank" })` or
+ * `chrome.tabs.create({ url: "about:blank" })`) fire `tabs.onCreated` with `status: "loading"`,
+ * `url: ""`, and `pendingUrl: "about:blank"`, and can inherit `openerTabId` from the active tab
+ * without ever firing `webNavigation.onCreatedNavigationTarget`. Genuine page-initiated
+ * `window.open(...)` popups report `status: "complete"` with no `pendingUrl` and also emit
+ * `webNavigation.onCreatedNavigationTarget`.
+ */
+function isBrowserCreatedLoadingBlankTab(
+  tab: Pick<ChromeTab, "status" | "url" | "pendingUrl">,
+): boolean {
+  return (
+    tab.status === "loading" &&
+    normalizeTabUrl(tab.url) === "" &&
+    normalizeTabUrl(tab.pendingUrl) === "about:blank"
+  );
+}
+
 interface OwnedTab {
   id: number;
   /** Popup windows cannot hold tab groups; their tabs are owned without one. */
@@ -89,10 +107,27 @@ interface SessionGroup {
   readonly reclaimDigest: string;
   readonly title: string;
   readonly color: string;
+  readonly useTabGroups: boolean;
   groupId: number;
   tabs: OwnedTab[];
   /** Set once cleanup started: no command, popup, or regrouping can use the session any more. */
   closing: boolean;
+}
+
+export interface OpenSessionOptions {
+  /** Opt in to Chrome tab groups (default `false` to prevent Saved Tab Group ghosts). */
+  readonly useTabGroups?: boolean;
+}
+
+function isOwnedInChrome(
+  tab: Pick<OwnedTab, "grouped">,
+  expectedGroupId: number,
+  live: Pick<ChromeTab, "groupId" | "pinned">,
+): boolean {
+  if (live.pinned === true) {
+    return false;
+  }
+  return tab.grouped ? live.groupId === expectedGroupId : live.groupId === NO_GROUP;
 }
 
 /** Survives a browser restart. Identifies a restored group, but proves no ownership of its tabs. */
@@ -220,6 +255,7 @@ export class GroupRegistry {
   private readonly listener: GroupListener;
   private readonly sessions = new Map<string, SessionGroup>();
   private anchors: GroupAnchor[] = [];
+  private anchorsDirty = false;
   private review: ReviewGroup[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private readonly now: () => number;
@@ -315,7 +351,7 @@ export class GroupRegistry {
         }
       }
       const allTabs = await this.call(this.api.tabs.query({}));
-      const liveGroupOf = new Map(allTabs.map((tab) => [tab.id, tab.groupId]));
+      const liveTabOf = new Map(allTabs.map((tab) => [tab.id, tab]));
       this.pendingDiscards.clear();
       const rawDiscards = session[PENDING_DISCARD_KEY];
       if (Array.isArray(rawDiscards)) {
@@ -328,12 +364,14 @@ export class GroupRegistry {
           if (parsed === undefined) {
             continue;
           }
-          const liveGroupId = liveGroupOf.get(parsed.tabId);
-          if (liveGroupId === undefined) {
+          const liveTab = liveTabOf.get(parsed.tabId);
+          if (liveTab === undefined || liveTab.pinned === true) {
             continue;
           }
           if (
-            parsed.groupId === NO_GROUP ? liveGroupId === NO_GROUP : liveGroupId === parsed.groupId
+            parsed.groupId === NO_GROUP
+              ? liveTab.groupId === NO_GROUP
+              : liveTab.groupId === parsed.groupId
           ) {
             this.recordPendingDiscard(parsed.tabId, parsed.groupId);
           }
@@ -341,19 +379,24 @@ export class GroupRegistry {
       }
       this.sessions.clear();
       for (const group of listOf(session[SESSION_KEY], isSessionGroup)) {
-        group.closing = group.closing === true;
-        group.tabs = group.tabs.filter((tab) => {
-          const groupId = liveGroupOf.get(tab.id);
-          if (groupId === undefined) {
-            return false;
-          }
-          return tab.grouped ? groupId === group.groupId : groupId === NO_GROUP;
-        });
-        if (group.closing && group.tabs.length === 0) {
-          this.forget(group);
+        const normalized: SessionGroup = {
+          sessionId: group.sessionId,
+          reclaimDigest: group.reclaimDigest,
+          title: group.title,
+          color: group.color,
+          useTabGroups: group.useTabGroups === true,
+          groupId: group.groupId,
+          closing: group.closing === true,
+          tabs: group.tabs.filter((tab) => {
+            const liveTab = liveTabOf.get(tab.id);
+            return liveTab !== undefined && isOwnedInChrome(tab, group.groupId, liveTab);
+          }),
+        };
+        if (normalized.closing && normalized.tabs.length === 0) {
+          this.forget(normalized);
           continue;
         }
-        this.sessions.set(group.sessionId, group);
+        this.sessions.set(normalized.sessionId, normalized);
       }
       const groups = await this.call(this.api.tabGroups.query({}));
       const live = new Set(groups.map((group) => group.id));
@@ -365,7 +408,12 @@ export class GroupRegistry {
     });
   }
 
-  open(proof: OwnershipProof, title: string, color: string): Promise<{ groupId: number }> {
+  open(
+    proof: OwnershipProof,
+    title: string,
+    color: string,
+    options?: OpenSessionOptions,
+  ): Promise<{ groupId: number }> {
     return this.exclusive(async () => {
       if (proof.generation === "" || !(await isConsistent(proof))) {
         throw new ExtensionError("unauthorized_caller", "generation does not match its digest");
@@ -376,20 +424,25 @@ export class GroupRegistry {
       if (this.sessions.size >= MAX_SESSIONS_PER_PROFILE) {
         throw new ExtensionError("browser_unavailable", "too many sessions on this profile");
       }
+      const useTabGroups = options?.useTabGroups === true;
       const session: SessionGroup = {
         sessionId: proof.sessionId,
         reclaimDigest: proof.reclaimDigest,
         title: groupTitle(title, proof.reclaimDigest),
         color: GROUP_COLORS.includes(color) ? color : "blue",
+        useTabGroups,
         groupId: NO_GROUP,
         tabs: [],
         closing: false,
       };
       this.sessions.set(session.sessionId, session);
-      // Saved before the group exists: a crash must never leave a group nobody recognizes.
-      this.anchors = [...this.anchors, session]
-        .slice(-MAX_ANCHORS)
-        .map((entry) => ({ title: entry.title, reclaimDigest: entry.reclaimDigest }));
+      if (useTabGroups) {
+        // Saved before the group exists: a crash must never leave a group nobody recognizes.
+        this.anchors = [...this.anchors, session]
+          .slice(-MAX_ANCHORS)
+          .map((entry) => ({ title: entry.title, reclaimDigest: entry.reclaimDigest }));
+        this.anchorsDirty = true;
+      }
       try {
         await this.addTab(session, "about:blank");
       } catch (error) {
@@ -420,6 +473,9 @@ export class GroupRegistry {
       const session = this.active(sessionId);
       const tab = (await this.liveTabs(session)).find((entry) => entry.id === tabId);
       if (tab === undefined) {
+        if (session.tabs.some((entry) => entry.id === tabId)) {
+          await this.drop(session, tabId);
+        }
         throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
       }
       // Always, not only for the last tab: another tab can leave the group at any moment, and
@@ -438,18 +494,21 @@ export class GroupRegistry {
         }
         tab.grouped = false;
         await this.save();
-      } else {
-        const live = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-        if (live === undefined) {
-          await this.drop(session, tabId);
-          return true;
-        }
-        if (live.groupId !== NO_GROUP) {
-          await this.drop(session, tabId);
-          throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
-        }
       }
-      const survivors = await this.removeTabs([tabId], session.groupId);
+      const live = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
+      if (live === undefined) {
+        await this.drop(session, tabId);
+        return true;
+      }
+      if (live.pinned === true || live.groupId !== NO_GROUP) {
+        await this.drop(session, tabId);
+        throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
+      }
+      const { survivors, released } = await this.removeTabs([tabId], session.groupId);
+      if (released.includes(tabId)) {
+        await this.drop(session, tabId);
+        throw new ExtensionError("unauthorized_caller", "tab does not belong to this session");
+      }
       session.tabs = session.tabs.filter((entry) => entry.id !== tabId || survivors.length > 0);
       await this.save();
       if (survivors.length === 0) {
@@ -577,7 +636,11 @@ export class GroupRegistry {
   dismissReview(): Promise<void> {
     return this.exclusive(async () => {
       const digests = new Set(this.review.map((entry) => entry.reclaimDigest));
+      const before = this.anchors.length;
       this.anchors = this.anchors.filter((anchor) => !digests.has(anchor.reclaimDigest));
+      if (this.anchors.length !== before) {
+        this.anchorsDirty = true;
+      }
       this.review = [];
       await this.save();
     });
@@ -618,14 +681,17 @@ export class GroupRegistry {
       if (tabId === undefined || this.sessionOf(tabId) !== undefined) {
         return;
       }
-      if (isBrowserInternalTab(tab)) {
+      if (tab.pinned === true || isBrowserInternalTab(tab)) {
         return;
       }
       const liveTab = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-      if (liveTab === undefined || isBrowserInternalTab(liveTab)) {
+      if (liveTab === undefined || liveTab.pinned === true || isBrowserInternalTab(liveTab)) {
         return;
       }
       const effectiveGroupId = liveTab.groupId;
+      if (effectiveGroupId === NO_GROUP && isBrowserCreatedLoadingBlankTab(tab)) {
+        return;
+      }
       const session = this.sessions.get(this.sessionOf(openerTabId) ?? "");
       if (session === undefined) {
         const tombstone = this.liveTombstone(openerTabId);
@@ -637,7 +703,11 @@ export class GroupRegistry {
         }
         return;
       }
-      if (effectiveGroupId !== NO_GROUP && effectiveGroupId !== session.groupId) {
+      if (
+        session.useTabGroups
+          ? effectiveGroupId !== NO_GROUP && effectiveGroupId !== session.groupId
+          : effectiveGroupId !== NO_GROUP
+      ) {
         return;
       }
       const openerEntry = session.tabs.find((entry) => entry.id === openerTabId);
@@ -669,41 +739,71 @@ export class GroupRegistry {
       await this.discard(tabId, undefined, session.groupId);
       return;
     }
+    const liveTab = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
+    if (liveTab === undefined || liveTab.pinned === true) {
+      return;
+    }
+    if (
+      session.useTabGroups
+        ? liveTab.groupId !== NO_GROUP && liveTab.groupId !== session.groupId
+        : liveTab.groupId !== NO_GROUP
+    ) {
+      return;
+    }
     const entry: OwnedTab = { id: tabId, grouped: false };
     session.tabs.push(entry);
     await this.save();
-    try {
-      await this.joinGroup(session, entry);
-    } catch {
-      // Popup windows cannot hold groups. The tab stays owned through its recorded ID.
+    if (session.useTabGroups) {
+      try {
+        await this.joinGroup(session, entry);
+      } catch {
+        // Popup windows cannot hold groups. The tab stays owned through its recorded ID.
+      }
+      await this.save();
     }
-    await this.save();
-    this.listener.onAdopted(session.sessionId, await this.call(this.api.tabs.get(tabId)));
+    const refreshed = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
+    if (refreshed === undefined || !isOwnedInChrome(entry, session.groupId, refreshed)) {
+      await this.drop(session, tabId);
+      return;
+    }
+    this.listener.onAdopted(session.sessionId, refreshed);
   }
 
   /** Release a tab that the owner dragged out of its group (or moved into an owner group). */
   regrouped(tabId: number): Promise<void> {
     return this.exclusive(async () => {
-      const pendingGroup = this.pendingDiscards.get(tabId);
-      if (pendingGroup !== undefined) {
-        const live = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-        const matches =
-          live !== undefined &&
-          (pendingGroup === NO_GROUP ? live.groupId === NO_GROUP : live.groupId === pendingGroup);
-        if (!matches) {
-          this.pendingDiscards.delete(tabId);
-          await this.save();
-        }
-      }
-      const session = this.sessions.get(this.sessionOf(tabId) ?? "");
-      if (session === undefined) {
-        return;
-      }
-      const live = await this.liveTabs(session);
-      if (!live.some((tab) => tab.id === tabId)) {
-        await this.drop(session, tabId);
-      }
+      await this.releaseIfUnownedLocked(tabId);
     });
+  }
+
+  /** Release a tab immediately when the owner pins it. Never closes, unpins, or ungroups it. */
+  tabPinned(tabId: number): Promise<void> {
+    return this.exclusive(async () => {
+      await this.releaseIfUnownedLocked(tabId);
+    });
+  }
+
+  private async releaseIfUnownedLocked(tabId: number): Promise<void> {
+    const pendingGroup = this.pendingDiscards.get(tabId);
+    if (pendingGroup !== undefined) {
+      const live = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
+      const matches =
+        live !== undefined &&
+        live.pinned !== true &&
+        (pendingGroup === NO_GROUP ? live.groupId === NO_GROUP : live.groupId === pendingGroup);
+      if (!matches) {
+        this.pendingDiscards.delete(tabId);
+        await this.save();
+      }
+    }
+    const session = this.sessions.get(this.sessionOf(tabId) ?? "");
+    if (session === undefined) {
+      return;
+    }
+    const live = await this.liveTabs(session);
+    if (!live.some((tab) => tab.id === tabId)) {
+      await this.drop(session, tabId);
+    }
   }
 
   tabRemoved(tabId: number): Promise<void> {
@@ -813,13 +913,10 @@ export class GroupRegistry {
   /** Recorded tabs that Chrome still shows where this extension put them. */
   private async liveTabs(session: SessionGroup): Promise<OwnedTab[]> {
     const all = await this.call(this.api.tabs.query({}));
-    const groupOf = new Map(all.map((tab) => [tab.id, tab.groupId]));
+    const liveTabOf = new Map(all.map((tab) => [tab.id, tab]));
     return session.tabs.filter((tab) => {
-      const groupId = groupOf.get(tab.id);
-      if (groupId === undefined) {
-        return false;
-      }
-      return tab.grouped ? groupId === session.groupId : groupId === NO_GROUP;
+      const live = liveTabOf.get(tab.id);
+      return live !== undefined && isOwnedInChrome(tab, session.groupId, live);
     });
   }
 
@@ -828,8 +925,10 @@ export class GroupRegistry {
     const entry: OwnedTab = { id: tabIdOf(tab), grouped: false };
     session.tabs.push(entry);
     await this.save();
-    await this.joinGroup(session, entry);
-    await this.save();
+    if (session.useTabGroups) {
+      await this.joinGroup(session, entry);
+      await this.save();
+    }
     return tab;
   }
 
@@ -880,27 +979,24 @@ export class GroupRegistry {
     );
   }
 
-  /** Ungroup per tab, then remove, then read back. Never closes tabs the owner moved out. */
+  /** Ungroup per tab, then remove, then read back. Never closes tabs the owner moved or pinned. */
   private async removeOwned(
     session: SessionGroup,
     trackedBefore?: readonly OwnedTab[],
   ): Promise<CleanupRetryResult> {
     session.closing = true;
     const all = await this.call(this.api.tabs.query({}));
-    const liveGroupOf = new Map(all.map((tab) => [tab.id, tab.groupId]));
+    const liveTabOf = new Map(all.map((tab) => [tab.id, tab]));
     const initialTabs = trackedBefore ?? session.tabs;
     const releasedIds = new Set<number>();
     const stillOwned: OwnedTab[] = [];
 
     for (const tab of session.tabs) {
-      const liveGroupId = liveGroupOf.get(tab.id);
-      if (liveGroupId === undefined) {
+      const live = liveTabOf.get(tab.id);
+      if (live === undefined) {
         continue;
       }
-      const ownedInChrome = tab.grouped
-        ? liveGroupId === session.groupId
-        : liveGroupId === NO_GROUP;
-      if (!ownedInChrome) {
+      if (!isOwnedInChrome(tab, session.groupId, live)) {
         releasedIds.add(tab.id);
         continue;
       }
@@ -911,15 +1007,15 @@ export class GroupRegistry {
     const ungroupFailed = new Set<number>();
     const removable: number[] = [];
     // Removing the last tab of a group leaves a ghost in Chrome's saved tab groups. Re-verify
-    // each tab's live group immediately before ungrouping so a tab the owner dragged out (to
-    // `NO_GROUP` or another group) is released and never ungrouped from its new group or closed.
+    // each tab's live group and pin state immediately before ungrouping so a tab the owner pinned
+    // or dragged out (to `NO_GROUP` or another group) is released and never ungrouped or closed.
     for (const tab of session.tabs) {
       if (!tab.grouped) {
         const live = await this.call(this.api.tabs.get(tab.id)).catch(() => undefined);
         if (live === undefined) {
           continue;
         }
-        if (live.groupId !== NO_GROUP) {
+        if (live.pinned === true || live.groupId !== NO_GROUP) {
           releasedIds.add(tab.id);
           continue;
         }
@@ -941,14 +1037,14 @@ export class GroupRegistry {
     let finalRemovable = removable;
     if (removable.length > 1) {
       const currentTabs = await this.call(this.api.tabs.query({}));
-      const currentGroupOf = new Map(currentTabs.map((tab) => [tab.id, tab.groupId]));
+      const currentTabOf = new Map(currentTabs.map((tab) => [tab.id, tab]));
       finalRemovable = [];
       for (const id of removable) {
-        const currentGroupId = currentGroupOf.get(id);
-        if (currentGroupId === undefined) {
+        const current = currentTabOf.get(id);
+        if (current === undefined) {
           continue;
         }
-        if (currentGroupId !== NO_GROUP) {
+        if (current.pinned === true || current.groupId !== NO_GROUP) {
           releasedIds.add(id);
           continue;
         }
@@ -960,11 +1056,16 @@ export class GroupRegistry {
     );
     await this.save();
 
-    const removeSurvivors =
-      finalRemovable.length > 0 ? await this.removeTabs(finalRemovable, session.groupId) : [];
+    const removeResult =
+      finalRemovable.length > 0
+        ? await this.removeTabs(finalRemovable, session.groupId)
+        : { survivors: [], released: [] };
+    for (const id of removeResult.released) {
+      releasedIds.add(id);
+    }
     const survivingTabs = session.tabs
       .map((tab) => tab.id)
-      .filter((id) => ungroupFailed.has(id) || removeSurvivors.includes(id));
+      .filter((id) => ungroupFailed.has(id) || removeResult.survivors.includes(id));
     session.tabs = session.tabs.filter((tab) => survivingTabs.includes(tab.id));
 
     for (const tabId of releasedIds) {
@@ -979,10 +1080,11 @@ export class GroupRegistry {
   }
 
   /**
-   * Re-verify `live.groupId === expectedGroupId` before ungrouping `tabId`.
+   * Re-verify `live.pinned !== true && live.groupId === expectedGroupId` before ungrouping `tabId`.
    *
-   * Returns `"released_or_gone"` whenever the tab closed or moved out of `expectedGroupId`
-   * (to `NO_GROUP` or another group), so an owner-claimed tab is never ungrouped or closed.
+   * Returns `"released_or_gone"` whenever the tab closed, was pinned, or moved out of
+   * `expectedGroupId` (to `NO_GROUP` or another group), so an owner-claimed tab is never ungrouped
+   * or closed.
    */
   private async attemptUngroupOwnedTab(
     tabId: number,
@@ -990,7 +1092,7 @@ export class GroupRegistry {
   ): Promise<UngroupOwnedAttempt> {
     for (let attempt = 1; ; attempt += 1) {
       const live = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-      if (live === undefined || live.groupId !== expectedGroupId) {
+      if (live === undefined || live.pinned === true || live.groupId !== expectedGroupId) {
         return { status: "released_or_gone", live: live !== undefined };
       }
       try {
@@ -998,7 +1100,7 @@ export class GroupRegistry {
         return { status: "ungrouped" };
       } catch (error) {
         const after = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-        if (after === undefined || after.groupId !== expectedGroupId) {
+        if (after === undefined || after.pinned === true || after.groupId !== expectedGroupId) {
           return { status: "released_or_gone", live: after !== undefined };
         }
         if (attempt >= RETRIES) {
@@ -1020,9 +1122,10 @@ export class GroupRegistry {
   /**
    * Close a popup that no session may keep. It can have inherited the group of its opener.
    *
-   * Never ungroups or closes a tab in an unrelated group, never removes a still-grouped tab if
-   * ungrouping failed (preventing saved-tab-group ghosts), and tracks surviving popups on any
-   * closing session or in `storage.session` (`pendingDiscardTabs`) for bounded cleanup retries.
+   * Never ungroups or closes a pinned tab or a tab in an unrelated group, never removes a
+   * still-grouped tab if ungrouping failed (preventing saved-tab-group ghosts), and tracks
+   * surviving popups on any closing session or in `storage.session` (`pendingDiscardTabs`) for
+   * bounded cleanup retries.
    */
   private async discard(
     tabId: number,
@@ -1030,7 +1133,7 @@ export class GroupRegistry {
     expectedGroupId = NO_GROUP,
   ): Promise<boolean> {
     const tab = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-    if (tab === undefined) {
+    if (tab === undefined || tab.pinned === true) {
       return true;
     }
     const allowedGroupId =
@@ -1048,7 +1151,7 @@ export class GroupRegistry {
         return false;
       }
     }
-    const survivors = await this.removeTabs([tabId], tab.groupId);
+    const { survivors } = await this.removeTabs([tabId], tab.groupId);
     if (survivors.length > 0) {
       await this.trackDiscardedSurvivor(tabId, NO_GROUP, closingSession);
       return false;
@@ -1061,7 +1164,7 @@ export class GroupRegistry {
     expectedGroupId: number,
   ): Promise<"closed" | "released_or_gone" | "survived"> {
     const tab = await this.call(this.api.tabs.get(tabId)).catch(() => undefined);
-    if (tab === undefined) {
+    if (tab === undefined || tab.pinned === true) {
       return "released_or_gone";
     }
     if (expectedGroupId === NO_GROUP) {
@@ -1083,7 +1186,10 @@ export class GroupRegistry {
       this.pendingDiscards.set(tabId, NO_GROUP);
       await this.save();
     }
-    const survivors = await this.removeTabs([tabId], expectedGroupId);
+    const { survivors, released } = await this.removeTabs([tabId], expectedGroupId);
+    if (released.includes(tabId)) {
+      return "released_or_gone";
+    }
     return survivors.length === 0 ? "closed" : "survived";
   }
 
@@ -1127,32 +1233,63 @@ export class GroupRegistry {
     }
   }
 
-  private async removeTabs(tabIds: number[], groupId = NO_GROUP): Promise<number[]> {
+  private async removeTabs(
+    tabIds: number[],
+    groupId = NO_GROUP,
+  ): Promise<{ readonly survivors: number[]; readonly released: number[] }> {
     if (tabIds.length === 0) {
-      return [];
+      return { survivors: [], released: [] };
     }
     this.bury(tabIds, groupId);
     await this.saveTombstones().catch(() => undefined);
+    const releasedSet = new Set<number>();
     // One call per tab: Chrome stops a batch at the first tab that no longer exists.
+    // Re-verify `pinned !== true && groupId === NO_GROUP` right before removal so a concurrent
+    // owner pin or move into a personal tab group never closes an owner-claimed tab.
     await Promise.allSettled(
-      tabIds.map((id) => withTimeout(this.api.tabs.remove([id]), REMOVE_TIMEOUT_MS, "tab removal")),
+      tabIds.map(async (id) => {
+        let live: ChromeTab;
+        try {
+          live = await this.call(this.api.tabs.get(id));
+        } catch (error) {
+          if (isAlreadyDetachedError(error)) {
+            return;
+          }
+          throw error;
+        }
+        if (live.pinned === true || live.groupId !== NO_GROUP) {
+          releasedSet.add(id);
+          return;
+        }
+        await withTimeout(this.api.tabs.remove([id]), REMOVE_TIMEOUT_MS, "tab removal");
+      }),
     );
-    let survivors: number[] = [];
-    for (let attempt = 1; ; attempt += 1) {
-      const live = new Set((await this.call(this.api.tabs.query({}))).map((tab) => tab.id));
-      survivors = tabIds.filter((id) => live.has(id));
-      if (survivors.length === 0 || attempt >= RETRIES) {
-        break;
+    const released = tabIds.filter((id) => releasedSet.has(id));
+    if (released.length > 0) {
+      for (const id of released) {
+        this.recentlyClosedTabs.delete(id);
       }
-      await delay(RETRY_DELAY_MS);
+      await this.saveTombstones().catch(() => undefined);
     }
-    const removedIds = tabIds.filter((id) => !survivors.includes(id));
+    const attempted = tabIds.filter((id) => !releasedSet.has(id));
+    let survivors: number[] = [];
+    if (attempted.length > 0) {
+      for (let attempt = 1; ; attempt += 1) {
+        const live = new Set((await this.call(this.api.tabs.query({}))).map((tab) => tab.id));
+        survivors = attempted.filter((id) => live.has(id));
+        if (survivors.length === 0 || attempt >= RETRIES) {
+          break;
+        }
+        await delay(RETRY_DELAY_MS);
+      }
+    }
+    const removedIds = attempted.filter((id) => !survivors.includes(id));
     if (removedIds.length > 0) {
       // Refresh tombstones after Chrome confirms removal so the full TTL runs post-confirmation.
       this.bury(removedIds, groupId);
       await this.saveTombstones().catch(() => undefined);
     }
-    return survivors;
+    return { survivors, released };
   }
 
   private liveTombstone(
@@ -1219,7 +1356,11 @@ export class GroupRegistry {
 
   private forget(session: SessionGroup): void {
     this.sessions.delete(session.sessionId);
+    const before = this.anchors.length;
     this.anchors = this.anchors.filter((anchor) => anchor.reclaimDigest !== session.reclaimDigest);
+    if (this.anchors.length !== before) {
+      this.anchorsDirty = true;
+    }
   }
 
   private quarantine(group: ChromeTabGroup): boolean {
@@ -1241,7 +1382,10 @@ export class GroupRegistry {
         [PENDING_DISCARD_KEY]: this.serializedPendingDiscards(),
       }),
     );
-    await this.call(this.api.storage.local.set({ [ANCHOR_KEY]: this.anchors }));
+    if (this.anchorsDirty) {
+      await this.call(this.api.storage.local.set({ [ANCHOR_KEY]: this.anchors }));
+      this.anchorsDirty = false;
+    }
   }
 }
 

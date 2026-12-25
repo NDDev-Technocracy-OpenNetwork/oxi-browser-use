@@ -229,14 +229,20 @@ describe("connection", () => {
 });
 
 describe("sessions and CDP", () => {
-  test("opens, controls, and closes a session with verified cleanup", async () => {
+  test("opens, controls, and closes an ungrouped ephemeral session by default with verified cleanup and action badge", async () => {
     const { chrome } = await start();
     const userTab = chrome.openUserTab("https://mail.example/");
     const { proof, opened, tabId } = await openSession(chrome);
     expect(opened.tabs).toEqual([
       { tab_id: tabId, target_id: `target-${tabId}`, url: "about:blank", title: "about:blank" },
     ]);
-    expect(chrome.groups.has(opened.group_id ?? -1)).toBe(true);
+    expect(opened.group_id).toBe(-1);
+    expect(chrome.groups.size).toBe(0);
+    expect(chrome.groupCalls).toBe(0);
+    expect(chrome.groupUpdateCalls).toBe(0);
+    expect("groupAnchors" in chrome.local.data).toBe(false);
+    expect(chrome.tabs.get(tabId)?.active).toBe(false);
+    expect(chrome.badges.get(-1)).toBe("1");
 
     const created = await cdp(chrome, {
       session_id: "s1",
@@ -245,6 +251,7 @@ describe("sessions and CDP", () => {
       params: { url: "https://example.com/" },
     });
     const second = (created.result?.tab as TabInfo | undefined)?.tab_id ?? -1;
+    expect(chrome.groupCalls).toBe(0);
     const closed = await cdp(chrome, {
       session_id: "s1",
       tab_id: second,
@@ -267,6 +274,176 @@ describe("sessions and CDP", () => {
     });
     expect(chrome.liveTabIds()).toEqual([userTab]);
     expect(chrome.ghosts).toEqual([]);
+    expect(chrome.badges.get(-1)).toBe("");
+  });
+
+  test("releases an ungrouped agent tab immediately when pinned or moved into a personal group and respects opt-in useTabGroups policy", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome, "s1");
+    const created = await cdp(chrome, {
+      session_id: "s1",
+      tab_id: null,
+      method: "Target.createTarget",
+      params: { url: "https://example.com/group-me" },
+    });
+    const groupMeId = (created.result?.tab as TabInfo | undefined)?.tab_id ?? -1;
+    const created2 = await cdp(chrome, {
+      session_id: "s1",
+      tab_id: null,
+      method: "Target.createTarget",
+      params: { url: "https://example.com/close-me" },
+    });
+    const closeMeId = (created2.result?.tab as TabInfo | undefined)?.tab_id ?? -1;
+    expect(chrome.groupCalls).toBe(0);
+    expect(chrome.badges.get(-1)).toBe("1");
+
+    // 1. Owner pins `tabId` -> immediately released, CDP refused, never closed or unpinned.
+    await chrome.api.tabs.update(tabId, { pinned: true });
+    await settle();
+    expect(
+      (await cdp(chrome, { session_id: "s1", tab_id: tabId, method: "Runtime.evaluate" })).error
+        ?.code,
+    ).toBe("unauthorized_caller");
+
+    // 2. Owner drags `groupMeId` into a personal group -> immediately released, CDP refused, never closed or ungrouped.
+    const ownerBase = chrome.openUserTab("https://owner.example/");
+    const ownerGroupId = await chrome.api.tabs.group({ tabIds: [ownerBase, groupMeId] });
+    await settle();
+    expect(
+      (await cdp(chrome, { session_id: "s1", tab_id: groupMeId, method: "Runtime.evaluate" })).error
+        ?.code,
+    ).toBe("unauthorized_caller");
+
+    // 3. Closing `s1` closes only `closeMeId`; pinned & owner-grouped tabs stay intact.
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    expect(chrome.port.ofType("cleanup_report").at(-1)).toMatchObject({
+      closed_tabs: [closeMeId],
+      surviving_tabs: [],
+    });
+    expect(chrome.liveTabIds().toSorted()).toEqual([tabId, ownerBase, groupMeId].toSorted());
+    expect(chrome.tabs.get(tabId)?.pinned).toBe(true);
+    expect(chrome.tabs.get(groupMeId)?.groupId).toBe(ownerGroupId);
+    expect(chrome.badges.get(-1)).toBe("");
+
+    // 4. Opt-in popup.useTabGroups=true creates labeled Chrome tab groups and honors managed lock.
+    expect((await popup(chrome, "popup.state")).state).toMatchObject({
+      useTabGroups: false,
+      useTabGroupsLocked: false,
+    });
+    const optedIn = await popup(chrome, "popup.useTabGroups", true);
+    expect(optedIn.state.useTabGroups).toBe(true);
+    const grouped = await openSession(chrome, "s-grouped");
+    expect(chrome.groups.has(grouped.opened.group_id ?? -1)).toBe(true);
+    expect(chrome.badges.get(-1)).toBe("1");
+    await host(chrome, { type: "session_close", ...grouped.proof, reason: "normal" });
+    expect(chrome.groups.has(grouped.opened.group_id ?? -1)).toBe(false);
+    expect(chrome.ghosts).toEqual([]);
+    expect(chrome.badges.get(-1)).toBe("");
+
+    chrome.managed.data = { useTabGroups: false };
+    chrome.events.storageChanged.emit({ useTabGroups: {} }, "managed");
+    await settle();
+    const locked = await popup(chrome, "popup.useTabGroups", true);
+    expect(locked.error).toBe("invalid_configuration");
+    expect(locked.state).toMatchObject({ useTabGroups: false, useTabGroupsLocked: true });
+  });
+
+  test("action badge shows active session count and does not overwrite borrowed-tab red badge", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/dashboard");
+
+    const s1 = await openSession(chrome, "badge-1");
+    expect(chrome.badges.get(-1)).toBe("1");
+    const s2 = await openSession(chrome, "badge-2");
+    expect(chrome.badges.get(-1)).toBe("2");
+
+    // Borrowed tab gets its own per-tab "ON" badge; global badge stays non-intrusive.
+    const borrowed = await attachOwnerTab(chrome, { session_id: "badge-borrow" });
+    expect(chrome.badges.get(appTab)).toBe("ON");
+
+    await host(chrome, { type: "session_close", ...s1.proof, reason: "normal" });
+    await host(chrome, { type: "session_close", ...s2.proof, reason: "normal" });
+    expect(chrome.badges.get(-1)).toBe("");
+    expect(chrome.badges.get(appTab)).toBe("ON");
+
+    await host(chrome, {
+      type: "owner_tab_detach",
+      lease_id: "lease-badge-borrow",
+      ...borrowed.proof,
+      reason: "normal",
+    });
+    expect(chrome.badges.get(appTab)).toBe("");
+    expect(chrome.badges.get(-1)).toBe("");
+  });
+
+  test("default ungrouped session adopts page popups without grouping and ignores Ctrl+T, pinned, and personal-group tabs", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome, "s-ungrouped-popups");
+    expect(chrome.groupCalls).toBe(0);
+
+    // 1. Page-initiated popup (`webNavigation.onCreatedNavigationTarget`) is adopted without grouping.
+    const navPopupId = chrome.openUserTab("https://example.com/nav-popup", -1, tabId);
+    chrome.events.navigationTarget.emit({
+      sourceTabId: tabId,
+      tabId: navPopupId,
+      url: "https://example.com/nav-popup",
+    });
+
+    // 2. Blank same-window popup (`window.open("", "_blank")`) is adopted via `tabs.onCreated` without grouping.
+    const blankPopupId = chrome.openUserTab("", -1, tabId);
+    const blankTab = chrome.tabs.get(blankPopupId);
+    if (blankTab !== undefined) {
+      chrome.events.tabCreated.emit({ ...blankTab });
+    }
+
+    // 3. Ctrl+T (`chrome://newtab/`), `about:newtab`, browser-created loading `about:blank`
+    //    (e.g. `Target.createTarget`), pinned tab, and tab in a personal group are NEVER adopted.
+    const ctrlT = chrome.openUserTab("", -1, tabId);
+    const ctrlTTab = chrome.tabs.get(ctrlT);
+    if (ctrlTTab !== undefined) {
+      ctrlTTab.pendingUrl = "chrome://newtab/";
+      chrome.events.tabCreated.emit({ ...ctrlTTab });
+    }
+    const loadingBlank = chrome.openUserTab("", -1, tabId);
+    const loadingBlankTab = chrome.tabs.get(loadingBlank);
+    if (loadingBlankTab !== undefined) {
+      loadingBlankTab.status = "loading";
+      loadingBlankTab.pendingUrl = "about:blank";
+      chrome.events.tabCreated.emit({ ...loadingBlankTab });
+    }
+    const aboutNew = chrome.openUserTab("about:newtab", -1, tabId);
+    const aboutNewTab = chrome.tabs.get(aboutNew);
+    if (aboutNewTab !== undefined) {
+      chrome.events.tabCreated.emit({ ...aboutNewTab });
+    }
+    const pinnedNew = chrome.openUserTab("", -1, tabId, true);
+    const pinnedNewTab = chrome.tabs.get(pinnedNew);
+    if (pinnedNewTab !== undefined) {
+      chrome.events.tabCreated.emit({ ...pinnedNewTab });
+    }
+    const ownerBase = chrome.openUserTab("https://owner.example/");
+    const ownerGroupId = await chrome.api.tabs.group({ tabIds: [ownerBase] });
+    const callsAfterOwnerGroup = chrome.groupCalls;
+    const ownerGroupedNew = chrome.openUserTab("", ownerGroupId, tabId);
+    const ownerGroupedTab = chrome.tabs.get(ownerGroupedNew);
+    if (ownerGroupedTab !== undefined) {
+      chrome.events.tabCreated.emit({ ...ownerGroupedTab });
+    }
+    await settle();
+
+    // Extension itself made zero `tabs.group` or `tabGroups.update` calls.
+    expect(chrome.groupCalls).toBe(callsAfterOwnerGroup);
+    expect(chrome.groupUpdateCalls).toBe(0);
+
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    const report = chrome.port.ofType("cleanup_report").at(-1);
+    const closedTabs = Array.isArray(report?.closed_tabs) ? (report.closed_tabs as number[]) : [];
+    expect(closedTabs.toSorted()).toEqual([tabId, navPopupId, blankPopupId].toSorted());
+    expect(report?.surviving_tabs).toEqual([]);
+    expect(chrome.liveTabIds().toSorted()).toEqual(
+      [ctrlT, loadingBlank, aboutNew, pinnedNew, ownerBase, ownerGroupedNew].toSorted(),
+    );
   });
 
   test("refuses tabs of the owner and of other sessions", async () => {
@@ -818,6 +995,7 @@ describe("owner controls", () => {
 
   test("Page.close ungroups first and never closes a shared tab", async () => {
     const { chrome } = await start();
+    await popup(chrome, "popup.useTabGroups", true);
     const userTab = chrome.openUserTab("https://mail.example/");
     await chrome.api.tabs.update(userTab, { active: true });
     const { tabId } = await openSession(chrome);
@@ -1899,6 +2077,7 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
   test("adopts blank popups via tabs.onCreated and ignores user new tabs or popups from personal, borrowed, or owner tabs", async () => {
     const { chrome } = await start();
     await popup(chrome, "popup.allowOwnerTabs", true);
+    await popup(chrome, "popup.useTabGroups", true);
     const ownerTab = chrome.openUserTab("https://mail.example/");
     const sharedTab = chrome.openUserTab("https://notes.example/");
     const borrowedTab = chrome.openUserTab("https://app.example/orders");
@@ -2019,7 +2198,9 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
     chrome.openUserTab("https://app.example/dashboard");
 
     // Seed an owner_review group via browser restart (clears storage.session while retaining anchors).
+    await popup(chrome, "popup.useTabGroups", true);
     await openSession(chrome, "restored-review");
+    await popup(chrome, "popup.useTabGroups", false);
     chrome.restart();
     const fresh = cloneChromeForRestart(chrome, true);
     await popup(chrome, "popup.enabled", false);
@@ -2133,7 +2314,9 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
     await popup(chrome, "popup.allowOwnerTabs", true);
     chrome.openUserTab("https://personal.example/");
     chrome.openUserTab("https://app.example/orders");
+    await popup(chrome, "popup.useTabGroups", true);
     await openSession(chrome, "seed-review");
+    await popup(chrome, "popup.useTabGroups", false);
     chrome.restart();
 
     const fresh = cloneChromeForRestart(chrome, true);
@@ -2183,6 +2366,7 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
 
   test("ungrouped agent popup opener never adopts user new tabs or same-window browser tabs while closing genuine popups", async () => {
     const { chrome } = await start();
+    await popup(chrome, "popup.useTabGroups", true);
     const { proof, tabId } = await openSession(chrome, "s1");
 
     // Simulate Chrome refusing `tabs.group` on popup windows (windowId !== 1).
@@ -2257,6 +2441,7 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
 
   test("schedules one-shot CLEANUP_RETRY_ALARM for survivors while connected, host_disabled, or paused and clears it once empty", async () => {
     const { chrome, controller } = await start();
+    await popup(chrome, "popup.useTabGroups", true);
     const ownerTab = chrome.openUserTab("https://owner.example/");
     const orphan = await openSession(chrome, "orphan-1");
     const active = await openSession(chrome, "active-2");
