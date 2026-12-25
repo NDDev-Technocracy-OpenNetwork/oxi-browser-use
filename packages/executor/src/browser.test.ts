@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import {
   evaluateMarkdownFidelity,
   type FixtureServer,
@@ -142,6 +142,28 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
       // Overlay must be removed from DOM after screenshot capture.
       const remainingOverlays = await handle.page.locator('[data-oxi-a11y-overlay="1"]').count();
       expect(remainingOverlays).toBe(0);
+
+      // fullPage labeled capture measures full document dimensions and labels below-fold elements.
+      const fullLabeled = await screenshotWithAccessibilityLabels(handle.page, {
+        fullPage: true,
+        artifactsDir: handle.session.artifactsDir,
+        outputPath: "shots/labeled-full.png",
+        cdpSessions: handle.session.cdpSessions,
+      });
+      expect(fullLabeled.pixelWidth).toBe(1600);
+      expect(fullLabeled.pixelHeight).toBe(4400);
+      expect(fullLabeled.expectedPixelWidth).toBe(1600);
+      expect(fullLabeled.expectedPixelHeight).toBe(4400);
+      expect(fullLabeled.dprDimensionMatch).toBe(true);
+      expect(fullLabeled.scrollPreserved).toBe(true);
+      expect(fullLabeled.clippedBadgeCount).toBe(0);
+      expect(fullLabeled.badges.some((b) => b.name.includes("Below Fold Submit"))).toBe(true);
+      expect(fullLabeled.badges.some((b) => b.name.includes("Fully Clipped Off Card"))).toBe(false);
+      expect(fullLabeled.path !== undefined && existsSync(fullLabeled.path)).toBe(true);
+      if (process.platform !== "win32" && fullLabeled.path !== undefined) {
+        expect(lstatSync(fullLabeled.path).mode & 0o777).toBe(0o600);
+      }
+      expect(await handle.page.locator('[data-oxi-a11y-overlay="1"]').count()).toBe(0);
 
       // Strict CSP (`style-src 'none'; style-src-attr 'none'`) must still render cleanly.
       await handle.page.goto(`${fixtureServer.url}/dashboard-strict-csp`);
@@ -285,6 +307,24 @@ describe("isolated sandboxed Chromium executor E2E (chromiumSandbox: true)", () 
         expect(execRes.ok).toBe(true);
         expect(execRes.output).toBe("CheckoutSummary");
         expect(execRes.steps.some((s) => s.name === "getReactComponentInfo")).toBe(true);
+
+        // Timed-out execution detaches per-execution CDP helpers cleanly and preserves state.
+        const timedOutExec = await engine.execute({
+          id: "live-timeout-cleanup",
+          timeout_ms: 80,
+          code: `
+            state.beforeAbort = "kept";
+            const execDbg = await createDebugger();
+            const execEditor = await createEditor();
+            state.scriptCount = execDbg.listScripts().length + execEditor.listScripts().length;
+            await new Promise((resolve) => setTimeout(resolve, 2_000));
+            return "never";
+          `,
+        });
+        expect(timedOutExec.ok).toBe(false);
+        expect(timedOutExec.aborted).toBe(true);
+        expect(timedOutExec.timed_out).toBe(true);
+        expect(engine.state.beforeAbort).toBe("kept");
       } finally {
         await editor.dispose();
         await dbg.dispose();

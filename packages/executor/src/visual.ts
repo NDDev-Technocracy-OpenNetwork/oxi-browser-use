@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, mkdirSync, openSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { getCDPSession } from "./devtools.ts";
@@ -359,58 +359,122 @@ function roleColorHex(role: string): string {
 /**
  * Build a complete CSP-safe CDP inspector stylesheet positioning all overlay outlines and
  * ref badges via `data-*` attribute selectors (zero inline `style` attributes required).
+ *
+ * Viewport mode (`fullPage: false` / omitted) uses a `position: fixed` `100vw x 100vh`
+ * overlay; `fullPage: true` roots a `position: absolute` overlay at `(0, 0)` sized to the
+ * document so below-fold badges render cleanly without expanding scroll dimensions.
  */
 export function buildBadgeOverlayCss(
   placements: readonly AccessibilityBadgePlacement[],
-  options: { readonly includeCleanCss?: boolean; readonly showOutlines?: boolean } = {},
+  options: {
+    readonly includeCleanCss?: boolean;
+    readonly showOutlines?: boolean;
+    readonly fullPage?: boolean;
+    readonly documentSize?: { readonly width: number; readonly height: number };
+  } = {},
 ): string {
   const rules: string[] = [];
   if (options.includeCleanCss !== false) {
     rules.push(buildCleanCaptureCss());
   }
 
-  rules.push(
-    '[data-oxi-a11y-overlay="1"] {',
-    "  position: fixed !important;",
-    "  inset: 0 !important;",
-    "  width: 100vw !important;",
-    "  height: 100vh !important;",
-    "  pointer-events: none !important;",
-    "  z-index: 2147483647 !important;",
-    "  margin: 0 !important;",
-    "  padding: 0 !important;",
-    "  border: 0 !important;",
-    "  overflow: hidden !important;",
-    "  background: transparent !important;",
-    "  contain: layout style paint !important;",
-    "}",
-    "[data-oxi-a11y-box] {",
-    "  position: fixed !important;",
-    "  box-sizing: border-box !important;",
-    "  pointer-events: none !important;",
-    "  margin: 0 !important;",
-    "  padding: 0 !important;",
-    "  background: transparent !important;",
-    "  border-radius: 2px !important;",
-    "}",
-    "[data-oxi-a11y-badge] {",
-    "  position: fixed !important;",
-    "  box-sizing: border-box !important;",
-    "  pointer-events: none !important;",
-    "  margin: 0 !important;",
-    "  padding: 0 3px !important;",
-    "  display: flex !important;",
-    "  align-items: center !important;",
-    "  justify-content: center !important;",
-    "  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;",
-    "  color: #ffffff !important;",
-    "  border: 1px solid #ffffff !important;",
-    "  border-radius: 3px !important;",
-    "  white-space: nowrap !important;",
-    "  overflow: hidden !important;",
-    "  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35) !important;",
-    "}",
-  );
+  const fullPage = options.fullPage === true;
+  if (fullPage) {
+    const widthRule =
+      options.documentSize !== undefined
+        ? `  width: ${Math.max(1, Math.round(options.documentSize.width))}px !important;`
+        : "  width: 100% !important;";
+    const heightRule =
+      options.documentSize !== undefined
+        ? `  height: ${Math.max(1, Math.round(options.documentSize.height))}px !important;`
+        : "  height: 100% !important;";
+    rules.push(
+      '[data-oxi-a11y-overlay="1"] {',
+      "  position: absolute !important;",
+      "  left: 0 !important;",
+      "  top: 0 !important;",
+      widthRule,
+      heightRule,
+      "  pointer-events: none !important;",
+      "  z-index: 2147483647 !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 !important;",
+      "  border: 0 !important;",
+      "  overflow: hidden !important;",
+      "  background: transparent !important;",
+      "  contain: layout style paint !important;",
+      "}",
+      "[data-oxi-a11y-box] {",
+      "  position: absolute !important;",
+      "  box-sizing: border-box !important;",
+      "  pointer-events: none !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 !important;",
+      "  background: transparent !important;",
+      "  border-radius: 2px !important;",
+      "}",
+      "[data-oxi-a11y-badge] {",
+      "  position: absolute !important;",
+      "  box-sizing: border-box !important;",
+      "  pointer-events: none !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 3px !important;",
+      "  display: flex !important;",
+      "  align-items: center !important;",
+      "  justify-content: center !important;",
+      "  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;",
+      "  color: #ffffff !important;",
+      "  border: 1px solid #ffffff !important;",
+      "  border-radius: 3px !important;",
+      "  white-space: nowrap !important;",
+      "  overflow: hidden !important;",
+      "  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35) !important;",
+      "}",
+    );
+  } else {
+    rules.push(
+      '[data-oxi-a11y-overlay="1"] {',
+      "  position: fixed !important;",
+      "  inset: 0 !important;",
+      "  width: 100vw !important;",
+      "  height: 100vh !important;",
+      "  pointer-events: none !important;",
+      "  z-index: 2147483647 !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 !important;",
+      "  border: 0 !important;",
+      "  overflow: hidden !important;",
+      "  background: transparent !important;",
+      "  contain: layout style paint !important;",
+      "}",
+      "[data-oxi-a11y-box] {",
+      "  position: fixed !important;",
+      "  box-sizing: border-box !important;",
+      "  pointer-events: none !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 !important;",
+      "  background: transparent !important;",
+      "  border-radius: 2px !important;",
+      "}",
+      "[data-oxi-a11y-badge] {",
+      "  position: fixed !important;",
+      "  box-sizing: border-box !important;",
+      "  pointer-events: none !important;",
+      "  margin: 0 !important;",
+      "  padding: 0 3px !important;",
+      "  display: flex !important;",
+      "  align-items: center !important;",
+      "  justify-content: center !important;",
+      "  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;",
+      "  color: #ffffff !important;",
+      "  border: 1px solid #ffffff !important;",
+      "  border-radius: 3px !important;",
+      "  white-space: nowrap !important;",
+      "  overflow: hidden !important;",
+      "  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35) !important;",
+      "}",
+    );
+  }
 
   const showOutlines = options.showOutlines !== false;
   for (const placement of placements) {
@@ -443,6 +507,36 @@ export function buildBadgeOverlayCss(
   return rules.join("\n");
 }
 
+function translateRect(rect: Rect, dx: number, dy: number): Rect {
+  return {
+    x: rect.x + dx,
+    y: rect.y + dy,
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
+/**
+ * Translate viewport-relative badge candidates into full-document coordinates for
+ * `fullPage: true` labeled screenshot captures.
+ */
+export function translateCandidatesToDocument(
+  candidates: readonly BadgeCandidate[],
+  scrollOffset: { readonly x: number; readonly y: number },
+): readonly BadgeCandidate[] {
+  if (scrollOffset.x === 0 && scrollOffset.y === 0) {
+    return candidates;
+  }
+  return candidates.map((candidate) => ({
+    ...candidate,
+    elementBox: translateRect(candidate.elementBox, scrollOffset.x, scrollOffset.y),
+    clippedBox:
+      candidate.clippedBox !== null
+        ? translateRect(candidate.clippedBox, scrollOffset.x, scrollOffset.y)
+        : null,
+  }));
+}
+
 async function readViewportMetrics(page: Page): Promise<ViewportMetrics> {
   return await page.evaluate(() => ({
     width: window.innerWidth,
@@ -451,6 +545,20 @@ async function readViewportMetrics(page: Page): Promise<ViewportMetrics> {
     scrollX: window.scrollX,
     scrollY: window.scrollY,
   }));
+}
+
+async function readDocumentDimensions(
+  page: Page,
+  viewport: { readonly width: number; readonly height: number },
+): Promise<{ readonly width: number; readonly height: number }> {
+  const docSize = await page.evaluate(() => ({
+    scrollWidth: document.documentElement?.scrollWidth ?? 0,
+    scrollHeight: document.documentElement?.scrollHeight ?? 0,
+  }));
+  return {
+    width: Math.max(viewport.width, docSize.scrollWidth),
+    height: Math.max(viewport.height, docSize.scrollHeight),
+  };
 }
 
 async function withInspectorStyleSheet<T>(
@@ -472,6 +580,29 @@ async function withInspectorStyleSheet<T>(
   }
 }
 
+/**
+ * Persist artifact bytes to `filePath` with `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW`
+ * (mode `0o600`) when `fs.constants.O_NOFOLLOW` is supported on the platform, closing
+ * leaf-symlink TOCTOU windows.
+ */
+export function writeFileNoFollow(filePath: string, buffer: Uint8Array): void {
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow;
+  const fd = openSync(filePath, flags, 0o600);
+  try {
+    let offset = 0;
+    while (offset < buffer.length) {
+      const written = writeSync(fd, buffer, offset, buffer.length - offset);
+      if (written <= 0) {
+        throw new Error("short write while persisting screenshot artifact");
+      }
+      offset += written;
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function writeArtifactIfRequested(
   buffer: Buffer,
   options: { readonly outputPath?: string; readonly artifactsDir?: string },
@@ -484,8 +615,9 @@ function writeArtifactIfRequested(
   }
   const contained = resolveContainedArtifactPath(options.artifactsDir, options.outputPath);
   mkdirSync(dirname(contained), { recursive: true });
-  writeFileSync(contained, buffer);
-  return contained;
+  const verified = resolveContainedArtifactPath(options.artifactsDir, options.outputPath);
+  writeFileNoFollow(verified, buffer);
+  return verified;
 }
 
 /**
@@ -624,9 +756,11 @@ async function measureSnapshotCandidates(
   snapshot: SnapshotResult,
   maxLabels: number,
   mainFrameUrl: string,
+  signal?: AbortSignal,
 ): Promise<BadgeCandidate[]> {
   const candidates: BadgeCandidate[] = [];
   for (const target of snapshot.refs.values()) {
+    signal?.throwIfAborted();
     if (candidates.length >= maxLabels) {
       break;
     }
@@ -690,12 +824,25 @@ export async function screenshotWithAccessibilityLabels(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     }));
 
+  const fullPage = options.fullPage === true;
   const before = await readViewportMetrics(page);
+  const captureBounds = fullPage
+    ? await readDocumentDimensions(page, { width: before.width, height: before.height })
+    : { width: before.width, height: before.height };
   const maxLabels = options.maxLabels ?? 150;
-  const candidates = await measureSnapshotCandidates(cdp, snapshot, maxLabels, page.url());
+  const rawCandidates = await measureSnapshotCandidates(
+    cdp,
+    snapshot,
+    maxLabels,
+    page.url(),
+    options.signal,
+  );
+  const candidates = fullPage
+    ? translateCandidatesToDocument(rawCandidates, { x: before.scrollX, y: before.scrollY })
+    : rawCandidates;
   const { placements, clippedBadgeCount, skippedOffscreenCount } = computeBadgePlacements(
     candidates,
-    { width: before.width, height: before.height },
+    captureBounds,
     options.edgePadding !== undefined ? { padding: options.edgePadding } : {},
   );
 
@@ -703,6 +850,8 @@ export async function screenshotWithAccessibilityLabels(
   const overlayCss = buildBadgeOverlayCss(placements, {
     includeCleanCss: true,
     showOutlines,
+    fullPage,
+    ...(fullPage ? { documentSize: captureBounds } : {}),
   });
 
   const refsToRender = placements.map((p) => p.ref);
@@ -760,8 +909,9 @@ export async function screenshotWithAccessibilityLabels(
 
   const after = await readViewportMetrics(page);
   const { width: pixelWidth, height: pixelHeight } = readPngDimensions(buffer);
-  const expectedCssWidth = options.clip?.width ?? before.width;
-  const expectedCssHeight = options.clip?.height ?? before.height;
+  const expectedCssWidth = options.clip?.width ?? (fullPage ? captureBounds.width : before.width);
+  const expectedCssHeight =
+    options.clip?.height ?? (fullPage ? captureBounds.height : before.height);
   const expectedPixelWidth = Math.round(expectedCssWidth * before.devicePixelRatio);
   const expectedPixelHeight = Math.round(expectedCssHeight * before.devicePixelRatio);
   const dprDimensionMatch =

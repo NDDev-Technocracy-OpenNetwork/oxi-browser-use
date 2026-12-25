@@ -4,7 +4,7 @@
 //! targets over pluggable [`RemoteTransport`] adapters while keeping browser
 //! execution strictly beside the target browser.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -189,27 +189,68 @@ impl ScopedCiGrant {
     }
 }
 
+/// Contextual token, transport peer, and clock parameters for
+/// [`CallerPolicy::authorize_with_context`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuthorizationContext<'a> {
+    /// Optional out-of-band authorization token overriding any embedded `:token` suffix.
+    pub explicit_token: Option<&'a str>,
+    /// Optional transport-authenticated peer device identifier bound to the caller's socket.
+    pub trusted_peer_device: Option<&'a str>,
+    /// Optional Unix timestamp in milliseconds for grant expiry evaluation (`None` uses now).
+    pub now_unix_ms: Option<u64>,
+}
+
 /// Fail-closed authorization policy enforced by [`HubRouter`].
 ///
 /// Authorizes:
-/// 1. Explicitly listed owned interactive hosts (`scoped_ci_task == false`).
+/// 1. Explicitly listed owned interactive hosts (`scoped_ci_task == false`), optionally
+///    bound to per-host SHA-256 tokens (`owned_host_tokens`) and/or a transport-authenticated
+///    peer identity on [`HubRouterServer`].
 /// 2. Scoped CI/burst tasks (`scoped_ci_task == true`) matching an explicit [`ScopedCiGrant`]
 ///    (and constant-time SHA-256 token verification when configured).
 ///
 /// Denies arbitrary untrusted CI jobs, unlisted hosts, and explicitly denied hosts
 /// fail-closed with [`Refusal::UnauthorizedCaller`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallerPolicy {
     /// Owned interactive hosts permitted to initiate non-CI sessions.
     #[serde(default)]
     pub owned_hosts: Vec<String>,
+    /// Optional per-owned-host lowercase 64-char SHA-256 hex token digests required to
+    /// authenticate non-CI callers claiming those owned hosts.
+    #[serde(default)]
+    pub owned_host_tokens: BTreeMap<String, String>,
     /// Explicitly denied caller hosts (overrides all other rules).
     #[serde(default)]
     pub deny_hosts: Vec<String>,
     /// Explicit grants for scoped CI/burst tasks.
     #[serde(default)]
     pub scoped_ci_grants: Vec<ScopedCiGrant>,
+    /// Whether unauthenticated wire `Revoke` calls (with neither caller nor transport peer
+    /// identity) are allowed.
+    ///
+    /// Defaults to `true` for backward-compatible local private `0600` sockets. Set to `false`
+    /// on shared or remotely reachable routers to require authenticated caller or peer identity.
+    #[serde(default = "default_allow_unauthenticated_revoke")]
+    pub allow_unauthenticated_revoke: bool,
+}
+
+const fn default_allow_unauthenticated_revoke() -> bool {
+    true
+}
+
+impl Default for CallerPolicy {
+    fn default() -> Self {
+        Self {
+            owned_hosts: Vec::new(),
+            owned_host_tokens: BTreeMap::new(),
+            deny_hosts: Vec::new(),
+            scoped_ci_grants: Vec::new(),
+            allow_unauthenticated_revoke: default_allow_unauthenticated_revoke(),
+        }
+    }
 }
 
 impl CallerPolicy {
@@ -235,6 +276,41 @@ impl CallerPolicy {
         self
     }
 
+    /// Replace per-owned-host SHA-256 hex token digests.
+    #[must_use]
+    pub fn with_owned_host_tokens(mut self, tokens: BTreeMap<String, String>) -> Self {
+        self.owned_host_tokens = tokens;
+        self
+    }
+
+    /// Require callers claiming `host` on the non-CI path to present a token whose SHA-256
+    /// hex digest matches `digest`.
+    #[must_use]
+    pub fn with_owned_host_token_sha256(
+        mut self,
+        host: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> Self {
+        self.owned_host_tokens.insert(host.into(), digest.into());
+        self
+    }
+
+    /// Require callers claiming `host` on the non-CI path to present `secret`, storing only
+    /// its SHA-256 hex digest.
+    #[must_use]
+    pub fn with_owned_host_token_secret(mut self, host: impl Into<String>, secret: &[u8]) -> Self {
+        self.owned_host_tokens
+            .insert(host.into(), recovery_digest_hex(secret));
+        self
+    }
+
+    /// Configure whether unauthenticated wire `Revoke` calls are permitted.
+    #[must_use]
+    pub const fn with_revoke_policy(mut self, allow_unauthenticated_revoke: bool) -> Self {
+        self.allow_unauthenticated_revoke = allow_unauthenticated_revoke;
+        self
+    }
+
     /// Add explicitly denied caller hosts.
     #[must_use]
     pub fn with_deny_hosts(mut self, hosts: Vec<String>) -> Self {
@@ -249,12 +325,22 @@ impl CallerPolicy {
         self
     }
 
-    /// Validate all hosts and scoped CI grants.
+    /// Validate all hosts, owned-host token digests, and scoped CI grants.
     pub fn validate(&self) -> Result<(), Refusal> {
         for host in &self.owned_hosts {
             validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
                 detail: format!("invalid owned_hosts entry: {err}"),
             })?;
+        }
+        for (host, digest) in &self.owned_host_tokens {
+            validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
+                detail: format!("invalid owned_host_tokens host: {err}"),
+            })?;
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Refusal::InvalidConfiguration {
+                    detail: "owned_host_tokens digest must be 64 hex characters".to_owned(),
+                });
+            }
         }
         for host in &self.deny_hosts {
             validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
@@ -273,8 +359,8 @@ impl CallerPolicy {
 
     /// Authorize `caller` to open a session on `target_device` at the current system time.
     ///
-    /// Returns a sanitized [`TaskIdentity`] (with any embedded `:token` suffix removed
-    /// so authorization secrets are never forwarded downstream to target daemons).
+    /// Returns a sanitized [`TaskIdentity`] with any embedded `:token` suffix removed on both
+    /// owned-host and scoped-CI paths so authorization secrets are never forwarded downstream.
     pub fn authorize(
         &self,
         caller: &TaskIdentity,
@@ -283,13 +369,16 @@ impl CallerPolicy {
         fleet_default_callers: &[String],
         explicit_token: Option<&str>,
     ) -> Result<TaskIdentity, Refusal> {
-        self.authorize_at(
+        self.authorize_with_context(
             caller,
             target_device,
             device_allowed_callers,
             fleet_default_callers,
-            explicit_token,
-            unix_time_ms(),
+            AuthorizationContext {
+                explicit_token,
+                trusted_peer_device: None,
+                now_unix_ms: None,
+            },
         )
     }
 
@@ -303,9 +392,62 @@ impl CallerPolicy {
         explicit_token: Option<&str>,
         now_unix_ms: u64,
     ) -> Result<TaskIdentity, Refusal> {
+        self.authorize_with_context(
+            caller,
+            target_device,
+            device_allowed_callers,
+            fleet_default_callers,
+            AuthorizationContext {
+                explicit_token,
+                trusted_peer_device: None,
+                now_unix_ms: Some(now_unix_ms),
+            },
+        )
+    }
+
+    /// [`Self::authorize`] binding an optional transport-authenticated peer device identity.
+    ///
+    /// When `trusted_peer_device` is `Some(peer)`, any request claiming a different
+    /// `caller_device` with `scoped_ci_task == false` is denied unless it presents a valid
+    /// secret matching `owned_host_tokens` for that host.
+    pub fn authorize_for_peer(
+        &self,
+        caller: &TaskIdentity,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<TaskIdentity, Refusal> {
+        self.authorize_with_context(
+            caller,
+            target_device,
+            device_allowed_callers,
+            fleet_default_callers,
+            AuthorizationContext {
+                explicit_token,
+                trusted_peer_device,
+                now_unix_ms: None,
+            },
+        )
+    }
+
+    /// Authorize `caller` for `target_device` with explicit [`AuthorizationContext`].
+    pub fn authorize_with_context(
+        &self,
+        caller: &TaskIdentity,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        context: AuthorizationContext<'_>,
+    ) -> Result<TaskIdentity, Refusal> {
+        let now_unix_ms = context.now_unix_ms.unwrap_or_else(unix_time_ms);
+        let explicit_token = context.explicit_token;
+        let trusted_peer_device = context.trusted_peer_device;
+        let (base_task_id, embedded_token) = split_task_id_and_token(&caller.task_id);
         if caller.caller_device.is_empty()
             || caller.agent_id.is_empty()
-            || caller.task_id.is_empty()
+            || base_task_id.is_empty()
             || caller.caller_device.bytes().any(|b| b.is_ascii_control())
             || caller.agent_id.bytes().any(|b| b.is_ascii_control())
             || caller.task_id.bytes().any(|b| b.is_ascii_control())
@@ -334,21 +476,44 @@ impl CallerPolicy {
             });
         }
 
+        let presented_token = explicit_token.or(embedded_token);
+
         if !caller.scoped_ci_task {
             if !self.owned_hosts.iter().any(|h| h == &caller.caller_device) {
                 return Err(Refusal::UnauthorizedCaller {
                     reason: "caller_host_not_owned".to_owned(),
                 });
             }
-            return Ok(caller.clone());
+            let peer_matches = trusted_peer_device == Some(caller.caller_device.as_str());
+            match self.owned_host_tokens.get(&caller.caller_device) {
+                Some(expected_hex) => {
+                    let Some(token) = presented_token else {
+                        return Err(Refusal::UnauthorizedCaller {
+                            reason: "owned_host_token_missing".to_owned(),
+                        });
+                    };
+                    let actual_hex = recovery_digest_hex(token.as_bytes());
+                    let expected_lower = expected_hex.to_ascii_lowercase();
+                    if !constant_time_eq_bytes(actual_hex.as_bytes(), expected_lower.as_bytes()) {
+                        return Err(Refusal::UnauthorizedCaller {
+                            reason: "owned_host_token_invalid".to_owned(),
+                        });
+                    }
+                }
+                None if trusted_peer_device.is_some() && !peer_matches => {
+                    return Err(Refusal::UnauthorizedCaller {
+                        reason: "owned_host_peer_mismatch".to_owned(),
+                    });
+                }
+                None => {}
+            }
+            return Ok(TaskIdentity {
+                caller_device: caller.caller_device.clone(),
+                agent_id: caller.agent_id.clone(),
+                task_id: base_task_id.to_owned(),
+                scoped_ci_task: false,
+            });
         }
-
-        let (base_task_id, embedded_token) = match caller.task_id.split_once(':') {
-            Some((base, tok)) if !tok.is_empty() => (base, Some(tok)),
-            Some((base, _)) => (base, None),
-            None => (caller.task_id.as_str(), None),
-        };
-        let presented_token = explicit_token.or(embedded_token);
 
         let mut denial_reason = "untrusted_ci_task";
         let mut expired = false;
@@ -410,6 +575,85 @@ impl CallerPolicy {
         Err(Refusal::UnauthorizedCaller {
             reason: reason.to_owned(),
         })
+    }
+
+    /// Authorize a revocation against `target_device`.
+    ///
+    /// - When an explicit `caller` is provided, it must be an authorized non-CI owned host
+    ///   permitted for `target_device` and satisfying `owned_host_tokens` / `trusted_peer_device`.
+    /// - Otherwise, when `trusted_peer_device` is `Some(peer)`, that peer must be an owned host
+    ///   permitted for `target_device` and not requiring an out-of-band host token.
+    /// - Otherwise, revocation is allowed only when `allow_unauthenticated_revoke` is `true`.
+    pub fn authorize_revoke(
+        &self,
+        caller: Option<&TaskIdentity>,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<(), Refusal> {
+        if let Some(caller) = caller {
+            if caller.scoped_ci_task {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "ci_task_revoke_denied".to_owned(),
+                });
+            }
+            self.authorize_for_peer(
+                caller,
+                target_device,
+                device_allowed_callers,
+                fleet_default_callers,
+                explicit_token,
+                trusted_peer_device,
+            )?;
+            return Ok(());
+        }
+
+        if let Some(peer) = trusted_peer_device {
+            if self.deny_hosts.iter().any(|h| h == peer) {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "caller_host_denied".to_owned(),
+                });
+            }
+            let effective_callers = if device_allowed_callers.is_empty() {
+                fleet_default_callers
+            } else {
+                device_allowed_callers
+            };
+            if !effective_callers.is_empty() && !effective_callers.iter().any(|h| h == peer) {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "caller_not_allowed_for_target_device".to_owned(),
+                });
+            }
+            if !self.owned_hosts.iter().any(|h| h == peer) {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "caller_host_not_owned".to_owned(),
+                });
+            }
+            if self.owned_host_tokens.contains_key(peer) {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "owned_host_token_missing".to_owned(),
+                });
+            }
+            return Ok(());
+        }
+
+        if self.allow_unauthenticated_revoke {
+            Ok(())
+        } else {
+            Err(Refusal::UnauthorizedCaller {
+                reason: "unauthenticated_revoke_denied".to_owned(),
+            })
+        }
+    }
+}
+
+fn split_task_id_and_token(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once(':') {
+        Some((base, tok)) if !tok.is_empty() => (base, Some(tok)),
+        Some((base, _)) => (base, None),
+        None => (raw, None),
     }
 }
 
@@ -890,7 +1134,7 @@ impl HubRouter {
         self.sessions.active_count(target)
     }
 
-    /// Open a session with an optional explicit out-of-band scoped CI task token.
+    /// Open a session with an optional explicit out-of-band token.
     pub async fn open_session_with_token(
         &self,
         target: TargetRef,
@@ -898,12 +1142,31 @@ impl HubRouter {
         session_label: String,
         token: Option<&str>,
     ) -> Result<OpenedSession, ClientError> {
+        self.open_session_for_peer(target, caller, session_label, token, None)
+            .await
+    }
+
+    /// Open a session binding an optional transport-authenticated peer device identity.
+    pub async fn open_session_for_peer(
+        &self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+        token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<OpenedSession, ClientError> {
         let started = Instant::now();
         let device_id = target.device.clone();
         let channel = target.browser;
 
         let res = self
-            .open_session_inner(target.clone(), caller, session_label, token)
+            .open_session_inner(
+                target.clone(),
+                caller,
+                session_label,
+                token,
+                trusted_peer_device,
+            )
             .await;
 
         let session_count = match &res {
@@ -922,8 +1185,44 @@ impl HubRouter {
         res
     }
 
+    /// Revoke active sessions on `target` as an explicitly authenticated caller.
+    ///
+    /// Succeeds even when [`CallerPolicy::allow_unauthenticated_revoke`] is `false`, provided
+    /// `caller` is an authorized non-CI owned host permitted for `target.device`.
+    pub async fn revoke_as(
+        &self,
+        target: TargetRef,
+        caller: &TaskIdentity,
+        reason: String,
+        explicit_token: Option<&str>,
+    ) -> Result<RevokeReport, ClientError> {
+        self.revoke_inner(target, reason, Some(caller), explicit_token, None)
+            .await
+    }
+
+    /// Revoke active sessions on `target` enforcing transport peer identity and policy.
+    pub async fn revoke_for_peer(
+        &self,
+        target: TargetRef,
+        reason: String,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<RevokeReport, ClientError> {
+        self.revoke_inner(target, reason, None, None, trusted_peer_device)
+            .await
+    }
+
     /// Dispatch a framed wire [`Request`] through the hub router, returning a [`Reply`].
     pub async fn handle_request(&self, request: Request) -> Reply {
+        self.handle_request_for_peer(request, None).await
+    }
+
+    /// Dispatch a framed wire [`Request`] through the hub router binding an optional
+    /// transport-authenticated peer device identity.
+    pub async fn handle_request_for_peer(
+        &self,
+        request: Request,
+        trusted_peer_device: Option<&str>,
+    ) -> Reply {
         match request {
             Request::Status { target } => match self.status(target).await {
                 Ok(resp) => Reply::Status {
@@ -943,7 +1242,10 @@ impl HubRouter {
                 target,
                 caller,
                 session_label,
-            } => match self.open_session(target, caller, session_label).await {
+            } => match self
+                .open_session_for_peer(target, caller, session_label, None, trusted_peer_device)
+                .await
+            {
                 Ok(opened) => Reply::SessionOpened {
                     session_id: opened.session_id,
                     recovery_digest: opened.recovery_digest,
@@ -962,7 +1264,10 @@ impl HubRouter {
                 Ok(report) => Reply::SessionClosed(report),
                 Err(err) => client_error_to_reply(err),
             },
-            Request::Revoke { target, reason } => match self.revoke(target, reason).await {
+            Request::Revoke { target, reason } => match self
+                .revoke_for_peer(target, reason, trusted_peer_device)
+                .await
+            {
                 Ok(report) => Reply::Revoked {
                     drained_sessions: report.drained_sessions,
                 },
@@ -977,11 +1282,12 @@ impl HubRouter {
         caller: TaskIdentity,
         session_label: String,
         explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
     ) -> Result<OpenedSession, ClientError> {
         let entry = self.lookup_device(&target.device)?;
 
         let sanitized_caller = self
-            .authorize_caller(&entry, &caller, explicit_token)
+            .authorize_caller(&entry, &caller, explicit_token, trusted_peer_device)
             .await?;
 
         if entry.config.sleeping {
@@ -1000,7 +1306,10 @@ impl HubRouter {
         let opened = decode_open_reply(reply)?;
 
         // The grant or the target may have been revoked while the device was opening.
-        let confirmed = match self.authorize_caller(&entry, &caller, explicit_token).await {
+        let confirmed = match self
+            .authorize_caller(&entry, &caller, explicit_token, trusted_peer_device)
+            .await
+        {
             Ok(_) => ticket.commit(&opened.session_id),
             Err(refusal) => Err(refusal),
         };
@@ -1011,18 +1320,80 @@ impl HubRouter {
         Ok(opened)
     }
 
+    async fn revoke_inner(
+        &self,
+        target: TargetRef,
+        reason: String,
+        caller: Option<&TaskIdentity>,
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<RevokeReport, ClientError> {
+        let started = Instant::now();
+        let device_id = target.device.clone();
+        let channel = target.browser;
+
+        let res = async {
+            let entry = self.lookup_device(&target.device)?;
+            self.authorize_revoke(&entry, caller, explicit_token, trusted_peer_device)
+                .await?;
+            if entry.config.sleeping {
+                return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                    device: entry.config.device_id.clone(),
+                }));
+            }
+            let ticket = self.sessions.begin_revoke(&target);
+            let req = Request::Revoke { target, reason };
+            let reply = self.forward_to_device(&entry, &req, Gate::Bypass).await;
+            let report = decode_revoke_reply(reply)?;
+            ticket.complete();
+            Ok(report)
+        }
+        .await;
+
+        let drained = res.as_ref().ok().map(|r| r.drained_sessions);
+        self.emit_telemetry(build_outcome_event(
+            "revoke",
+            Some(&device_id),
+            Some(channel),
+            &res,
+            started,
+            None,
+            drained,
+        ));
+        res
+    }
+
     async fn authorize_caller(
         &self,
         entry: &RegisteredDevice,
         caller: &TaskIdentity,
         explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
     ) -> Result<TaskIdentity, Refusal> {
-        self.policy.read().await.authorize(
+        self.policy.read().await.authorize_for_peer(
             caller,
             &entry.config.device_id,
             &entry.config.allowed_callers,
             &self.fleet.default_allowed_callers,
             explicit_token,
+            trusted_peer_device,
+        )
+    }
+
+    async fn authorize_revoke(
+        &self,
+        entry: &RegisteredDevice,
+        caller: Option<&TaskIdentity>,
+        explicit_token: Option<&str>,
+        trusted_peer_device: Option<&str>,
+    ) -> Result<(), Refusal> {
+        self.policy.read().await.authorize_revoke(
+            caller,
+            &entry.config.device_id,
+            &entry.config.allowed_callers,
+            &self.fleet.default_allowed_callers,
+            explicit_token,
+            trusted_peer_device,
         )
     }
 
@@ -1119,7 +1490,7 @@ impl HubRouter {
 
     fn emit_telemetry(&self, event: TelemetryEvent) {
         if self.telemetry_mode() != TelemetryMode::Off {
-            self.telemetry.record(event);
+            self.telemetry.record(event.sanitized());
         }
     }
 }
@@ -1276,39 +1647,7 @@ impl OxiBrowserUse for HubRouter {
         target: TargetRef,
         reason: String,
     ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
-        Box::pin(async move {
-            let started = Instant::now();
-            let device_id = target.device.clone();
-            let channel = target.browser;
-
-            let res = async {
-                let entry = self.lookup_device(&target.device)?;
-                if entry.config.sleeping {
-                    return Err(ClientError::Refused(Refusal::DeviceSleeping {
-                        device: entry.config.device_id.clone(),
-                    }));
-                }
-                let ticket = self.sessions.begin_revoke(&target);
-                let req = Request::Revoke { target, reason };
-                let reply = self.forward_to_device(&entry, &req, Gate::Bypass).await;
-                let report = decode_revoke_reply(reply)?;
-                ticket.complete();
-                Ok(report)
-            }
-            .await;
-
-            let drained = res.as_ref().ok().map(|r| r.drained_sessions);
-            self.emit_telemetry(build_outcome_event(
-                "revoke",
-                Some(&device_id),
-                Some(channel),
-                &res,
-                started,
-                None,
-                drained,
-            ));
-            res
-        })
+        Box::pin(async move { self.revoke_for_peer(target, reason, None).await })
     }
 }
 
@@ -1452,6 +1791,7 @@ pub struct HubRouterServer {
     listener: tokio::net::UnixListener,
     router: Arc<HubRouter>,
     max_connections: usize,
+    trusted_peer_device: Option<String>,
 }
 
 /// Running handle for a background [`HubRouterServer`] task.
@@ -1494,6 +1834,7 @@ impl HubRouterServer {
             listener,
             router,
             max_connections: DEFAULT_ROUTER_CONCURRENCY,
+            trusted_peer_device: None,
         })
     }
 
@@ -1502,6 +1843,32 @@ impl HubRouterServer {
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
         self
+    }
+
+    /// Bind this listener to a transport-authenticated peer device identifier.
+    ///
+    /// When set, any `OpenSession` request claiming a different `caller_device` with
+    /// `scoped_ci_task == false` is denied unless it presents a valid secret matching
+    /// [`CallerPolicy::owned_host_tokens`]. `Revoke` requests are also authorized against
+    /// this peer identity fail-closed.
+    pub fn with_trusted_peer_device(
+        mut self,
+        peer_device: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let peer_device = peer_device.into();
+        validate_device_id(&peer_device).map_err(|err| {
+            ClientError::Refused(Refusal::InvalidConfiguration {
+                detail: format!("invalid trusted_peer_device: {err}"),
+            })
+        })?;
+        self.trusted_peer_device = Some(peer_device);
+        Ok(self)
+    }
+
+    /// Return the transport-authenticated peer device identifier bound to this listener, if any.
+    #[must_use]
+    pub fn trusted_peer_device(&self) -> Option<&str> {
+        self.trusted_peer_device.as_deref()
     }
 
     /// Return the bound Unix domain socket path.
@@ -1542,9 +1909,10 @@ impl HubRouterServer {
                         break;
                     };
                     let router = self.router.clone();
+                    let trusted_peer_device = self.trusted_peer_device.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_router_connection(stream, router).await;
+                        handle_router_connection(stream, router, trusted_peer_device).await;
                     });
                 }
             }
@@ -1554,7 +1922,11 @@ impl HubRouterServer {
 }
 
 #[cfg(unix)]
-async fn handle_router_connection(stream: tokio::net::UnixStream, router: Arc<HubRouter>) {
+async fn handle_router_connection(
+    stream: tokio::net::UnixStream,
+    router: Arc<HubRouter>,
+    trusted_peer_device: Option<String>,
+) {
     use oxi_browser_use_transport::{
         CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, read_json_line, write_json_line,
     };
@@ -1565,7 +1937,9 @@ async fn handle_router_connection(stream: tokio::net::UnixStream, router: Arc<Hu
     loop {
         match read_json_line::<_, Request>(&mut reader, CONTROL_REQUEST_LIMIT).await {
             Ok(Some(req)) => {
-                let reply = router.handle_request(req).await;
+                let reply = router
+                    .handle_request_for_peer(req, trusted_peer_device.as_deref())
+                    .await;
                 if write_json_line(&mut write_half, &reply, CONTROL_PAYLOAD_LIMIT)
                     .await
                     .is_err()
@@ -1699,5 +2073,163 @@ allowed_target_devices = ["spoke-a"]
         assert_eq!(cfg.max_concurrency, 16);
         assert_eq!(cfg.fleet.devices.len(), 1);
         assert_eq!(cfg.caller_policy.scoped_ci_grants.len(), 1);
+        assert!(cfg.caller_policy.allow_unauthenticated_revoke);
+        assert!(cfg.caller_policy.owned_host_tokens.is_empty());
+    }
+
+    #[test]
+    fn non_ci_token_stripping_owned_host_tokens_and_peer_binding() {
+        let host_secret = b"synthetic-owned-host-credential";
+        let policy = CallerPolicy::new()
+            .with_owned_hosts(vec!["hub".to_owned(), "spoke-a".to_owned()])
+            .with_owned_host_token_secret("spoke-a", host_secret)
+            .with_revoke_policy(false);
+        policy.validate().expect("valid hardened policy");
+
+        // Non-CI callers without per-host tokens still have any :suffix stripped.
+        let hub_with_suffix = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "operator".to_owned(),
+            task_id: "interactive-9:accidental-suffix".to_owned(),
+            scoped_ci_task: false,
+        };
+        let sanitized_hub = policy
+            .authorize_for_peer(&hub_with_suffix, "spoke-b", &[], &[], None, Some("hub"))
+            .expect("matching trusted peer authorized");
+        assert_eq!(sanitized_hub.task_id, "interactive-9");
+        assert!(!sanitized_hub.scoped_ci_task);
+
+        // Empty base task_id with only :suffix is refused fail-closed.
+        let empty_base = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "operator".to_owned(),
+            task_id: ":only-suffix".to_owned(),
+            scoped_ci_task: false,
+        };
+        assert!(matches!(
+            policy.authorize(&empty_base, "spoke-b", &[], &[], None),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "incomplete_task_identity"
+        ));
+
+        // Untrusted CI peer cannot spoof owned host "hub" when trusted_peer_device differs.
+        let spoofed_hub = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "operator".to_owned(),
+            task_id: "interactive-1".to_owned(),
+            scoped_ci_task: false,
+        };
+        assert!(matches!(
+            policy.authorize_for_peer(&spoofed_hub, "spoke-b", &[], &[], None, Some("ci-burst-1")),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "owned_host_peer_mismatch"
+        ));
+
+        // Owned host with configured token requires matching secret on any transport.
+        let spoke_missing_tok = TaskIdentity {
+            caller_device: "spoke-a".to_owned(),
+            agent_id: "agent".to_owned(),
+            task_id: "relay-1".to_owned(),
+            scoped_ci_task: false,
+        };
+        assert!(matches!(
+            policy.authorize_for_peer(
+                &spoke_missing_tok,
+                "spoke-b",
+                &[],
+                &[],
+                None,
+                Some("ci-burst-1")
+            ),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "owned_host_token_missing"
+        ));
+
+        let spoke_bad_tok = TaskIdentity {
+            task_id: "relay-1:wrong-value".to_owned(),
+            ..spoke_missing_tok.clone()
+        };
+        assert!(matches!(
+            policy.authorize_for_peer(
+                &spoke_bad_tok,
+                "spoke-b",
+                &[],
+                &[],
+                None,
+                Some("ci-burst-1")
+            ),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "owned_host_token_invalid"
+        ));
+
+        let spoke_good_tok = TaskIdentity {
+            task_id: "relay-1:synthetic-owned-host-credential".to_owned(),
+            ..spoke_missing_tok
+        };
+        let sanitized_spoke = policy
+            .authorize_for_peer(
+                &spoke_good_tok,
+                "spoke-b",
+                &[],
+                &[],
+                None,
+                Some("ci-burst-1"),
+            )
+            .expect("valid owned-host token authorized across peer");
+        assert_eq!(sanitized_spoke.task_id, "relay-1");
+
+        // Revoke policy enforces allow_unauthenticated_revoke and peer / caller checks.
+        assert!(matches!(
+            policy.authorize_revoke(None, "spoke-b", &[], &[], None, None),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "unauthenticated_revoke_denied"
+        ));
+        assert!(matches!(
+            policy.authorize_revoke(None, "spoke-b", &[], &[], None, Some("ci-burst-1")),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "caller_host_not_owned"
+        ));
+        assert!(
+            policy
+                .authorize_revoke(None, "spoke-b", &[], &[], None, Some("hub"))
+                .is_ok()
+        );
+        assert!(matches!(
+            policy.authorize_revoke(None, "spoke-b", &[], &[], None, Some("spoke-a")),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "owned_host_token_missing"
+        ));
+        assert!(
+            policy
+                .authorize_revoke(Some(&spoke_good_tok), "spoke-b", &[], &[], None, None)
+                .is_ok()
+        );
+        let ci_caller = TaskIdentity {
+            caller_device: "ci-burst-1".to_owned(),
+            agent_id: "ci-agent".to_owned(),
+            task_id: "ci-job".to_owned(),
+            scoped_ci_task: true,
+        };
+        assert!(matches!(
+            policy.authorize_revoke(Some(&ci_caller), "spoke-b", &[], &[], None, None),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "ci_task_revoke_denied"
+        ));
+    }
+
+    #[test]
+    fn caller_policy_toml_supports_owned_host_tokens_and_revoke_policy() {
+        let digest = recovery_digest_hex(b"synthetic-toml-token");
+        let raw = format!(
+            r#"
+owned_hosts = ["hub", "spoke-a"]
+allow_unauthenticated_revoke = false
+
+[owned_host_tokens]
+spoke-a = "{digest}"
+"#
+        );
+        let parsed = CallerPolicy::from_toml_str(&raw).expect("parse hardened policy");
+        assert!(!parsed.allow_unauthenticated_revoke);
+        assert_eq!(parsed.owned_host_tokens.get("spoke-a"), Some(&digest));
+
+        let invalid_digest = r#"
+owned_hosts = ["spoke-a"]
+[owned_host_tokens]
+spoke-a = "not-64-hex"
+"#;
+        assert!(CallerPolicy::from_toml_str(invalid_digest).is_err());
     }
 }

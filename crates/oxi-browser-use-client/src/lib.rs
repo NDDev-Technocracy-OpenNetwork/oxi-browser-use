@@ -40,6 +40,20 @@ pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum byte length permitted for bounded string fields inside [`TelemetryEvent`].
 pub const MAX_TELEMETRY_LABEL_BYTES: usize = 64;
 
+const CONTRACT_REFUSAL_CODES: [&str; 11] = [
+    "device_sleeping",
+    "unauthorized_caller",
+    "browser_unavailable",
+    "protected_domain",
+    "cookie_policy_blocked",
+    "cleanup_unconfirmed",
+    "owner_review_required",
+    "policy_unreadable",
+    "handoff_in_progress",
+    "invalid_configuration",
+    "timeout",
+];
+
 /// Boxed future returned by dyn-compatible [`OxiBrowserUse`] async methods.
 pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -129,12 +143,12 @@ pub struct TelemetryEvent {
 }
 
 impl TelemetryEvent {
-    /// Construct a bounded metadata-only [`TelemetryEvent`] clamping labels to
-    /// [`MAX_TELEMETRY_LABEL_BYTES`] on UTF-8 character boundaries.
+    /// Construct a bounded metadata-only [`TelemetryEvent`], sanitizing `event_name`
+    /// through [`sanitize_bounded_label`] so arbitrary strings never reach any observer.
     #[must_use]
     pub fn new(event_name: &str, outcome: TelemetryOutcome, duration_ms: u64) -> Self {
         Self {
-            event_name: clamp_label(event_name),
+            event_name: sanitize_bounded_label(event_name).to_owned(),
             device_id: None,
             browser_channel: None,
             outcome,
@@ -145,10 +159,12 @@ impl TelemetryEvent {
         }
     }
 
-    /// Attach a bounded target device identifier.
+    /// Attach a sanitized target device identifier.
+    ///
+    /// Hostile values (such as URLs, tokens, or PII) are replaced with `"redacted"`.
     #[must_use]
     pub fn with_device_id(mut self, device_id: Option<&str>) -> Self {
-        self.device_id = device_id.map(clamp_label);
+        self.device_id = device_id.map(|id| sanitize_bounded_label(id).to_owned());
         self
     }
 
@@ -159,11 +175,36 @@ impl TelemetryEvent {
         self
     }
 
-    /// Attach a bounded stable refusal code.
+    /// Attach a sanitized stable refusal code.
+    ///
+    /// Known contract refusal codes are preserved verbatim; arbitrary strings pass
+    /// through [`sanitize_bounded_label`].
     #[must_use]
     pub fn with_refusal_code(mut self, refusal_code: Option<&str>) -> Self {
-        self.refusal_code = refusal_code.map(clamp_label);
+        self.refusal_code = refusal_code.map(|code| sanitize_refusal_code_label(code).to_owned());
         self
+    }
+
+    /// Return a copy of this event with all label fields sanitized via
+    /// [`sanitize_bounded_label`] (preserving known contract refusal codes).
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            event_name: sanitize_bounded_label(&self.event_name).to_owned(),
+            device_id: self
+                .device_id
+                .as_deref()
+                .map(|id| sanitize_bounded_label(id).to_owned()),
+            browser_channel: self.browser_channel,
+            outcome: self.outcome,
+            refusal_code: self
+                .refusal_code
+                .as_deref()
+                .map(|code| sanitize_refusal_code_label(code).to_owned()),
+            duration_ms: self.duration_ms,
+            tab_count: self.tab_count,
+            session_count: self.session_count,
+        }
     }
 
     /// Attach a tab count observed during the operation.
@@ -476,7 +517,7 @@ impl LocalClient {
 
     fn emit_telemetry(&self, event: TelemetryEvent) {
         if self.telemetry_mode() != TelemetryMode::Off {
-            self.telemetry.record(event);
+            self.telemetry.record(event.sanitized());
         }
     }
 }
@@ -721,7 +762,7 @@ impl RemoteClient {
 
     fn emit_telemetry(&self, event: TelemetryEvent) {
         if self.telemetry_mode() != TelemetryMode::Off {
-            self.telemetry.record(event);
+            self.telemetry.record(event.sanitized());
         }
     }
 }
@@ -889,15 +930,12 @@ pub(crate) fn duration_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn clamp_label(raw: &str) -> String {
-    if raw.len() <= MAX_TELEMETRY_LABEL_BYTES {
-        return raw.to_owned();
+pub(crate) fn sanitize_refusal_code_label(raw: &str) -> &str {
+    if CONTRACT_REFUSAL_CODES.contains(&raw) {
+        raw
+    } else {
+        sanitize_bounded_label(raw)
     }
-    let mut end = MAX_TELEMETRY_LABEL_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_owned()
 }
 
 pub(crate) fn build_outcome_event<T>(
@@ -981,6 +1019,55 @@ pub(crate) fn decode_revoke_reply(
         Reply::Status { .. } => Err(ClientError::UnexpectedReply("status")),
         Reply::SessionOpened { .. } => Err(ClientError::UnexpectedReply("session_opened")),
         Reply::SessionClosed(_) => Err(ClientError::UnexpectedReply("session_closed")),
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    use crate::telemetry_adapter::REDACTED_LABEL;
+
+    #[test]
+    fn telemetry_event_constructors_sanitize_hostile_labels_directly() {
+        let oversized = "a".repeat(80);
+        let hostile_values = [
+            "https://private.example/account?sid=1",
+            "Bearer synthetic-value",
+            "person@mail.example",
+            oversized.as_str(),
+            "",
+        ];
+        for hostile in hostile_values {
+            let event = TelemetryEvent::new(hostile, TelemetryOutcome::Refused, 5)
+                .with_device_id(Some(hostile))
+                .with_refusal_code(Some(hostile));
+            assert_eq!(event.event_name, REDACTED_LABEL);
+            assert_eq!(event.device_id.as_deref(), Some(REDACTED_LABEL));
+            assert_eq!(event.refusal_code.as_deref(), Some(REDACTED_LABEL));
+        }
+
+        // Known contract refusal codes (including cookie_policy_blocked) survive intact.
+        let refusal = Refusal::CookiePolicyBlocked {
+            method: "Network.getCookies".to_owned(),
+        };
+        let safe = TelemetryEvent::new("open_session", TelemetryOutcome::Refused, 9)
+            .with_device_id(Some("spoke-a"))
+            .with_refusal_code(Some(refusal_code(&refusal)));
+        assert_eq!(safe.event_name, "open_session");
+        assert_eq!(safe.device_id.as_deref(), Some("spoke-a"));
+        assert_eq!(safe.refusal_code.as_deref(), Some("cookie_policy_blocked"));
+
+        // Direct struct literals sanitized via sanitized() also redact hostile fields.
+        let bypassed = TelemetryEvent {
+            event_name: "https://evil.example".to_owned(),
+            device_id: Some("https://evil.example/path".to_owned()),
+            refusal_code: Some("cookie_jar".to_owned()),
+            ..TelemetryEvent::new("status", TelemetryOutcome::Error, 1)
+        };
+        let cleaned = bypassed.sanitized();
+        assert_eq!(cleaned.event_name, REDACTED_LABEL);
+        assert_eq!(cleaned.device_id.as_deref(), Some(REDACTED_LABEL));
+        assert_eq!(cleaned.refusal_code.as_deref(), Some(REDACTED_LABEL));
     }
 }
 
