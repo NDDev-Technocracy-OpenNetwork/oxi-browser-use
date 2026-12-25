@@ -1,0 +1,1307 @@
+//! Cross-device hub router and fail-closed task-authenticated caller ACLs.
+//!
+//! Routes requests from authorized callers to online `(device, browser, profile)`
+//! targets over pluggable [`RemoteTransport`] adapters while keeping browser
+//! execution strictly beside the target browser.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
+
+use oxi_browser_use_contract::{
+    BrowserChannel, CleanupReport, MAX_SESSIONS_PER_PROFILE, PROTOCOL_VERSION, Refusal, Reply,
+    Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
+};
+use oxi_browser_use_transport::{
+    FleetConfig, FleetDeviceConfig, OfflineDiagnostic, RemoteTransport, TransportError,
+    validate_device_id,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{RwLock, Semaphore};
+use tokio::task::JoinSet;
+
+use crate::{
+    ClientError, ClientFuture, NoopTelemetryObserver, OpenedSession, OxiBrowserUse, RevokeReport,
+    StatusResponse, TelemetryEvent, TelemetryObserver, TelemetryOutcome, build_outcome_event,
+    decode_close_reply, decode_open_reply, decode_revoke_reply, decode_telemetry_mode, duration_ms,
+    encode_telemetry_mode, refusal_code,
+};
+
+/// Default bounded concurrent forwarded RPCs handled by [`HubRouter`].
+pub const DEFAULT_ROUTER_CONCURRENCY: usize = MAX_SESSIONS_PER_PROFILE * 4;
+
+/// Explicit authorization grant for a scoped CI or burst task (`scoped_ci_task = true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedCiGrant {
+    /// Logical CI or burst host identifier authorized to present this grant.
+    pub caller_device: String,
+    /// Exact task identifier authorized by this grant.
+    pub task_id: String,
+    /// Optional lowercase 64-char SHA-256 hex digest of an expected scoped task token.
+    ///
+    /// When set, callers must present a matching token either via
+    /// [`HubRouter::open_session_with_token`] or formatted in `TaskIdentity.task_id`
+    /// as `<task_id>:<token>`. Any embedded token suffix is stripped before forwarding.
+    #[serde(default)]
+    pub token_sha256: Option<String>,
+    /// Optional allowlist of target device IDs reachable under this grant.
+    /// Empty permits any device whose own `allowed_callers` permits `caller_device`.
+    #[serde(default)]
+    pub allowed_target_devices: Vec<String>,
+    /// Optional allowlist of `agent_id` values permitted to use this grant.
+    #[serde(default)]
+    pub allowed_agents: Vec<String>,
+}
+
+impl ScopedCiGrant {
+    /// Create a scoped CI task grant for `(caller_device, task_id)`.
+    #[must_use]
+    pub fn new(caller_device: impl Into<String>, task_id: impl Into<String>) -> Self {
+        Self {
+            caller_device: caller_device.into(),
+            task_id: task_id.into(),
+            token_sha256: None,
+            allowed_target_devices: Vec::new(),
+            allowed_agents: Vec::new(),
+        }
+    }
+
+    /// Require callers to present a secret token whose SHA-256 hex matches `digest`.
+    #[must_use]
+    pub fn with_token_sha256(mut self, digest: impl Into<String>) -> Self {
+        self.token_sha256 = Some(digest.into());
+        self
+    }
+
+    /// Require callers to present `secret`, storing only its SHA-256 hex digest.
+    #[must_use]
+    pub fn with_token_secret(mut self, secret: &[u8]) -> Self {
+        self.token_sha256 = Some(recovery_digest_hex(secret));
+        self
+    }
+
+    /// Restrict this grant to specific target device identifiers.
+    #[must_use]
+    pub fn with_allowed_targets(mut self, devices: Vec<String>) -> Self {
+        self.allowed_target_devices = devices;
+        self
+    }
+
+    /// Restrict this grant to specific `agent_id` values.
+    #[must_use]
+    pub fn with_allowed_agents(mut self, agents: Vec<String>) -> Self {
+        self.allowed_agents = agents;
+        self
+    }
+
+    /// Validate grant fields fail-closed.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        validate_device_id(&self.caller_device).map_err(|err| Refusal::InvalidConfiguration {
+            detail: format!("invalid scoped CI grant caller_device: {err}"),
+        })?;
+        if self.task_id.is_empty()
+            || self.task_id.contains(':')
+            || self
+                .task_id
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "scoped CI grant task_id must be non-empty without ':' or whitespace"
+                    .to_owned(),
+            });
+        }
+        if let Some(digest) = &self.token_sha256
+            && (digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Refusal::InvalidConfiguration {
+                detail: "scoped CI grant token_sha256 must be 64 hex characters".to_owned(),
+            });
+        }
+        for dev in &self.allowed_target_devices {
+            validate_device_id(dev).map_err(|err| Refusal::InvalidConfiguration {
+                detail: format!("invalid scoped CI grant target device: {err}"),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Fail-closed authorization policy enforced by [`HubRouter`].
+///
+/// Authorizes:
+/// 1. Explicitly listed owned interactive hosts (`scoped_ci_task == false`).
+/// 2. Scoped CI/burst tasks (`scoped_ci_task == true`) matching an explicit [`ScopedCiGrant`]
+///    (and constant-time SHA-256 token verification when configured).
+///
+/// Denies arbitrary untrusted CI jobs, unlisted hosts, and explicitly denied hosts
+/// fail-closed with [`Refusal::UnauthorizedCaller`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerPolicy {
+    /// Owned interactive hosts permitted to initiate non-CI sessions.
+    #[serde(default)]
+    pub owned_hosts: Vec<String>,
+    /// Explicitly denied caller hosts (overrides all other rules).
+    #[serde(default)]
+    pub deny_hosts: Vec<String>,
+    /// Explicit grants for scoped CI/burst tasks.
+    #[serde(default)]
+    pub scoped_ci_grants: Vec<ScopedCiGrant>,
+}
+
+impl CallerPolicy {
+    /// Construct an empty fail-closed policy (denies all callers until rules are added).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse and validate a [`CallerPolicy`] from a TOML string.
+    pub fn from_toml_str(input: &str) -> Result<Self, Refusal> {
+        let parsed: Self = toml::from_str(input).map_err(|err| Refusal::InvalidConfiguration {
+            detail: format!("invalid caller policy TOML: {err}"),
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Add owned interactive hosts permitted to make cross-device interactive calls.
+    #[must_use]
+    pub fn with_owned_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.owned_hosts = hosts;
+        self
+    }
+
+    /// Add explicitly denied caller hosts.
+    #[must_use]
+    pub fn with_deny_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.deny_hosts = hosts;
+        self
+    }
+
+    /// Add an explicit scoped CI/burst task grant.
+    #[must_use]
+    pub fn with_scoped_ci_grant(mut self, grant: ScopedCiGrant) -> Self {
+        self.scoped_ci_grants.push(grant);
+        self
+    }
+
+    /// Validate all hosts and scoped CI grants.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        for host in &self.owned_hosts {
+            validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
+                detail: format!("invalid owned_hosts entry: {err}"),
+            })?;
+        }
+        for host in &self.deny_hosts {
+            validate_device_id(host).map_err(|err| Refusal::InvalidConfiguration {
+                detail: format!("invalid deny_hosts entry: {err}"),
+            })?;
+        }
+        for grant in &self.scoped_ci_grants {
+            grant.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Authorize `caller` to open a session on `target_device`.
+    ///
+    /// Returns a sanitized [`TaskIdentity`] (with any embedded `:token` suffix removed
+    /// so authorization secrets are never forwarded downstream to target daemons).
+    pub fn authorize(
+        &self,
+        caller: &TaskIdentity,
+        target_device: &str,
+        device_allowed_callers: &[String],
+        fleet_default_callers: &[String],
+        explicit_token: Option<&str>,
+    ) -> Result<TaskIdentity, Refusal> {
+        if caller.caller_device.is_empty()
+            || caller.agent_id.is_empty()
+            || caller.task_id.is_empty()
+            || caller.caller_device.bytes().any(|b| b.is_ascii_control())
+            || caller.agent_id.bytes().any(|b| b.is_ascii_control())
+            || caller.task_id.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "incomplete_task_identity".to_owned(),
+            });
+        }
+
+        if self.deny_hosts.iter().any(|h| h == &caller.caller_device) {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "caller_host_denied".to_owned(),
+            });
+        }
+
+        let effective_callers = if device_allowed_callers.is_empty() {
+            fleet_default_callers
+        } else {
+            device_allowed_callers
+        };
+        if !effective_callers.is_empty()
+            && !effective_callers.iter().any(|h| h == &caller.caller_device)
+        {
+            return Err(Refusal::UnauthorizedCaller {
+                reason: "caller_not_allowed_for_target_device".to_owned(),
+            });
+        }
+
+        if !caller.scoped_ci_task {
+            if !self.owned_hosts.iter().any(|h| h == &caller.caller_device) {
+                return Err(Refusal::UnauthorizedCaller {
+                    reason: "caller_host_not_owned".to_owned(),
+                });
+            }
+            return Ok(caller.clone());
+        }
+
+        let (base_task_id, embedded_token) = match caller.task_id.split_once(':') {
+            Some((base, tok)) if !tok.is_empty() => (base, Some(tok)),
+            Some((base, _)) => (base, None),
+            None => (caller.task_id.as_str(), None),
+        };
+        let presented_token = explicit_token.or(embedded_token);
+
+        let mut matched_host_and_task = false;
+        let mut denial_reason = "untrusted_ci_task";
+
+        for grant in &self.scoped_ci_grants {
+            if grant.caller_device != caller.caller_device || grant.task_id != base_task_id {
+                continue;
+            }
+            matched_host_and_task = true;
+
+            if !grant.allowed_agents.is_empty()
+                && !grant.allowed_agents.iter().any(|a| a == &caller.agent_id)
+            {
+                denial_reason = "ci_task_agent_not_allowed";
+                continue;
+            }
+
+            if !grant.allowed_target_devices.is_empty()
+                && !grant
+                    .allowed_target_devices
+                    .iter()
+                    .any(|d| d == target_device)
+            {
+                denial_reason = "ci_task_target_not_allowed";
+                continue;
+            }
+
+            if let Some(expected_hex) = &grant.token_sha256 {
+                let Some(token) = presented_token else {
+                    denial_reason = "ci_task_token_missing";
+                    continue;
+                };
+                let actual_hex = recovery_digest_hex(token.as_bytes());
+                let expected_lower = expected_hex.to_ascii_lowercase();
+                if !constant_time_eq_bytes(actual_hex.as_bytes(), expected_lower.as_bytes()) {
+                    denial_reason = "ci_task_token_invalid";
+                    continue;
+                }
+            }
+
+            return Ok(TaskIdentity {
+                caller_device: caller.caller_device.clone(),
+                agent_id: caller.agent_id.clone(),
+                task_id: base_task_id.to_owned(),
+                scoped_ci_task: true,
+            });
+        }
+
+        let reason = if matched_host_and_task {
+            denial_reason
+        } else {
+            "untrusted_ci_task"
+        };
+        Err(Refusal::UnauthorizedCaller {
+            reason: reason.to_owned(),
+        })
+    }
+}
+
+/// Combined declarative router configuration pairing [`FleetConfig`] with [`CallerPolicy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterConfig {
+    /// Fleet device topology and transports.
+    #[serde(default)]
+    pub fleet: FleetConfig,
+    /// Fail-closed caller authorization policy.
+    #[serde(default)]
+    pub caller_policy: CallerPolicy,
+    /// Maximum concurrent forwarded RPCs (default `32`).
+    #[serde(default = "default_router_concurrency")]
+    pub max_concurrency: usize,
+}
+
+impl RouterConfig {
+    /// Parse and validate a [`RouterConfig`] from a TOML string.
+    pub fn from_toml_str(input: &str) -> Result<Self, ClientError> {
+        let parsed: Self = toml::from_str(input).map_err(|err| {
+            ClientError::Refused(Refusal::InvalidConfiguration {
+                detail: format!("invalid router TOML: {err}"),
+            })
+        })?;
+        parsed.fleet.validate()?;
+        parsed.caller_policy.validate()?;
+        Ok(parsed)
+    }
+}
+
+const fn default_router_concurrency() -> usize {
+    DEFAULT_ROUTER_CONCURRENCY
+}
+
+/// Constant-time byte slice equality check for SHA-256 digest comparisons.
+fn constant_time_eq_bytes(lhs: &[u8], rhs: &[u8]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[derive(Clone)]
+struct RegisteredDevice {
+    config: FleetDeviceConfig,
+    transport: Arc<dyn RemoteTransport>,
+}
+
+/// Cross-device hub router forwarding requests to target browser hosts while enforcing
+/// [`CallerPolicy`], deterministic offline diagnostics, centralized revocation,
+/// and metadata-only telemetry observation.
+#[derive(Clone)]
+pub struct HubRouter {
+    fleet: FleetConfig,
+    devices: Arc<HashMap<String, RegisteredDevice>>,
+    policy: Arc<RwLock<CallerPolicy>>,
+    active_sessions: Arc<RwLock<HashMap<TargetRef, HashSet<String>>>>,
+    permits: Arc<Semaphore>,
+    telemetry: Arc<dyn TelemetryObserver>,
+    telemetry_mode: Arc<AtomicU8>,
+}
+
+impl std::fmt::Debug for HubRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubRouter")
+            .field("device_count", &self.devices.len())
+            .field("telemetry_mode", &self.telemetry_mode())
+            .finish()
+    }
+}
+
+impl HubRouter {
+    /// Build a [`HubRouter`] from a validated [`RouterConfig`].
+    pub fn from_config(config: RouterConfig) -> Result<Self, ClientError> {
+        let router = Self::from_fleet(config.fleet, config.caller_policy)?;
+        Ok(router.with_max_concurrency(config.max_concurrency))
+    }
+
+    /// Build a [`HubRouter`] directly from [`FleetConfig`] and [`CallerPolicy`],
+    /// constructing each device's declared [`RemoteTransport`].
+    pub fn from_fleet(fleet: FleetConfig, policy: CallerPolicy) -> Result<Self, ClientError> {
+        fleet.validate()?;
+        policy.validate()?;
+        let mut devices = HashMap::with_capacity(fleet.devices.len());
+        for dev in &fleet.devices {
+            let transport: Arc<dyn RemoteTransport> = Arc::from(dev.build_transport()?);
+            devices.insert(
+                dev.device_id.clone(),
+                RegisteredDevice {
+                    config: dev.clone(),
+                    transport,
+                },
+            );
+        }
+        Ok(Self {
+            fleet,
+            devices: Arc::new(devices),
+            policy: Arc::new(RwLock::new(policy)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            permits: Arc::new(Semaphore::new(DEFAULT_ROUTER_CONCURRENCY)),
+            telemetry: Arc::new(NoopTelemetryObserver),
+            telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
+                TelemetryMode::Standard,
+            ))),
+        })
+    }
+
+    /// Build a [`HubRouter`] using explicit caller-supplied [`RemoteTransport`] instances
+    /// keyed by `device_id` (falling back to [`FleetDeviceConfig::build_transport`] for
+    /// devices without an override).
+    pub fn with_custom_transports(
+        fleet: FleetConfig,
+        policy: CallerPolicy,
+        mut overrides: HashMap<String, Arc<dyn RemoteTransport>>,
+    ) -> Result<Self, ClientError> {
+        fleet.validate()?;
+        policy.validate()?;
+        let mut devices = HashMap::with_capacity(fleet.devices.len());
+        for dev in &fleet.devices {
+            let transport = match overrides.remove(&dev.device_id) {
+                Some(custom) => custom,
+                None => Arc::from(dev.build_transport()?),
+            };
+            devices.insert(
+                dev.device_id.clone(),
+                RegisteredDevice {
+                    config: dev.clone(),
+                    transport,
+                },
+            );
+        }
+        Ok(Self {
+            fleet,
+            devices: Arc::new(devices),
+            policy: Arc::new(RwLock::new(policy)),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            permits: Arc::new(Semaphore::new(DEFAULT_ROUTER_CONCURRENCY)),
+            telemetry: Arc::new(NoopTelemetryObserver),
+            telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
+                TelemetryMode::Standard,
+            ))),
+        })
+    }
+
+    /// Override the bounded concurrent forwarded RPC limit (clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.permits = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        self
+    }
+
+    /// Attach a pluggable metadata-only [`TelemetryObserver`].
+    #[must_use]
+    pub fn with_telemetry_observer(mut self, observer: Arc<dyn TelemetryObserver>) -> Self {
+        self.telemetry = observer;
+        self
+    }
+
+    /// Set the active [`TelemetryMode`] (`Off` disables observer notifications).
+    #[must_use]
+    pub fn with_telemetry_mode(self, mode: TelemetryMode) -> Self {
+        self.set_telemetry_mode(mode);
+        self
+    }
+
+    /// Atomically update the active [`TelemetryMode`].
+    pub fn set_telemetry_mode(&self, mode: TelemetryMode) {
+        self.telemetry_mode
+            .store(encode_telemetry_mode(mode), Ordering::Release);
+    }
+
+    /// Read the active [`TelemetryMode`].
+    #[must_use]
+    pub fn telemetry_mode(&self) -> TelemetryMode {
+        decode_telemetry_mode(self.telemetry_mode.load(Ordering::Acquire))
+    }
+
+    /// Dynamically authorize a scoped CI/burst task grant at runtime.
+    pub async fn grant_ci_task(&self, grant: ScopedCiGrant) -> Result<(), ClientError> {
+        grant.validate()?;
+        let mut policy = self.policy.write().await;
+        policy.scoped_ci_grants.push(grant);
+        Ok(())
+    }
+
+    /// Immediately revoke any scoped CI grants matching `(caller_device, task_id)`.
+    ///
+    /// Returns `true` if one or more grants were removed.
+    pub async fn revoke_ci_task(&self, caller_device: &str, task_id: &str) -> bool {
+        let mut policy = self.policy.write().await;
+        let before = policy.scoped_ci_grants.len();
+        policy
+            .scoped_ci_grants
+            .retain(|g| !(g.caller_device == caller_device && g.task_id == task_id));
+        policy.scoped_ci_grants.len() < before
+    }
+
+    /// Return the number of active router-tracked sessions for `target`.
+    pub async fn tracked_session_count(&self, target: &TargetRef) -> usize {
+        let sessions = self.active_sessions.read().await;
+        sessions.get(target).map_or(0, HashSet::len)
+    }
+
+    /// Open a session with an optional explicit out-of-band scoped CI task token.
+    pub async fn open_session_with_token(
+        &self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+        token: Option<&str>,
+    ) -> Result<OpenedSession, ClientError> {
+        let started = Instant::now();
+        let device_id = target.device.clone();
+        let channel = target.browser;
+
+        let res = self
+            .open_session_inner(target.clone(), caller, session_label, token)
+            .await;
+
+        let session_count = match &res {
+            Ok(_) => Some(self.tracked_session_count(&target).await),
+            Err(_) => None,
+        };
+        self.emit_telemetry(build_outcome_event(
+            "open_session",
+            Some(&device_id),
+            Some(channel),
+            &res,
+            started,
+            None,
+            session_count,
+        ));
+        res
+    }
+
+    /// Dispatch a framed wire [`Request`] through the hub router, returning a [`Reply`].
+    pub async fn handle_request(&self, request: Request) -> Reply {
+        match request {
+            Request::Status { target } => match self.status(target).await {
+                Ok(resp) => Reply::Status {
+                    protocol_version: resp.protocol_version,
+                    targets: resp.targets,
+                },
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::ListTargets => match self.list_targets().await {
+                Ok(targets) => Reply::Status {
+                    protocol_version: PROTOCOL_VERSION,
+                    targets,
+                },
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::OpenSession {
+                target,
+                caller,
+                session_label,
+            } => match self.open_session(target, caller, session_label).await {
+                Ok(opened) => Reply::SessionOpened {
+                    session_id: opened.session_id,
+                    recovery_digest: opened.recovery_digest,
+                },
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::CloseSession {
+                target,
+                session_id,
+                recovery_digest,
+                keep_tabs,
+            } => match self
+                .close_session(target, session_id, recovery_digest, keep_tabs)
+                .await
+            {
+                Ok(report) => Reply::SessionClosed(report),
+                Err(err) => client_error_to_reply(err),
+            },
+            Request::Revoke { target, reason } => match self.revoke(target, reason).await {
+                Ok(report) => Reply::Revoked {
+                    drained_sessions: report.drained_sessions,
+                },
+                Err(err) => client_error_to_reply(err),
+            },
+        }
+    }
+
+    async fn open_session_inner(
+        &self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+        explicit_token: Option<&str>,
+    ) -> Result<OpenedSession, ClientError> {
+        let entry = self.lookup_device(&target.device)?;
+
+        let sanitized_caller = {
+            let policy = self.policy.read().await;
+            policy.authorize(
+                &caller,
+                &target.device,
+                &entry.config.allowed_callers,
+                &self.fleet.default_allowed_callers,
+                explicit_token,
+            )?
+        };
+
+        if entry.config.sleeping {
+            return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                device: entry.config.device_id.clone(),
+            }));
+        }
+
+        let req = Request::OpenSession {
+            target: target.clone(),
+            caller: sanitized_caller,
+            session_label,
+        };
+        let reply = self.forward_to_device(&entry, &req).await;
+        let opened = decode_open_reply(reply)?;
+
+        let mut sessions = self.active_sessions.write().await;
+        sessions
+            .entry(target)
+            .or_default()
+            .insert(opened.session_id.clone());
+
+        Ok(opened)
+    }
+
+    fn lookup_device(&self, device_id: &str) -> Result<RegisteredDevice, ClientError> {
+        self.devices.get(device_id).cloned().ok_or_else(|| {
+            ClientError::Refused(Refusal::InvalidConfiguration {
+                detail: format!("unknown target device: {device_id}"),
+            })
+        })
+    }
+
+    async fn forward_to_device(
+        &self,
+        entry: &RegisteredDevice,
+        request: &Request,
+    ) -> Result<Reply, ClientError> {
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ClientError::Closed)?;
+
+        match entry.transport.send(request).await {
+            Ok(Reply::Refused(refusal)) => Err(ClientError::Refused(refusal)),
+            Ok(reply) => Ok(reply),
+            Err(err) => Err(ClientError::Refused(
+                err.to_refusal(&entry.config.device_id, entry.config.intermittent),
+            )),
+        }
+    }
+
+    async fn query_all_devices(&self) -> Vec<TargetStatus> {
+        let mut join_set = JoinSet::new();
+        for entry in self.devices.values().cloned() {
+            let permits = self.permits.clone();
+            join_set.spawn(async move { query_single_device(entry, permits, None).await });
+        }
+
+        let mut aggregated = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(mut device_targets) = joined {
+                aggregated.append(&mut device_targets);
+            }
+        }
+        sort_targets(&mut aggregated);
+        aggregated
+    }
+
+    fn emit_telemetry(&self, event: TelemetryEvent) {
+        if self.telemetry_mode() != TelemetryMode::Off {
+            self.telemetry.record(event);
+        }
+    }
+}
+
+impl OxiBrowserUse for HubRouter {
+    fn status<'a>(
+        &'a self,
+        target: Option<TargetRef>,
+    ) -> ClientFuture<'a, Result<StatusResponse, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            match target {
+                None => {
+                    let targets = self.query_all_devices().await;
+                    let total_sessions: usize = targets.iter().map(|t| t.active_sessions).sum();
+                    self.emit_telemetry(
+                        TelemetryEvent::new("status", TelemetryOutcome::Ok, duration_ms(started))
+                            .with_session_count(Some(total_sessions)),
+                    );
+                    Ok(StatusResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        targets,
+                    })
+                }
+                Some(filter) => {
+                    let device_id = filter.device.clone();
+                    let channel = filter.browser;
+                    let entry = match self.lookup_device(&device_id) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            let res: Result<StatusResponse, ClientError> = Err(err);
+                            self.emit_telemetry(build_outcome_event(
+                                "status",
+                                Some(&device_id),
+                                Some(channel),
+                                &res,
+                                started,
+                                None,
+                                None,
+                            ));
+                            return res;
+                        }
+                    };
+                    let mut targets =
+                        query_single_device(entry, self.permits.clone(), Some(filter)).await;
+                    sort_targets(&mut targets);
+                    let total_sessions: usize = targets.iter().map(|t| t.active_sessions).sum();
+                    self.emit_telemetry(
+                        TelemetryEvent::new("status", TelemetryOutcome::Ok, duration_ms(started))
+                            .with_device_id(Some(&device_id))
+                            .with_browser_channel(Some(channel))
+                            .with_session_count(Some(total_sessions)),
+                    );
+                    Ok(StatusResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        targets,
+                    })
+                }
+            }
+        })
+    }
+
+    fn list_targets<'a>(&'a self) -> ClientFuture<'a, Result<Vec<TargetStatus>, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let targets = self.query_all_devices().await;
+            let total_sessions: usize = targets.iter().map(|t| t.active_sessions).sum();
+            self.emit_telemetry(
+                TelemetryEvent::new("list_targets", TelemetryOutcome::Ok, duration_ms(started))
+                    .with_session_count(Some(total_sessions)),
+            );
+            Ok(targets)
+        })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        target: TargetRef,
+        caller: TaskIdentity,
+        session_label: String,
+    ) -> ClientFuture<'a, Result<OpenedSession, ClientError>> {
+        Box::pin(async move {
+            self.open_session_with_token(target, caller, session_label, None)
+                .await
+        })
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        target: TargetRef,
+        session_id: String,
+        recovery_digest: String,
+        keep_tabs: bool,
+    ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+
+            let res = async {
+                let entry = self.lookup_device(&target.device)?;
+                if entry.config.sleeping {
+                    return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                        device: entry.config.device_id.clone(),
+                    }));
+                }
+                let req = Request::CloseSession {
+                    target: target.clone(),
+                    session_id: session_id.clone(),
+                    recovery_digest,
+                    keep_tabs,
+                };
+                let report = decode_close_reply(self.forward_to_device(&entry, &req).await)?;
+                if report.surviving_tabs == 0 {
+                    let mut sessions = self.active_sessions.write().await;
+                    if let Some(set) = sessions.get_mut(&target) {
+                        set.remove(&session_id);
+                        if set.is_empty() {
+                            sessions.remove(&target);
+                        }
+                    }
+                }
+                Ok(report)
+            }
+            .await;
+
+            let tab_count = match &res {
+                Ok(report) => Some(report.closed_tabs),
+                Err(ClientError::Refused(Refusal::CleanupUnconfirmed { surviving_tabs })) => {
+                    Some(*surviving_tabs)
+                }
+                Err(_) => None,
+            };
+            let remaining_sessions = if res.is_ok() {
+                Some(self.tracked_session_count(&target).await)
+            } else {
+                None
+            };
+            self.emit_telemetry(build_outcome_event(
+                "close_session",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                tab_count,
+                remaining_sessions,
+            ));
+            res
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        target: TargetRef,
+        reason: String,
+    ) -> ClientFuture<'a, Result<RevokeReport, ClientError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let device_id = target.device.clone();
+            let channel = target.browser;
+
+            let res = async {
+                let entry = self.lookup_device(&target.device)?;
+                if entry.config.sleeping {
+                    return Err(ClientError::Refused(Refusal::DeviceSleeping {
+                        device: entry.config.device_id.clone(),
+                    }));
+                }
+                let req = Request::Revoke {
+                    target: target.clone(),
+                    reason,
+                };
+                let report = decode_revoke_reply(self.forward_to_device(&entry, &req).await)?;
+
+                let mut sessions = self.active_sessions.write().await;
+                if target.profile == "*" {
+                    sessions.retain(|k, _| k.device != target.device);
+                } else {
+                    sessions.remove(&target);
+                }
+
+                Ok(report)
+            }
+            .await;
+
+            let drained = res.as_ref().ok().map(|r| r.drained_sessions);
+            self.emit_telemetry(build_outcome_event(
+                "revoke",
+                Some(&device_id),
+                Some(channel),
+                &res,
+                started,
+                None,
+                drained,
+            ));
+            res
+        })
+    }
+}
+
+async fn query_single_device(
+    entry: RegisteredDevice,
+    permits: Arc<Semaphore>,
+    filter: Option<TargetRef>,
+) -> Vec<TargetStatus> {
+    if entry.config.sleeping {
+        return offline_targets_for_device(
+            &entry.config,
+            filter.as_ref(),
+            OfflineDiagnostic::DeviceSleeping,
+        );
+    }
+
+    let Ok(_permit) = permits.acquire_owned().await else {
+        return offline_targets_for_device(
+            &entry.config,
+            filter.as_ref(),
+            OfflineDiagnostic::TunnelUnreachable,
+        );
+    };
+
+    let req = match &filter {
+        Some(t) => Request::Status {
+            target: Some(t.clone()),
+        },
+        None => Request::ListTargets,
+    };
+
+    match entry.transport.send(&req).await {
+        Ok(Reply::Status { mut targets, .. }) => {
+            for status in &mut targets {
+                status.target.device.clone_from(&entry.config.device_id);
+            }
+            if let Some(expected) = &filter {
+                targets.retain(|s| &s.target == expected);
+            }
+            targets
+        }
+        Ok(Reply::Refused(Refusal::DeviceSleeping { .. })) => offline_targets_for_device(
+            &entry.config,
+            filter.as_ref(),
+            OfflineDiagnostic::DeviceSleeping,
+        ),
+        Ok(Reply::Refused(Refusal::BrowserUnavailable { reason })) => {
+            let diag = if reason.contains("daemon_stopped") {
+                OfflineDiagnostic::DaemonStopped
+            } else {
+                OfflineDiagnostic::TunnelUnreachable
+            };
+            offline_targets_for_device(&entry.config, filter.as_ref(), diag)
+        }
+        Ok(_) => offline_targets_for_device(
+            &entry.config,
+            filter.as_ref(),
+            OfflineDiagnostic::TunnelUnreachable,
+        ),
+        Err(err) => {
+            let diag = err.offline_diagnostic(entry.config.intermittent);
+            offline_targets_for_device(&entry.config, filter.as_ref(), diag)
+        }
+    }
+}
+
+fn offline_targets_for_device(
+    config: &FleetDeviceConfig,
+    filter: Option<&TargetRef>,
+    diagnostic: OfflineDiagnostic,
+) -> Vec<TargetStatus> {
+    if let Some(target) = filter {
+        return vec![TargetStatus {
+            target: target.clone(),
+            ready: false,
+            active_sessions: 0,
+            owner_review_groups: 0,
+            state: diagnostic.as_str().to_owned(),
+        }];
+    }
+    if !config.declared_targets.is_empty() {
+        return config
+            .declared_targets
+            .iter()
+            .map(|dt| TargetStatus {
+                target: TargetRef {
+                    device: config.device_id.clone(),
+                    browser: dt.browser,
+                    profile: dt.profile.clone(),
+                },
+                ready: false,
+                active_sessions: 0,
+                owner_review_groups: 0,
+                state: diagnostic.as_str().to_owned(),
+            })
+            .collect();
+    }
+    vec![TargetStatus {
+        target: TargetRef {
+            device: config.device_id.clone(),
+            browser: BrowserChannel::ChromeBeta,
+            profile: "Default".to_owned(),
+        },
+        ready: false,
+        active_sessions: 0,
+        owner_review_groups: 0,
+        state: diagnostic.as_str().to_owned(),
+    }]
+}
+
+fn sort_targets(targets: &mut [TargetStatus]) {
+    targets.sort_by(|a, b| {
+        a.target
+            .device
+            .cmp(&b.target.device)
+            .then_with(|| {
+                browser_sort_rank(a.target.browser).cmp(&browser_sort_rank(b.target.browser))
+            })
+            .then_with(|| a.target.profile.cmp(&b.target.profile))
+    });
+}
+
+const fn browser_sort_rank(channel: BrowserChannel) -> u8 {
+    match channel {
+        BrowserChannel::ChromeBeta => 0,
+        BrowserChannel::Chrome => 1,
+        BrowserChannel::ChromeDev => 2,
+        BrowserChannel::ChromeCanary => 3,
+        BrowserChannel::ChromeForTesting => 4,
+        BrowserChannel::Chromium => 5,
+        BrowserChannel::Edge => 6,
+        BrowserChannel::Brave => 7,
+    }
+}
+
+fn client_error_to_reply(err: ClientError) -> Reply {
+    match err {
+        ClientError::Refused(refusal) => Reply::Refused(refusal),
+        ClientError::Timeout => Reply::Refused(Refusal::Timeout { timeout_ms: 20_000 }),
+        ClientError::Transport(t_err) => Reply::Refused(t_err.to_refusal("router", false)),
+        ClientError::Closed => Reply::Refused(Refusal::BrowserUnavailable {
+            reason: "router_closed".to_owned(),
+        }),
+        ClientError::UnexpectedReply(kind) => Reply::Refused(Refusal::BrowserUnavailable {
+            reason: format!("unexpected_reply:{kind}"),
+        }),
+    }
+}
+
+/// Private `AF_UNIX` server exposing a [`HubRouter`] over framed newline-delimited JSON.
+///
+/// Binds strictly to a validated private `0600` Unix domain socket (zero TCP ports).
+#[cfg(unix)]
+pub struct HubRouterServer {
+    socket_path: PathBuf,
+    listener: tokio::net::UnixListener,
+    router: Arc<HubRouter>,
+    max_connections: usize,
+}
+
+/// Running handle for a background [`HubRouterServer`] task.
+#[cfg(unix)]
+pub struct RouterServerHandle {
+    socket_path: PathBuf,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl RouterServerHandle {
+    /// Return the bound Unix domain socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
+    /// Gracefully shut down the router listener and remove the socket file.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(unix)]
+impl HubRouterServer {
+    /// Bind a private (`0600`) `AF_UNIX` socket for `router`.
+    pub fn bind(socket_path: PathBuf, router: Arc<HubRouter>) -> Result<Self, ClientError> {
+        let validated = oxi_browser_use_transport::ValidatedSocketPath::new(socket_path)?;
+        let listener = oxi_browser_use_transport::bind_private_unix_listener(&validated)?;
+        Ok(Self {
+            socket_path: validated.as_path().to_path_buf(),
+            listener,
+            router,
+            max_connections: DEFAULT_ROUTER_CONCURRENCY,
+        })
+    }
+
+    /// Override the maximum concurrent accepted Unix-socket connections.
+    #[must_use]
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Return the bound Unix domain socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
+    /// Spawn the accept loop onto the current Tokio runtime and return a shutdown handle.
+    #[must_use]
+    pub fn spawn(self) -> RouterServerHandle {
+        let socket_path = self.socket_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let join = tokio::spawn(async move {
+            let _ = self.serve(rx).await;
+        });
+        RouterServerHandle {
+            socket_path,
+            shutdown: Some(tx),
+            join,
+        }
+    }
+
+    /// Serve incoming framed [`Request`] streams until `shutdown` resolves.
+    pub async fn serve(
+        self,
+        mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<(), ClientError> {
+        let conn_permits = Arc::new(Semaphore::new(self.max_connections));
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _) = accepted.map_err(TransportError::Io)?;
+                    let Ok(permit) = conn_permits.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let router = self.router.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_router_connection(stream, router).await;
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+async fn handle_router_connection(stream: tokio::net::UnixStream, router: Arc<HubRouter>) {
+    use oxi_browser_use_transport::{
+        CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, read_json_line, write_json_line,
+    };
+    use tokio::io::BufReader;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    loop {
+        match read_json_line::<_, Request>(&mut reader, CONTROL_REQUEST_LIMIT).await {
+            Ok(Some(req)) => {
+                let reply = router.handle_request(req).await;
+                if write_json_line(&mut write_half, &reply, CONTROL_PAYLOAD_LIMIT)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let refusal = Reply::Refused(Refusal::InvalidConfiguration {
+                    detail: format!("invalid control frame: {err}"),
+                });
+                let _ = write_json_line(&mut write_half, &refusal, CONTROL_PAYLOAD_LIMIT).await;
+                break;
+            }
+        }
+    }
+}
+
+/// Verify that a [`Refusal`] reason maps to a stable telemetry refusal code helper re-export.
+#[must_use]
+pub const fn router_refusal_code(refusal: &Refusal) -> &'static str {
+    refusal_code(refusal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_policy_enforces_owned_hosts_and_scoped_ci_grants() {
+        let policy = CallerPolicy::new()
+            .with_owned_hosts(vec!["hub".to_owned(), "workstation-a".to_owned()])
+            .with_deny_hosts(vec!["blocked-host".to_owned()])
+            .with_scoped_ci_grant(
+                ScopedCiGrant::new("ci-burst-1", "task-e2e-42")
+                    .with_token_secret(b"ci-task-token-alpha")
+                    .with_allowed_targets(vec!["workstation-a".to_owned()])
+                    .with_allowed_agents(vec!["ci-agent".to_owned()]),
+            );
+        policy.validate().expect("valid policy");
+
+        let owned = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "operator".to_owned(),
+            task_id: "interactive-1".to_owned(),
+            scoped_ci_task: false,
+        };
+        assert!(
+            policy
+                .authorize(&owned, "workstation-a", &[], &[], None)
+                .is_ok()
+        );
+
+        let external = TaskIdentity {
+            caller_device: "external-client".to_owned(),
+            agent_id: "bot".to_owned(),
+            task_id: "t-1".to_owned(),
+            scoped_ci_task: false,
+        };
+        assert!(matches!(
+            policy.authorize(&external, "workstation-a", &[], &[], None),
+            Err(Refusal::UnauthorizedCaller { .. })
+        ));
+
+        let valid_ci = TaskIdentity {
+            caller_device: "ci-burst-1".to_owned(),
+            agent_id: "ci-agent".to_owned(),
+            task_id: "task-e2e-42:ci-task-token-alpha".to_owned(),
+            scoped_ci_task: true,
+        };
+        let sanitized = policy
+            .authorize(&valid_ci, "workstation-a", &[], &[], None)
+            .expect("valid scoped ci task");
+        assert_eq!(sanitized.task_id, "task-e2e-42");
+
+        let wrong_target_ci = policy.authorize(&valid_ci, "laptop-b", &[], &[], None);
+        assert!(matches!(
+            wrong_target_ci,
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "ci_task_target_not_allowed"
+        ));
+
+        let wrong_token_ci = TaskIdentity {
+            caller_device: "ci-burst-1".to_owned(),
+            agent_id: "ci-agent".to_owned(),
+            task_id: "task-e2e-42:wrong-token".to_owned(),
+            scoped_ci_task: true,
+        };
+        assert!(matches!(
+            policy.authorize(&wrong_token_ci, "workstation-a", &[], &[], None),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "ci_task_token_invalid"
+        ));
+
+        let untrusted_ci = TaskIdentity {
+            caller_device: "ci-burst-1".to_owned(),
+            agent_id: "ci-agent".to_owned(),
+            task_id: "unlisted-ci-job".to_owned(),
+            scoped_ci_task: true,
+        };
+        assert!(matches!(
+            policy.authorize(&untrusted_ci, "workstation-a", &[], &[], None),
+            Err(Refusal::UnauthorizedCaller { reason }) if reason == "untrusted_ci_task"
+        ));
+    }
+
+    #[test]
+    fn router_config_parses_declarative_toml() {
+        let raw = r#"
+max_concurrency = 16
+
+[fleet]
+local_device = "hub"
+default_allowed_callers = ["hub", "ci-burst-1"]
+
+[[fleet.devices]]
+device_id = "spoke-a"
+intermittent = false
+[fleet.devices.transport]
+kind = "local_unix"
+socket_path = "/tmp/obu-spoke-a.sock"
+
+[caller_policy]
+owned_hosts = ["hub"]
+
+[[caller_policy.scoped_ci_grants]]
+caller_device = "ci-burst-1"
+task_id = "ci-task-1"
+allowed_target_devices = ["spoke-a"]
+"#;
+        let cfg = RouterConfig::from_toml_str(raw).expect("parse router config");
+        assert_eq!(cfg.max_concurrency, 16);
+        assert_eq!(cfg.fleet.devices.len(), 1);
+        assert_eq!(cfg.caller_policy.scoped_ci_grants.len(), 1);
+    }
+}
