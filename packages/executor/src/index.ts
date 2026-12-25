@@ -23,8 +23,11 @@ export {
   waitForPageLoad,
 } from "./content.ts";
 export {
+  createDaemonSessionBridge,
   createDebugger,
   createEditor,
+  type DaemonControlTarget,
+  type DaemonSessionBridgeOptions,
   getCDPSession,
   getReactComponentInfo,
   getStylesForLocator,
@@ -148,17 +151,20 @@ export {
 } from "./visual.ts";
 
 import type { Readable, Writable } from "node:stream";
+import { createDaemonSessionBridge, type DaemonControlTarget } from "./devtools.ts";
 import {
   type ExecutionRequestMessage,
   type ExecutionResponse,
   ExecutorEngine,
   runNdjsonLoop,
 } from "./execution.ts";
+import { scrubSensitiveText } from "./security.ts";
 import {
   connectSessionOverCdpUrl,
   connectSessionOverUnixSocket,
   type ExecutorSession,
   type ExecutorSessionCloseOptions,
+  type SessionBridge,
   type UnixCdpConnectOptions,
   type UrlCdpConnectOptions,
 } from "./session.ts";
@@ -232,6 +238,102 @@ function parseCliFlag(args: readonly string[], flag: string): string | undefined
   return args[index + 1];
 }
 
+function nonEmptyValue(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveCliDaemonBridge(
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): SessionBridge | undefined {
+  const controlSocket = nonEmptyValue(
+    parseCliFlag(args, "--control-socket") ?? env.OXI_BROWSER_USE_CONTROL_SOCKET,
+  );
+  const sessionId = nonEmptyValue(
+    parseCliFlag(args, "--session-id") ?? env.OXI_BROWSER_USE_SESSION_ID,
+  );
+  const recoveryDigest = nonEmptyValue(
+    parseCliFlag(args, "--recovery-digest") ?? env.OXI_BROWSER_USE_RECOVERY_DIGEST,
+  );
+
+  if (controlSocket === undefined && sessionId === undefined && recoveryDigest === undefined) {
+    return undefined;
+  }
+  if (controlSocket === undefined || sessionId === undefined || recoveryDigest === undefined) {
+    throw new Error(
+      "incomplete daemon session bridge configuration: --control-socket, --session-id, and --recovery-digest must all be provided together",
+    );
+  }
+
+  const agentId = nonEmptyValue(parseCliFlag(args, "--agent-id") ?? env.OXI_BROWSER_USE_AGENT_ID);
+  const taskId = nonEmptyValue(parseCliFlag(args, "--task-id") ?? env.OXI_BROWSER_USE_TASK_ID);
+  const targetDevice = nonEmptyValue(
+    parseCliFlag(args, "--target-device") ??
+      parseCliFlag(args, "--device") ??
+      env.OXI_BROWSER_USE_TARGET_DEVICE ??
+      env.OXI_BROWSER_USE_DEVICE,
+  );
+  const targetBrowser = nonEmptyValue(
+    parseCliFlag(args, "--target-browser") ??
+      parseCliFlag(args, "--browser") ??
+      env.OXI_BROWSER_USE_TARGET_BROWSER ??
+      env.OXI_BROWSER_USE_BROWSER,
+  );
+  const targetProfile = nonEmptyValue(
+    parseCliFlag(args, "--target-profile") ??
+      parseCliFlag(args, "--profile") ??
+      env.OXI_BROWSER_USE_TARGET_PROFILE ??
+      env.OXI_BROWSER_USE_PROFILE,
+  );
+
+  let target: DaemonControlTarget | undefined;
+  if (targetDevice !== undefined || targetBrowser !== undefined || targetProfile !== undefined) {
+    if (targetDevice === undefined || targetBrowser === undefined || targetProfile === undefined) {
+      throw new Error(
+        "incomplete daemon target configuration: device, browser, and profile must all be provided together",
+      );
+    }
+    target = {
+      device: targetDevice,
+      browser: targetBrowser,
+      profile: targetProfile,
+    };
+  }
+
+  return createDaemonSessionBridge({
+    controlSocketPath: controlSocket,
+    sessionId,
+    recoveryDigest,
+    ...(target !== undefined ? { target } : {}),
+    ...(agentId !== undefined ? { agentId } : {}),
+    ...(taskId !== undefined ? { taskId } : {}),
+  });
+}
+
+function redactFatalErrorMessage(
+  message: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  let out = scrubSensitiveText(message);
+  for (const secret of [
+    parseCliFlag(args, "--recovery-digest"),
+    env.OXI_BROWSER_USE_RECOVERY_DIGEST,
+    parseCliFlag(args, "--session-token"),
+    env.OXI_BROWSER_USE_SESSION_TOKEN,
+  ]) {
+    const trimmed = nonEmptyValue(secret);
+    if (trimmed !== undefined) {
+      out = out.replaceAll(trimmed, "[REDACTED]");
+    }
+  }
+  return out;
+}
+
 function parseKeepSession(
   args: readonly string[],
   env: Readonly<Record<string, string | undefined>>,
@@ -285,6 +387,7 @@ export async function runCliMain(options: CliMainOptions = {}): Promise<number> 
     env.TMPDIR ??
     "/tmp";
   const keepSession = parseKeepSession(args, env);
+  const daemonBridge = resolveCliDaemonBridge(args, env);
 
   let session: ExecutorSession | null = null;
   let engine: SignalAwareExecutorEngine | null = null;
@@ -332,6 +435,7 @@ export async function runCliMain(options: CliMainOptions = {}): Promise<number> 
           socketPath: cdpSocket,
           sessionToken,
           artifactsDir,
+          ...(daemonBridge !== undefined ? { bridge: daemonBridge } : {}),
         }),
         signalPromise,
         () => receivedSignal,
@@ -345,6 +449,7 @@ export async function runCliMain(options: CliMainOptions = {}): Promise<number> 
         connectUrl({
           endpointUrl: cdpUrl,
           artifactsDir,
+          ...(daemonBridge !== undefined ? { bridge: daemonBridge } : {}),
         }),
         signalPromise,
         () => receivedSignal,
@@ -432,7 +537,8 @@ if (import.meta.main) {
     })
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`executor fatal error: ${message}\n`);
+      const safe = redactFatalErrorMessage(message, process.argv.slice(2), process.env);
+      process.stderr.write(`executor fatal error: ${safe}\n`);
       process.exit(1);
     });
 }

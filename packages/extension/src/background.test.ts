@@ -922,6 +922,39 @@ test("describes the browser brand and measures large results", () => {
   expect(browserChannel([])).toBe("chromium");
   expect(exceedsFrame({ a: ["12345", { b: "67890" }] }, 9)).toBe(true);
   expect(exceedsFrame({ a: ["12345", { b: "67890" }] }, 10)).toBe(false);
+
+  // Accurate UTF-8 byte accounting for 2-byte Cyrillic, 3-byte CJK, 4-byte emoji, and lone surrogates.
+  // "привет" = 6 UTF-16 code units, 12 UTF-8 bytes.
+  expect(exceedsFrame({ text: "привет" }, 11)).toBe(true);
+  expect(exceedsFrame({ text: "привет" }, 12)).toBe(false);
+  // "中文語" = 3 UTF-16 code units, 9 UTF-8 bytes.
+  expect(exceedsFrame({ nested: ["中文", { tail: "語" }] }, 8)).toBe(true);
+  expect(exceedsFrame({ nested: ["中文", { tail: "語" }] }, 9)).toBe(false);
+  // "🚀🎉" = 4 UTF-16 code units (2 surrogate pairs), 8 UTF-8 bytes.
+  expect(exceedsFrame({ emoji: "🚀🎉" }, 7)).toBe(true);
+  expect(exceedsFrame({ emoji: "🚀🎉" }, 8)).toBe(false);
+  // Lone surrogate encodes as U+FFFD (3 UTF-8 bytes).
+  expect(exceedsFrame({ lone: "\ud800" }, 2)).toBe(true);
+  expect(exceedsFrame({ lone: "\ud800" }, 3)).toBe(false);
+
+  // Null-prototype objects, normal ~2 MiB 15k-node payload, and >32 MiB rejection.
+  const nullProto = Object.create(null) as Record<string, unknown>;
+  nullProto.msg = "қ".repeat(5); // 10 UTF-8 bytes
+  expect(exceedsFrame(nullProto, 9)).toBe(true);
+  expect(exceedsFrame(nullProto, 10)).toBe(false);
+
+  const normalPayload = {
+    nodes: Array.from({ length: 15_000 }, (_, i) => ({
+      id: i,
+      role: "button",
+      name: `Item ${"x".repeat(120)}`,
+    })),
+  };
+  expect(exceedsFrame(normalPayload)).toBe(false);
+
+  // Oversized ASCII (>32 MiB) and multi-byte UTF-8 (>32 MiB even when UTF-16 length < 32 MiB).
+  expect(exceedsFrame({ big: "a".repeat(32 * 1024 * 1024 + 1) })).toBe(true);
+  expect(exceedsFrame({ cjk: "中".repeat(11_200_000) })).toBe(true);
 });
 
 async function attachOwnerTab(

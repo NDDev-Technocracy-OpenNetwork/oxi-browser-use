@@ -12,7 +12,11 @@ import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { getCDPSession } from "./devtools.ts";
 import { resolveContainedArtifactPath } from "./security.ts";
-import { captureAccessibilitySnapshot, type SnapshotResult } from "./snapshot.ts";
+import {
+  captureAccessibilitySnapshot,
+  type SnapshotRefTarget,
+  type SnapshotResult,
+} from "./snapshot.ts";
 
 export interface Rect {
   readonly x: number;
@@ -799,6 +803,8 @@ const MEASURE_ELEMENT_CLIPPED_BOX_FN = `function() {
   };
 }`;
 
+const MEASURE_CANDIDATE_BATCH_SIZE = 24;
+
 async function measureSnapshotCandidates(
   cdp: CDPSession,
   snapshot: SnapshotResult,
@@ -806,12 +812,13 @@ async function measureSnapshotCandidates(
   mainFrameUrl: string,
   signal?: AbortSignal,
 ): Promise<BadgeCandidate[]> {
-  const candidates: BadgeCandidate[] = [];
+  signal?.throwIfAborted();
+  if (maxLabels <= 0) {
+    return [];
+  }
+
+  const eligibleTargets: SnapshotRefTarget[] = [];
   for (const target of snapshot.refs.values()) {
-    signal?.throwIfAborted();
-    if (candidates.length >= maxLabels) {
-      break;
-    }
     if (target.backendDOMNodeId === undefined) {
       continue;
     }
@@ -819,38 +826,84 @@ async function measureSnapshotCandidates(
     if (target.frameUrl !== undefined && target.frameUrl !== mainFrameUrl) {
       continue;
     }
+    eligibleTargets.push(target);
+  }
+
+  if (eligibleTargets.length === 0) {
+    return [];
+  }
+
+  const candidates: BadgeCandidate[] = [];
+  const pendingReleases: Promise<unknown>[] = [];
+  const isAborted = (): boolean => signal?.aborted === true;
+
+  const measureTarget = async (target: SnapshotRefTarget): Promise<BadgeCandidate | null> => {
+    const backendNodeId = target.backendDOMNodeId;
+    if (backendNodeId === undefined || isAborted()) {
+      return null;
+    }
     try {
-      const resolved = await cdp.send("DOM.resolveNode", {
-        backendNodeId: target.backendDOMNodeId,
-      });
+      const resolved = await cdp.send("DOM.resolveNode", { backendNodeId });
       const objectId = resolved.object.objectId;
       if (objectId === undefined) {
-        continue;
+        return null;
       }
       try {
+        if (isAborted()) {
+          return null;
+        }
         const call = await cdp.send("Runtime.callFunctionOn", {
           objectId,
           functionDeclaration: MEASURE_ELEMENT_CLIPPED_BOX_FN,
           returnByValue: true,
         });
         const value = call.result.value as MeasuredBoxPayload | null | undefined;
-        if (value !== null && value !== undefined) {
-          candidates.push({
-            ref: target.ref,
-            role: target.role,
-            name: target.name,
-            elementBox: value.elementBox,
-            clippedBox: value.clippedBox,
-            clippedByAncestor: value.clippedByAncestor,
-          });
+        if (value === null || value === undefined) {
+          return null;
         }
+        return {
+          ref: target.ref,
+          role: target.role,
+          name: target.name,
+          elementBox: value.elementBox,
+          clippedBox: value.clippedBox,
+          clippedByAncestor: value.clippedByAncestor,
+        };
       } finally {
-        await cdp.send("Runtime.releaseObject", { objectId }).catch(() => {});
+        pendingReleases.push(cdp.send("Runtime.releaseObject", { objectId }).catch(() => {}));
       }
     } catch {
       // Element may have been detached between snapshot and screenshot.
+      return null;
+    }
+  };
+
+  try {
+    let cursor = 0;
+    while (cursor < eligibleTargets.length && candidates.length < maxLabels) {
+      signal?.throwIfAborted();
+      const remaining = maxLabels - candidates.length;
+      const batchSize = Math.min(MEASURE_CANDIDATE_BATCH_SIZE, remaining);
+      const batch = eligibleTargets.slice(cursor, cursor + batchSize);
+      cursor += batch.length;
+
+      const measured = await Promise.all(batch.map(measureTarget));
+      signal?.throwIfAborted();
+      for (const candidate of measured) {
+        if (candidate !== null) {
+          candidates.push(candidate);
+          if (candidates.length >= maxLabels) {
+            break;
+          }
+        }
+      }
+    }
+  } finally {
+    if (pendingReleases.length > 0) {
+      await Promise.allSettled(pendingReleases);
     }
   }
+
   return candidates;
 }
 

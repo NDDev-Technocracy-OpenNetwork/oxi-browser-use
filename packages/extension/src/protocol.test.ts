@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { PartAssembler, parseHostMessage } from "./protocol.ts";
+import { decodeBase64, decodeBase64Atob, PartAssembler, parseHostMessage } from "./protocol.ts";
 
 const PART_BYTES = 500 * 1024;
 
@@ -58,6 +58,65 @@ describe("PartAssembler", () => {
     assembler.accept(first ?? {});
     now = 31_000;
     expect(assembler.accept(second ?? {})).toBeUndefined();
+  });
+
+  test("fast path and atob fallback agree on RFC 4648 vectors, multi-chunk UTF-8, and strict rejections", () => {
+    const vectors: readonly [string, string][] = [
+      ["", ""],
+      ["f", "Zg=="],
+      ["fo", "Zm8="],
+      ["foo", "Zm9v"],
+      ["foob", "Zm9vYg=="],
+      ["fooba", "Zm9vYmE="],
+      ["foobar", "Zm9vYmFy"],
+      ["Привет 🚀 中文", Buffer.from("Привет 🚀 中文", "utf8").toString("base64")],
+    ];
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    for (const [plain, encoded] of vectors) {
+      const fastBytes = decodeBase64(encoded);
+      const fallbackBytes = decodeBase64Atob(encoded);
+      expect(fastBytes).toEqual(fallbackBytes);
+      expect(decoder.decode(fastBytes)).toBe(plain);
+    }
+
+    // Strict rejections: malformed chars, trailing garbage, missing padding, and non-zero pad bits.
+    const invalidInputs = [
+      "%",
+      "a",
+      "====",
+      "e30=!",
+      "e30=ab",
+      "YQ", // unpadded 1-byte chunk
+      "YWI", // unpadded 2-byte chunk
+      "YR==", // non-zero trailing bits in 1-byte chunk
+      "YWJ=", // non-zero trailing bits in 2-byte chunk
+      "Zm9v=", // spurious padding on 3-byte chunk
+    ];
+    for (const bad of invalidInputs) {
+      expect(() => decodeBase64(bad)).toThrow();
+      expect(() => decodeBase64Atob(bad)).toThrow();
+      expect(() =>
+        new PartAssembler().accept({ type: "part", id: "fast", index: 0, total: 1, data: bad }),
+      ).toThrow("base64 data");
+      expect(() =>
+        new PartAssembler(Date.now, decodeBase64Atob).accept({
+          type: "part",
+          id: "fallback",
+          index: 0,
+          total: 1,
+          data: bad,
+        }),
+      ).toThrow("base64 data");
+    }
+
+    // Multi-chunk UTF-8 boundary reassembly through the explicit atob fallback path.
+    const message = { type: "ping", text: "қ🚀中".repeat(4_000) };
+    const parts = split("utf8-fallback", message, 1_021);
+    expect(parts.length).toBeGreaterThan(3);
+    const fallbackAssembler = new PartAssembler(Date.now, decodeBase64Atob);
+    const fallbackResults = parts.map((part) => fallbackAssembler.accept(part));
+    expect(fallbackResults.slice(0, -1).every((result) => result === undefined)).toBe(true);
+    expect(fallbackResults.at(-1)).toEqual(message);
   });
 });
 
