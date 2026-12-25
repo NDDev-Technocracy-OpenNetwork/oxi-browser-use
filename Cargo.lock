@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "clap",
  "futures-util",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-client"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "opentelemetry-proto",
  "oxi-browser-use-contract",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-contract"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-tools"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-browser-use-transport"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-io",
  "oxi-browser-use-contract",
