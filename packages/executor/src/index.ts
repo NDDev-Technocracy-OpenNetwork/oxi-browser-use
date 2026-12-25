@@ -90,6 +90,7 @@ export {
   connectSessionOverUnixSocket,
   createLocalSessionBridge,
   ExecutorSession,
+  type ExecutorSessionCloseOptions,
   type HandoffRequest,
   type HandoffResult,
   type IsolatedBrowserHandle,
@@ -104,6 +105,8 @@ export {
   type UnixCdpConnectOptions,
   UnixCdpWebSocketTransport,
   type UrlCdpConnectOptions,
+  WS_CLOSE_ABNORMAL_SESSION,
+  WS_CLOSE_NORMAL,
 } from "./session.ts";
 export {
   buildDomMetadataIndex,
@@ -144,8 +147,82 @@ export {
   type ViewportMetrics,
 } from "./visual.ts";
 
-import { ExecutorEngine, runNdjsonLoop } from "./execution.ts";
-import { connectSessionOverCdpUrl, connectSessionOverUnixSocket } from "./session.ts";
+import type { Readable, Writable } from "node:stream";
+import {
+  type ExecutionRequestMessage,
+  type ExecutionResponse,
+  ExecutorEngine,
+  runNdjsonLoop,
+} from "./execution.ts";
+import {
+  connectSessionOverCdpUrl,
+  connectSessionOverUnixSocket,
+  type ExecutorSession,
+  type ExecutorSessionCloseOptions,
+  type UnixCdpConnectOptions,
+  type UrlCdpConnectOptions,
+} from "./session.ts";
+
+export type TerminationSignal = "SIGINT" | "SIGTERM";
+
+export interface SignalTarget {
+  on(event: TerminationSignal, listener: () => void): unknown;
+  off(event: TerminationSignal, listener: () => void): unknown;
+}
+
+export interface CliMainOptions {
+  readonly argv?: readonly string[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly stdin?: Readable;
+  readonly stdout?: Writable;
+  readonly signalTarget?: SignalTarget;
+  readonly connectUnixSocket?: (options: UnixCdpConnectOptions) => Promise<ExecutorSession>;
+  readonly connectCdpUrl?: (options: UrlCdpConnectOptions) => Promise<ExecutorSession>;
+  readonly runLoop?: (input: Readable, output: Writable, engine: ExecutorEngine) => Promise<void>;
+}
+
+const SIGNAL_EXIT_CODES: Readonly<Record<TerminationSignal, number>> = {
+  SIGINT: 130,
+  SIGTERM: 143,
+};
+
+class SignalAwareExecutorEngine extends ExecutorEngine {
+  private readonly inFlightIds = new Set<string>();
+  private terminatedReason: string | null = null;
+
+  override async execute(request: ExecutionRequestMessage): Promise<ExecutionResponse> {
+    if (this.terminatedReason !== null) {
+      return {
+        id: request.id,
+        ok: false,
+        output: "",
+        truncated: false,
+        aborted: true,
+        timed_out: false,
+        duration_ms: 0,
+        steps: [],
+        error: { name: "AbortError", message: this.terminatedReason },
+      };
+    }
+    this.inFlightIds.add(request.id);
+    try {
+      return await super.execute(request);
+    } finally {
+      this.inFlightIds.delete(request.id);
+    }
+  }
+
+  abortAll(reason: string): number {
+    this.terminatedReason = reason;
+    let aborted = 0;
+    for (const id of Array.from(this.inFlightIds)) {
+      if (this.abort(id, reason)) {
+        aborted += 1;
+      }
+    }
+    return aborted;
+  }
+}
 
 function parseCliFlag(args: readonly string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
@@ -155,46 +232,207 @@ function parseCliFlag(args: readonly string[], flag: string): string | undefined
   return args[index + 1];
 }
 
-async function runCliMain(): Promise<void> {
-  const args = process.argv.slice(2);
-  const cdpSocket = parseCliFlag(args, "--cdp-socket") ?? process.env.OXI_BROWSER_USE_CDP_SOCKET;
-  const sessionToken =
-    parseCliFlag(args, "--session-token") ?? process.env.OXI_BROWSER_USE_SESSION_TOKEN;
-  const cdpUrl = parseCliFlag(args, "--cdp-url") ?? process.env.OXI_BROWSER_USE_CDP_URL;
+function parseKeepSession(
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (args.includes("--keep-session")) {
+    return true;
+  }
+  const raw = env.OXI_BROWSER_USE_KEEP_SESSION?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+function connectWithSignalRace(
+  connectPromise: Promise<ExecutorSession>,
+  signalPromise: Promise<TerminationSignal>,
+  getReceivedSignal: () => TerminationSignal | null,
+): Promise<
+  | { readonly kind: "connected"; readonly session: ExecutorSession }
+  | { readonly kind: "signal"; readonly signal: TerminationSignal }
+> {
+  // If a signal fires while connecting, close the session once it resolves so it never leaks.
+  connectPromise.then(
+    (connected) => {
+      if (getReceivedSignal() !== null) {
+        void connected.close({ abnormal: true, reason: "signal" }).catch(() => {});
+      }
+    },
+    () => {},
+  );
+  return Promise.race([
+    connectPromise.then((session) => ({ kind: "connected" as const, session })),
+    signalPromise.then((signal) => ({ kind: "signal" as const, signal })),
+  ]);
+}
+
+export async function runCliMain(options: CliMainOptions = {}): Promise<number> {
+  const args = options.argv ?? process.argv.slice(2);
+  const env = options.env ?? process.env;
+  const input = options.stdin ?? process.stdin;
+  const output = options.stdout ?? process.stdout;
+  const signalTarget = options.signalTarget ?? process;
+  const connectUnix = options.connectUnixSocket ?? connectSessionOverUnixSocket;
+  const connectUrl = options.connectCdpUrl ?? connectSessionOverCdpUrl;
+  const runLoop = options.runLoop ?? runNdjsonLoop;
+
+  const cdpSocket = parseCliFlag(args, "--cdp-socket") ?? env.OXI_BROWSER_USE_CDP_SOCKET;
+  const sessionToken = parseCliFlag(args, "--session-token") ?? env.OXI_BROWSER_USE_SESSION_TOKEN;
+  const cdpUrl = parseCliFlag(args, "--cdp-url") ?? env.OXI_BROWSER_USE_CDP_URL;
   const artifactsDir =
     parseCliFlag(args, "--artifacts-dir") ??
-    process.env.OXI_BROWSER_USE_ARTIFACTS_DIR ??
-    process.env.TMPDIR ??
+    env.OXI_BROWSER_USE_ARTIFACTS_DIR ??
+    env.TMPDIR ??
     "/tmp";
+  const keepSession = parseKeepSession(args, env);
 
-  let session = null;
-  if (cdpSocket !== undefined && sessionToken !== undefined) {
-    session = await connectSessionOverUnixSocket({
-      socketPath: cdpSocket,
-      sessionToken,
-      artifactsDir,
-    });
-  } else if (cdpUrl !== undefined) {
-    session = await connectSessionOverCdpUrl({
-      endpointUrl: cdpUrl,
-      artifactsDir,
-    });
-  }
+  let session: ExecutorSession | null = null;
+  let engine: SignalAwareExecutorEngine | null = null;
+  let receivedSignal: TerminationSignal | null = null;
+  let loopThrew = false;
+  let closeFailure: unknown;
+  let hasCloseFailure = false;
+  let resolveSignal: ((signal: TerminationSignal) => void) | null = null;
+  const signalPromise = new Promise<TerminationSignal>((resolve) => {
+    resolveSignal = resolve;
+  });
 
-  const engine = new ExecutorEngine({ session, artifactsDir });
+  let listenersAttached = false;
+  const removeSignalListeners = (): void => {
+    if (!listenersAttached) {
+      return;
+    }
+    listenersAttached = false;
+    signalTarget.off("SIGINT", onSigInt);
+    signalTarget.off("SIGTERM", onSigTerm);
+  };
+
+  const handleSignal = (signal: TerminationSignal): void => {
+    if (receivedSignal !== null) {
+      return;
+    }
+    receivedSignal = signal;
+    removeSignalListeners();
+    engine?.abortAll(`terminated by ${signal}`);
+    input.pause();
+    resolveSignal?.(signal);
+  };
+
+  const onSigInt = (): void => handleSignal("SIGINT");
+  const onSigTerm = (): void => handleSignal("SIGTERM");
+
+  signalTarget.on("SIGINT", onSigInt);
+  signalTarget.on("SIGTERM", onSigTerm);
+  listenersAttached = true;
+
   try {
-    await runNdjsonLoop(process.stdin, process.stdout, engine);
+    if (cdpSocket !== undefined && sessionToken !== undefined) {
+      const raced = await connectWithSignalRace(
+        connectUnix({
+          socketPath: cdpSocket,
+          sessionToken,
+          artifactsDir,
+        }),
+        signalPromise,
+        () => receivedSignal,
+      );
+      if (raced.kind === "signal") {
+        return SIGNAL_EXIT_CODES[raced.signal];
+      }
+      session = raced.session;
+    } else if (cdpUrl !== undefined) {
+      const raced = await connectWithSignalRace(
+        connectUrl({
+          endpointUrl: cdpUrl,
+          artifactsDir,
+        }),
+        signalPromise,
+        () => receivedSignal,
+      );
+      if (raced.kind === "signal") {
+        return SIGNAL_EXIT_CODES[raced.signal];
+      }
+      session = raced.session;
+    }
+
+    if (receivedSignal !== null) {
+      return SIGNAL_EXIT_CODES[receivedSignal];
+    }
+
+    engine = new SignalAwareExecutorEngine({ session, artifactsDir });
+    let onInputError: ((error: Error) => void) | null = null;
+    const inputErrorPromise = new Promise<never>((_resolve, reject) => {
+      onInputError = (error: Error): void => {
+        if (receivedSignal !== null) {
+          return;
+        }
+        loopThrew = true;
+        reject(error);
+      };
+      input.once("error", onInputError);
+    });
+    // Suppress unhandled rejection if loopPromise or signalPromise wins first.
+    inputErrorPromise.catch(() => {});
+
+    const loopPromise = runLoop(input, output, engine).catch((error: unknown) => {
+      if (receivedSignal !== null) {
+        return;
+      }
+      loopThrew = true;
+      throw error;
+    });
+
+    try {
+      await Promise.race([loopPromise, inputErrorPromise, signalPromise]);
+    } finally {
+      if (onInputError !== null) {
+        input.off("error", onInputError);
+      }
+    }
   } finally {
+    removeSignalListeners();
     if (session !== null) {
-      await session.close();
+      // Agent-first lifecycle default: emit abnormal close code 4000 on CLI exit (normal EOF,
+      // error, or signal) so the daemon immediately cleans up agent tabs, unless the caller
+      // explicitly opted into --keep-session / OXI_BROWSER_USE_KEEP_SESSION=1 on a normal exit.
+      const closeOptions: ExecutorSessionCloseOptions =
+        receivedSignal !== null
+          ? { abnormal: true, reason: "signal" }
+          : loopThrew
+            ? { abnormal: true, reason: "executor_error" }
+            : keepSession
+              ? { abnormal: false, reason: "session_kept" }
+              : { abnormal: true, reason: "executor_exit" };
+      try {
+        await session.close(closeOptions);
+      } catch (closeError) {
+        if (!loopThrew && receivedSignal === null) {
+          closeFailure = closeError;
+          hasCloseFailure = true;
+        }
+      }
     }
   }
+
+  if (receivedSignal !== null) {
+    return SIGNAL_EXIT_CODES[receivedSignal];
+  }
+  if (hasCloseFailure) {
+    throw closeFailure;
+  }
+  return 0;
 }
 
 if (import.meta.main) {
-  runCliMain().catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`executor fatal error: ${message}\n`);
-    process.exit(1);
-  });
+  runCliMain()
+    .then((exitCode) => {
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+    })
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`executor fatal error: ${message}\n`);
+      process.exit(1);
+    });
 }
