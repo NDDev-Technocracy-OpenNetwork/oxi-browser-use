@@ -1,0 +1,24 @@
+{
+  "ExtensionSettings": {
+    "REPLACE_WITH_32_CHAR_EXTENSION_ID": {
+      "installation_mode": "force_installed",
+      "update_url": "https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml"
+    }
+  },
+  "3rdparty": {
+    "extensions": {
+      "REPLACE_WITH_32_CHAR_EXTENSION_ID": {
+        "policy": {
+          "enabled": true,
+          "telemetryMode": "standard",
+          "enterpriseConsent": true,
+          "consentRevision": 1,
+          "protectedDomains": [
+            "bank.example",
+            "idp.example"
+          ]
+        }
+      }
+    }
+  }
+}
