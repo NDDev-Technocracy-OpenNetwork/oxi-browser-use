@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# Self-contained temp-dir validation test for deploy/ templates and scripts.
+#
+# Validates:
+# 1. Static policy JSON and Native Messaging templates strictly conform to
+#    packages/extension/managed_schema.json and NativeHostManifest schema.
+# 2. install-host.sh --dry-run performs zero mutations.
+# 3. install-host.sh + rollback-host.sh preserve pre-existing unrelated Native Messaging
+#    manifests (other.vendor.host.json) and enterprise policies 100% intact.
+# 4. Linux managed policy directory permissions are converged from 0700 -> 0755 and
+#    policy/manifest file permissions are 0644 (admission.json 0700/0600).
+# 5. macOS isolated install + rollback work without touching local policy plists.
+# 6. Invalid inputs (bad extension ID, non-HTTPS update URL, unsupported channel) fail closed.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+INSTALL_SCRIPT="${SCRIPT_DIR}/install-host.sh"
+ROLLBACK_SCRIPT="${SCRIPT_DIR}/rollback-host.sh"
+MANAGED_SCHEMA="${REPO_ROOT}/packages/extension/managed_schema.json"
+LINUX_POLICY_TEMPLATE="${REPO_ROOT}/deploy/policies/linux/oxi-browser-use.json.example"
+NATIVE_HOST_TEMPLATE="${REPO_ROOT}/deploy/native-messaging/ai.nddev.oxi.browser_use.json.example"
+
+TEST_EXT_ID="abcdefghijklmnopabcdefghijklmnop"
+TEST_EXT_ID_V2="ponmlkjihgfedcbaponmlkjihgfedcba"
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oxi-deploy-verify.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+file_mode() {
+  local path="$1"
+  if stat -c '%a' "$path" >/dev/null 2>&1; then
+    stat -c '%a' "$path"
+  else
+    stat -f '%Lp' "$path"
+  fi
+}
+
+assert_mode() {
+  local path="$1"
+  local expected="$2"
+  local actual
+  actual="$(file_mode "$path")"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "expected mode $expected on $path, got $actual"
+  fi
+}
+
+assert_file_content() {
+  local path="$1"
+  local expected="$2"
+  local actual
+  if [[ ! -f "$path" ]]; then
+    fail "expected file $path to exist"
+  fi
+  actual="$(cat "$path")"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "content mismatch in $path"
+  fi
+}
+
+validate_policy_json() {
+  local policy_path="$1"
+  local expected_id="${2:-}"
+  python3 -c 'import json, re, sys
+schema_path, policy_path, expected_id = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(schema_path, "r", encoding="utf-8") as fh:
+    schema = json.load(fh)
+with open(policy_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+
+assert isinstance(doc, dict), "policy root must be an object"
+assert "RelaunchNotification" not in doc, "RelaunchNotification must not be set"
+assert "ExtensionSettings" in doc and isinstance(doc["ExtensionSettings"], dict), "missing ExtensionSettings"
+assert "3rdparty" in doc and isinstance(doc["3rdparty"], dict), "missing 3rdparty"
+extensions = doc["3rdparty"].get("extensions")
+assert isinstance(extensions, dict) and len(extensions) > 0, "missing 3rdparty.extensions"
+
+schema_props = schema["properties"]
+for ext_id, ext_cfg in doc["ExtensionSettings"].items():
+    if expected_id:
+        assert ext_id == expected_id, f"unexpected extension id {ext_id}"
+        assert re.fullmatch(r"[a-p]{32}", ext_id), f"invalid extension id {ext_id}"
+    assert ext_cfg.get("installation_mode") == "force_installed", "installation_mode must be force_installed"
+    update_url = ext_cfg.get("update_url", "")
+    assert isinstance(update_url, str) and update_url.startswith("https://"), "update_url must be https://"
+    assert "@" not in update_url, "update_url must not embed credentials"
+    assert ext_id in extensions, f"{ext_id} missing from 3rdparty.extensions"
+
+for ext_id, wrapper in extensions.items():
+    assert isinstance(wrapper, dict) and set(wrapper.keys()) == {"policy"}, "extension wrapper must contain only policy"
+    pol = wrapper["policy"]
+    assert isinstance(pol, dict), "policy must be object"
+    unknown = set(pol.keys()) - set(schema_props.keys())
+    assert not unknown, f"unknown policy keys not in managed_schema.json: {sorted(unknown)}"
+    for key, val in pol.items():
+        spec = schema_props[key]
+        t = spec["type"]
+        if t == "boolean":
+            assert isinstance(val, bool), f"{key} must be boolean"
+        elif t == "string":
+            assert isinstance(val, str), f"{key} must be string"
+            if "enum" in spec:
+                allowed = spec["enum"]
+                assert val in allowed, f"{key}={val!r} not in {allowed}"
+        elif t == "integer":
+            assert isinstance(val, int) and not isinstance(val, bool), f"{key} must be integer"
+            if "minimum" in spec:
+                minimum = spec["minimum"]
+                assert val >= minimum, f"{key}={val} below minimum {minimum}"
+        elif t == "array":
+            assert isinstance(val, list), f"{key} must be array"
+            item_type = spec["items"]["type"]
+            if item_type == "string":
+                assert all(isinstance(x, str) and len(x) > 0 for x in val), f"{key} items must be non-empty strings"
+' "$MANAGED_SCHEMA" "$policy_path" "$expected_id"
+}
+
+validate_native_manifest_json() {
+  local manifest_path="$1"
+  local expected_id="${2:-}"
+  python3 -c 'import json, sys
+manifest_path, expected_id = sys.argv[1], sys.argv[2]
+with open(manifest_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+assert doc.get("name") == "ai.nddev.oxi.browser_use", "unexpected native host name"
+assert doc.get("type") == "stdio", "type must be stdio"
+assert isinstance(doc.get("description"), str) and doc["description"], "missing description"
+assert isinstance(doc.get("path"), str) and doc["path"].startswith("/"), "path must be absolute"
+origins = doc.get("allowed_origins")
+assert isinstance(origins, list) and len(origins) > 0, "allowed_origins must be non-empty list"
+for origin in origins:
+    assert isinstance(origin, str) and origin.startswith("chrome-extension://") and origin.endswith("/"), f"invalid origin {origin}"
+if expected_id:
+    assert origins == [f"chrome-extension://{expected_id}/"], f"unexpected allowed_origins {origins}"
+' "$manifest_path" "$expected_id"
+}
+
+printf '1. Validating static templates against managed_schema.json...\n'
+validate_policy_json "$LINUX_POLICY_TEMPLATE"
+validate_native_manifest_json "$NATIVE_HOST_TEMPLATE"
+
+printf '2. Testing Linux --dry-run non-mutation and restrictive 0700 policy dir fixture...\n'
+LINUX_ROOT="${WORK_DIR}/linux-root"
+LINUX_HOME="${LINUX_ROOT}/home/tester"
+mkdir -p \
+  "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts" \
+  "${LINUX_HOME}/.config/chromium/NativeMessagingHosts" \
+  "${LINUX_HOME}/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts" \
+  "${LINUX_HOME}/.config/microsoft-edge/NativeMessagingHosts" \
+  "${LINUX_ROOT}/etc/opt/chrome/policies/managed" \
+  "${LINUX_ROOT}/etc/chromium/policies/managed" \
+  "${LINUX_ROOT}/usr/local/bin"
+
+OTHER_HOST_CONTENT='{"name":"other.vendor.host","description":"pre-existing","path":"/usr/bin/other","type":"stdio","allowed_origins":["chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"]}'
+OTHER_POLICY_CONTENT='{"BookmarkBarEnabled":true}'
+
+printf '%s\n' "$OTHER_HOST_CONTENT" > "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/other.vendor.host.json"
+printf '%s\n' "$OTHER_HOST_CONTENT" > "${LINUX_HOME}/.config/chromium/NativeMessagingHosts/other.vendor.host.json"
+printf '%s\n' "$OTHER_POLICY_CONTENT" > "${LINUX_ROOT}/etc/opt/chrome/policies/managed/corp-baseline.json"
+printf '%s\n' "$OTHER_POLICY_CONTENT" > "${LINUX_ROOT}/etc/chromium/policies/managed/corp-baseline.json"
+
+# Simulate restrictive 0700 Linux policy dir failure mode
+chmod 0700 "${LINUX_ROOT}/etc/opt/chrome/policies/managed"
+chmod 0700 "${LINUX_ROOT}/etc/opt/chrome/policies"
+
+MOCK_V1="${WORK_DIR}/oxi-v1"
+MOCK_V2="${WORK_DIR}/oxi-v2"
+printf '#!/bin/sh\necho v1\n' > "$MOCK_V1"
+printf '#!/bin/sh\necho v2\n' > "$MOCK_V2"
+chmod 0755 "$MOCK_V1" "$MOCK_V2"
+cp "$MOCK_V1" "${LINUX_ROOT}/usr/local/bin/oxi-browser-use"
+chmod 0755 "${LINUX_ROOT}/usr/local/bin/oxi-browser-use"
+
+"$INSTALL_SCRIPT" \
+  --dry-run \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --channel chromium \
+  --channel brave \
+  --channel edge \
+  --extension-id "$TEST_EXT_ID" \
+  --binary "$MOCK_V2" \
+  --install-bin /usr/local/bin/oxi-browser-use \
+  --install-policy \
+  --protected-domain bank.example \
+  --protected-domain idp.example >/dev/null
+
+[[ ! -e "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" ]] || fail "dry-run created native manifest"
+[[ ! -e "${LINUX_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" ]] || fail "dry-run created policy file"
+[[ ! -e "${LINUX_ROOT}/usr/local/bin/oxi-browser-use.previous" ]] || fail "dry-run modified binary"
+assert_mode "${LINUX_ROOT}/etc/opt/chrome/policies/managed" "700"
+assert_file_content "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+assert_file_content "${LINUX_ROOT}/etc/opt/chrome/policies/managed/corp-baseline.json" "$OTHER_POLICY_CONTENT"
+
+printf '3. Testing Linux install (permissions 0755/0644, schema compliance, unrelated preservation)...\n'
+"$INSTALL_SCRIPT" \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --channel chromium \
+  --channel brave \
+  --channel edge \
+  --extension-id "$TEST_EXT_ID" \
+  --binary "$MOCK_V2" \
+  --install-bin /usr/local/bin/oxi-browser-use \
+  --install-policy \
+  --protected-domain bank.example \
+  --protected-domain idp.example >/dev/null
+
+for mpath in \
+  "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" \
+  "${LINUX_HOME}/.config/chromium/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" \
+  "${LINUX_HOME}/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" \
+  "${LINUX_HOME}/.config/microsoft-edge/NativeMessagingHosts/ai.nddev.oxi.browser_use.json"; do
+  assert_mode "$mpath" "644"
+  validate_native_manifest_json "$mpath" "$TEST_EXT_ID"
+done
+
+assert_mode "${LINUX_HOME}/.config/oxi-browser-use" "700"
+assert_mode "${LINUX_HOME}/.config/oxi-browser-use/admission.json" "600"
+
+for pbase in \
+  "${LINUX_ROOT}/etc/opt/chrome" \
+  "${LINUX_ROOT}/etc/chromium" \
+  "${LINUX_ROOT}/etc/brave" \
+  "${LINUX_ROOT}/etc/opt/edge"; do
+  assert_mode "$pbase" "755"
+  assert_mode "${pbase}/policies" "755"
+  assert_mode "${pbase}/policies/managed" "755"
+  assert_mode "${pbase}/policies/managed/oxi-browser-use.json" "644"
+  validate_policy_json "${pbase}/policies/managed/oxi-browser-use.json" "$TEST_EXT_ID"
+done
+
+assert_mode "${LINUX_ROOT}/usr/local/bin/oxi-browser-use" "755"
+assert_file_content "${LINUX_ROOT}/usr/local/bin/oxi-browser-use" "$(cat "$MOCK_V2")"
+assert_file_content "${LINUX_ROOT}/usr/local/bin/oxi-browser-use.previous" "$(cat "$MOCK_V1")"
+
+# Verify pre-existing unrelated files remain 100% intact
+assert_file_content "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+assert_file_content "${LINUX_HOME}/.config/chromium/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+assert_file_content "${LINUX_ROOT}/etc/opt/chrome/policies/managed/corp-baseline.json" "$OTHER_POLICY_CONTENT"
+assert_file_content "${LINUX_ROOT}/etc/chromium/policies/managed/corp-baseline.json" "$OTHER_POLICY_CONTENT"
+
+printf '4. Testing rollback --dry-run and real 1-command rollback...\n'
+"$ROLLBACK_SCRIPT" \
+  --dry-run \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --channel chromium \
+  --channel brave \
+  --channel edge \
+  --install-bin /usr/local/bin/oxi-browser-use \
+  --rollback-policy >/dev/null
+
+[[ -f "${LINUX_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" ]] || fail "rollback dry-run removed policy file"
+assert_file_content "${LINUX_ROOT}/usr/local/bin/oxi-browser-use" "$(cat "$MOCK_V2")"
+
+"$ROLLBACK_SCRIPT" \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --channel chromium \
+  --channel brave \
+  --channel edge \
+  --install-bin /usr/local/bin/oxi-browser-use \
+  --rollback-policy >/dev/null
+
+assert_file_content "${LINUX_ROOT}/usr/local/bin/oxi-browser-use" "$(cat "$MOCK_V1")"
+[[ ! -e "${LINUX_ROOT}/usr/local/bin/oxi-browser-use.previous" ]] || fail "rollback left stale .previous"
+[[ ! -e "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" ]] || fail "rollback did not remove chrome-beta manifest"
+[[ ! -e "${LINUX_HOME}/.config/oxi-browser-use/admission.json" ]] || fail "rollback did not remove admission.json"
+[[ ! -e "${LINUX_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" ]] || fail "rollback did not remove chrome policy"
+[[ ! -e "${LINUX_ROOT}/etc/chromium/policies/managed/oxi-browser-use.json" ]] || fail "rollback did not remove chromium policy"
+
+# Pre-existing unrelated files MUST still be 100% intact and dirs remain readable (0755)
+assert_file_content "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+assert_file_content "${LINUX_HOME}/.config/chromium/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+assert_file_content "${LINUX_ROOT}/etc/opt/chrome/policies/managed/corp-baseline.json" "$OTHER_POLICY_CONTENT"
+assert_file_content "${LINUX_ROOT}/etc/chromium/policies/managed/corp-baseline.json" "$OTHER_POLICY_CONTENT"
+assert_mode "${LINUX_ROOT}/etc/opt/chrome/policies/managed" "755"
+
+printf '5. Testing upgrade-in-place backup and restore to prior extension ID...\n'
+"$INSTALL_SCRIPT" \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --extension-id "$TEST_EXT_ID" \
+  --install-policy >/dev/null
+
+"$INSTALL_SCRIPT" \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --extension-id "$TEST_EXT_ID_V2" \
+  --install-policy >/dev/null
+
+validate_native_manifest_json "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" "$TEST_EXT_ID_V2"
+validate_policy_json "${LINUX_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" "$TEST_EXT_ID_V2"
+
+"$ROLLBACK_SCRIPT" \
+  --root "$LINUX_ROOT" \
+  --home "$LINUX_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --rollback-policy >/dev/null
+
+validate_native_manifest_json "${LINUX_HOME}/.config/google-chrome-beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" "$TEST_EXT_ID"
+validate_policy_json "${LINUX_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json" "$TEST_EXT_ID"
+
+printf '6. Testing macOS isolated install, local-plist refusal, and rollback...\n'
+MAC_ROOT="${WORK_DIR}/mac-root"
+MAC_HOME="${MAC_ROOT}/Users/tester"
+mkdir -p "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts"
+printf '%s\n' "$OTHER_HOST_CONTENT" > "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/other.vendor.host.json"
+
+if "$INSTALL_SCRIPT" \
+  --root "$MAC_ROOT" \
+  --home "$MAC_HOME" \
+  --platform macos \
+  --channel chrome-beta \
+  --extension-id "$TEST_EXT_ID" \
+  --install-policy >/dev/null 2>&1; then
+  fail "expected macOS --install-policy to fail closed"
+fi
+
+"$INSTALL_SCRIPT" \
+  --root "$MAC_ROOT" \
+  --home "$MAC_HOME" \
+  --platform macos \
+  --scope user \
+  --channel chrome-beta \
+  --channel chrome \
+  --channel edge \
+  --channel brave \
+  --extension-id "$TEST_EXT_ID" \
+  --binary "$MOCK_V2" \
+  --install-bin "${MAC_HOME}/.local/bin/oxi-browser-use" >/dev/null
+
+validate_native_manifest_json "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" "$TEST_EXT_ID"
+assert_mode "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" "644"
+assert_file_content "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+
+"$ROLLBACK_SCRIPT" \
+  --root "$MAC_ROOT" \
+  --home "$MAC_HOME" \
+  --platform macos \
+  --scope user \
+  --channel chrome-beta \
+  --channel chrome \
+  --channel edge \
+  --channel brave \
+  --install-bin "${MAC_HOME}/.local/bin/oxi-browser-use" >/dev/null
+
+[[ ! -e "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/ai.nddev.oxi.browser_use.json" ]] || fail "macOS rollback did not remove manifest"
+assert_file_content "${MAC_HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/other.vendor.host.json" "$OTHER_HOST_CONTENT"
+
+printf '7. Testing fail-closed input validation...\n'
+if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --extension-id "invalid-id" >/dev/null 2>&1; then
+  fail "accepted invalid extension id"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --extension-id "$TEST_EXT_ID" --update-url "http://example.com/update.xml" >/dev/null 2>&1; then
+  fail "accepted non-HTTPS update URL"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --extension-id "$TEST_EXT_ID" --channel safari >/dev/null 2>&1; then
+  fail "accepted unsupported browser channel"
+fi
+if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --extension-id "$TEST_EXT_ID" --telemetry-mode verbose >/dev/null 2>&1; then
+  fail "accepted invalid telemetry mode"
+fi
+
+printf 'DEPLOY_FIXTURES_OK\n'
