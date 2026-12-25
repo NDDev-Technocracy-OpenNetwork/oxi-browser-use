@@ -4166,10 +4166,12 @@ document.addEventListener("keydown", (ev) => {
         liveGroups.some(({ id, title }) => id === personalGroupId && title === "Personal Work"),
       ).toBe(true);
     } finally {
-      if (cleanupOwnerIds.length > 0) {
+      const safeCleanupIds = cleanupOwnerIds.filter((id) => Number.isSafeInteger(id) && id > 0);
+      if (safeCleanupIds.length > 0) {
+        const idsLiteral = safeCleanupIds.map((id) => `${Math.trunc(id)}`).join(", ");
         await chrome
           .inExtension(
-            `chrome.tabs.ungroup(${JSON.stringify(cleanupOwnerIds)}).catch(() => undefined).then(() => chrome.tabs.remove(${JSON.stringify(cleanupOwnerIds)}))`,
+            `chrome.tabs.ungroup([${idsLiteral}]).catch(() => undefined).then(() => chrome.tabs.remove([${idsLiteral}]))`,
           )
           .catch(() => undefined);
       }
