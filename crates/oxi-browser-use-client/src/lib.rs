@@ -8,6 +8,7 @@
 
 pub mod mcp;
 pub mod router;
+pub mod telemetry_adapter;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -28,6 +29,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::BufReader;
 use tokio::sync::Semaphore;
+
+pub use telemetry_adapter::{
+    BoundedTelemetrySink, OtlpMetadataRecord, OtlpResourceMetadata, sanitize_bounded_label,
+};
 
 /// Default control-plane RPC deadline.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
