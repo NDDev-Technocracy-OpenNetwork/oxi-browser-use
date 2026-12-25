@@ -404,45 +404,24 @@ impl RelayEngine {
                 ));
             }
             "Fetch.continueRequest" if self.options.borrowed_origin.is_some() => {
+                // Rewriting `Fetch.continueRequest` `url` even to `allowed_origin` can steer a
+                // paused subresource through an open redirect (307/308) cross-origin where Chrome
+                // continues silently. Refuse every non-null `url` override on borrowed owner tabs
+                // while preserving plain `Fetch.continueRequest({ requestId })`.
                 if let Some(url_value) = command.params.get("url")
                     && !url_value.is_null()
                 {
-                    let Some(target_url) = url_value.as_str() else {
-                        out.push(self.refused(
-                            &command.id,
-                            command.session.clone(),
-                            method,
-                            &Refusal::UnauthorizedCaller {
-                                reason: "request_outside_allowed_origin".to_owned(),
-                            },
-                        ));
-                        return;
+                    let refusal = if url_value.as_str().is_some_and(|target_url| {
+                        is_protected_page(target_url, &self.options.protected_domains)
+                    }) {
+                        Refusal::ProtectedDomain
+                    } else {
+                        Refusal::UnauthorizedCaller {
+                            reason: "request_outside_allowed_origin".to_owned(),
+                        }
                     };
-                    if is_protected_page(target_url, &self.options.protected_domains) {
-                        out.push(self.refused(
-                            &command.id,
-                            command.session.clone(),
-                            method,
-                            &Refusal::ProtectedDomain,
-                        ));
-                        return;
-                    }
-                    let allowed = self
-                        .options
-                        .borrowed_origin
-                        .as_deref()
-                        .is_some_and(|origin| url_matches_allowed_origin(target_url, origin));
-                    if !allowed {
-                        out.push(self.refused(
-                            &command.id,
-                            command.session.clone(),
-                            method,
-                            &Refusal::UnauthorizedCaller {
-                                reason: "request_outside_allowed_origin".to_owned(),
-                            },
-                        ));
-                        return;
-                    }
+                    out.push(self.refused(&command.id, command.session.clone(), method, &refusal));
+                    return;
                 }
                 self.forward(command, upstream, method, CommandKind::Forward, out);
             }
@@ -2636,7 +2615,9 @@ mod tests {
             Some("protected_domain")
         );
 
-        // 4b. Fetch.continueRequest URL rewrites are scoped to allowed_origin on borrowed tabs.
+        // 4b. Fetch.continueRequest refuses EVERY non-null `url` override on borrowed tabs
+        //     (including same-origin rewrites that could trigger 307/308 open-redirect smuggling),
+        //     while preserving plain `Fetch.continueRequest({ requestId })` and `url: null`.
         let cont_plain = send(
             &mut engine,
             json!({
@@ -2647,34 +2628,49 @@ mod tests {
             }),
         );
         assert_eq!(browser_commands(&cont_plain).len(), 1);
-        let cont_same = send(
+        let cont_null = send(
             &mut engine,
             json!({
                 "id": 10,
                 "sessionId": sid,
                 "method": "Fetch.continueRequest",
-                "params": {"requestId": "r1", "url": "https://a.example/rewritten"}
+                "params": {"requestId": "r1", "url": null}
             }),
         );
-        assert_eq!(browser_commands(&cont_same).len(), 1);
-        let cont_off = send(
-            &mut engine,
-            json!({
-                "id": 11,
-                "sessionId": sid,
-                "method": "Fetch.continueRequest",
-                "params": {"requestId": "r1", "url": "https://other.example/exfil"}
-            }),
-        );
-        assert!(browser_commands(&cont_off).is_empty());
-        assert_eq!(
-            error_data(&cont_off).as_deref(),
-            Some("unauthorized_caller")
-        );
+        assert_eq!(browser_commands(&cont_null).len(), 1);
+        for (id, bad_url) in [
+            (11, json!("https://a.example/rewritten")),
+            (12, json!("https://other.example/exfil")),
+            (13, json!("")),
+            (14, json!(123)),
+        ] {
+            let refused = send(
+                &mut engine,
+                json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "method": "Fetch.continueRequest",
+                    "params": {"requestId": "r1", "url": bad_url}
+                }),
+            );
+            assert!(browser_commands(&refused).is_empty(), "{bad_url}");
+            assert_eq!(
+                error_data(&refused).as_deref(),
+                Some("unauthorized_caller"),
+                "{bad_url}"
+            );
+            assert!(
+                executor_messages(&refused)[0]["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("request_outside_allowed_origin"),
+                "{bad_url}"
+            );
+        }
         let cont_prot = send(
             &mut engine,
             json!({
-                "id": 12,
+                "id": 15,
                 "sessionId": sid,
                 "method": "Fetch.continueRequest",
                 "params": {"requestId": "r1", "url": "https://bank.example/vault"}
@@ -2682,6 +2678,18 @@ mod tests {
         );
         assert!(browser_commands(&cont_prot).is_empty());
         assert_eq!(error_data(&cont_prot).as_deref(), Some("protected_domain"));
+
+        // Ordinary agent-owned sessions retain Fetch.continueRequest `url` overrides.
+        let normal_cont = send(
+            &mut normal,
+            json!({
+                "id": 3,
+                "sessionId": normal_sid,
+                "method": "Fetch.continueRequest",
+                "params": {"requestId": "r1", "url": "https://a.example/rewritten"}
+            }),
+        );
+        assert_eq!(browser_commands(&normal_cont).len(), 1);
 
         // 5. Main-frame navigation away from allowed_origin triggers immediate DetachBorrowed.
         let drift = browser_event(

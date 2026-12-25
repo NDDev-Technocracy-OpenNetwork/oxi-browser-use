@@ -23,7 +23,7 @@ import type {
   OwnerTabAttachRequest,
 } from "./protocol.ts";
 import { ExtensionError, isObject } from "./protocol.ts";
-import { withTimeout } from "./restore.ts";
+import { isAlreadyDetachedError, withTimeout } from "./restore.ts";
 
 const SESSION_KEY = "ownedGroups";
 const REVIEW_KEY = "ownerReview";
@@ -1506,16 +1506,7 @@ export class OwnerBorrowedRegistry {
         if (tab.status === "loading") {
           return false;
         }
-        if (
-          typeof tab.pendingUrl === "string" &&
-          tab.pendingUrl.length > 0 &&
-          !matchesOwnerTabUrl(
-            tab.pendingUrl,
-            canonicalOrigin,
-            normalizedPrefix,
-            options.protectedDomains,
-          )
-        ) {
+        if (typeof tab.pendingUrl === "string" && tab.pendingUrl.trim().length > 0) {
           return false;
         }
         return matchesOwnerTabUrl(
@@ -1599,22 +1590,23 @@ export class OwnerBorrowedRegistry {
           throw new ExtensionError("unauthorized_caller", "recovery digest mismatch");
         }
       }
-      await this.runStrictIsolateLocked(lease, reason, beforeDetach);
-      const tabPreserved = await this.finalizeDetach(lease, reason);
+      await this.runStrictIsolateLocked(lease, reason, beforeDetach, false);
+      const tabPreserved = await this.finalizeDetach(lease, reason, false);
       await this.syncAlarm();
       await this.save();
       return { lease, tabPreserved };
     });
   }
 
-  detachByTab(tabId: number, reason: string): Promise<boolean> {
+  detachByTab(tabId: number, reason: string, tabAlreadyClosed = false): Promise<boolean> {
     return this.exclusive(async () => {
       const lease = this.byTab(tabId);
       if (lease === undefined) {
         return false;
       }
-      await this.runStrictIsolateLocked(lease, reason);
-      await this.finalizeDetach(lease, reason);
+      const confirmedClosed = tabAlreadyClosed && (await this.isTabConfirmedAbsent(tabId));
+      await this.runStrictIsolateLocked(lease, reason, undefined, confirmedClosed);
+      await this.finalizeDetach(lease, reason, confirmedClosed);
       await this.syncAlarm();
       await this.save();
       return true;
@@ -1711,12 +1703,22 @@ export class OwnerBorrowedRegistry {
     await this.save();
   }
 
+  private async isTabConfirmedAbsent(tabId: number): Promise<boolean> {
+    try {
+      await this.call(this.api.tabs.get(tabId));
+      return false;
+    } catch (error) {
+      return isAlreadyDetachedError(error);
+    }
+  }
+
   private async runStrictIsolateLocked(
     lease: BorrowedOwnerTab,
     reason: string,
     beforeDetach?: (lease: BorrowedOwnerTab) => Promise<void>,
+    tabConfirmedClosed = false,
   ): Promise<void> {
-    if (reason === "tab_closed") {
+    if (tabConfirmedClosed) {
       return;
     }
     const strictIsolate = this.listener.strictIsolate;
@@ -1764,15 +1766,18 @@ export class OwnerBorrowedRegistry {
     await this.save();
   }
 
-  private async finalizeDetach(lease: BorrowedOwnerTab, reason: string): Promise<boolean> {
+  private async finalizeDetach(
+    lease: BorrowedOwnerTab,
+    reason: string,
+    tabConfirmedClosed = false,
+  ): Promise<boolean> {
     this.leases.delete(lease.leaseId);
     this.cancelTimer(lease.leaseId);
-    const tabPreserved =
-      reason === "tab_closed"
-        ? false
-        : await this.call(this.api.tabs.get(lease.tabId))
-            .then(() => true)
-            .catch(() => false);
+    const tabPreserved = tabConfirmedClosed
+      ? false
+      : await this.call(this.api.tabs.get(lease.tabId))
+          .then(() => true)
+          .catch(() => false);
     const detachedAt = this.now();
     const entry = this.audit.find((item) => item.lease_id === lease.leaseId);
     if (entry !== undefined && entry.detached_at === null) {

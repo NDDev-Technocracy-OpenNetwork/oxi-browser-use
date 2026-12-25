@@ -212,12 +212,15 @@ impl<C: OxiBrowserUse + Send + Sync + 'static> Drop for SessionCloseGuard<C> {
 /// # Cancellation and Panic Safety
 ///
 /// Immediately after [`OxiBrowserUse::open_session`] succeeds, an internal RAII drop guard is
-/// armed for the opened session. On normal completion (`Ok` or `Err`), the guard is disarmed and
-/// [`OxiBrowserUse::close_session`] is awaited inline so the caller receives the verified
-/// [`CleanupReport`] or [`ScopedSessionError`]. If the returned future is dropped/cancelled
-/// (for example via `tokio::time::timeout` or `tokio::select!`) or `task` panics while armed,
-/// dropping the guard spawns an immediate background [`OxiBrowserUse::close_session`] call on
-/// the active Tokio runtime handle (honoring [`ScopedSession::keep_tabs`] if already set).
+/// armed for the opened session and stays armed across both `task` and the inline
+/// [`OxiBrowserUse::close_session`] await. Once the inline [`OxiBrowserUse::close_session`]
+/// finishes (`Ok` or `Err`), the guard is disarmed immediately so normal completion never
+/// double-closes and the caller receives the verified [`CleanupReport`] or
+/// [`ScopedSessionError`]. If the returned future is dropped/cancelled (for example via
+/// `tokio::time::timeout` or `tokio::select!`) during either `task` or the inline
+/// [`OxiBrowserUse::close_session`] await, or if `task` panics while armed, dropping the guard
+/// spawns an immediate background [`OxiBrowserUse::close_session`] call on the active Tokio
+/// runtime handle (honoring [`ScopedSession::keep_tabs`] if already set).
 pub async fn with_session<C, T, E, F, Fut>(
     client: &C,
     target: TargetRef,
@@ -249,11 +252,11 @@ where
         keep_tabs: Arc::clone(&keep_flag),
     };
     let task_result = task(handle).await;
-    guard.disarm();
     let keep_tabs = keep_flag.load(Ordering::Acquire);
     let close_result = client
         .close_session(target, opened.session_id, opened.recovery_digest, keep_tabs)
         .await;
+    guard.disarm();
     match (task_result, close_result) {
         (Ok(output), Ok(cleanup)) => Ok(ScopedSessionOutcome { output, cleanup }),
         (Ok(_), Err(close_err)) => Err(ScopedSessionError::Close(close_err)),
@@ -1635,8 +1638,11 @@ mod tests {
     #[derive(Default)]
     struct ScopedMockState {
         closed: Vec<(String, String, bool)>,
+        close_calls: usize,
         fail_open: bool,
         fail_close: bool,
+        hang_first_close: bool,
+        close_started_notify: Arc<tokio::sync::Notify>,
         closed_notify: Arc<tokio::sync::Notify>,
     }
 
@@ -1687,14 +1693,28 @@ mod tests {
             keep_tabs: bool,
         ) -> ClientFuture<'a, Result<CleanupReport, ClientError>> {
             Box::pin(async move {
-                let (fail_close, notify) = {
+                let (call_index, hang_first_close, fail_close, started_notify, closed_notify) = {
+                    let mut state = self.0.lock().expect("lock");
+                    state.close_calls += 1;
+                    (
+                        state.close_calls,
+                        state.hang_first_close,
+                        state.fail_close,
+                        Arc::clone(&state.close_started_notify),
+                        Arc::clone(&state.closed_notify),
+                    )
+                };
+                started_notify.notify_one();
+                if hang_first_close && call_index == 1 {
+                    std::future::pending::<()>().await;
+                }
+                {
                     let mut state = self.0.lock().expect("lock");
                     state
                         .closed
                         .push((session_id.clone(), recovery_digest, keep_tabs));
-                    (state.fail_close, Arc::clone(&state.closed_notify))
-                };
-                notify.notify_one();
+                }
+                closed_notify.notify_one();
                 if fail_close {
                     return Err(ClientError::Refused(Refusal::CleanupUnconfirmed {
                         surviving_tabs: 1,
@@ -1782,6 +1802,7 @@ mod tests {
         .expect("scoped ok");
         assert_eq!(outcome.output, 42);
         assert_eq!(outcome.cleanup.closed_tabs, 1);
+        assert_eq!(client.0.lock().expect("lock").close_calls, 1);
         assert_eq!(
             client.0.lock().expect("lock").closed,
             vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
@@ -1805,6 +1826,7 @@ mod tests {
                 close_error: None
             }
         ));
+        assert_eq!(client.0.lock().expect("lock").close_calls, 1);
         assert_eq!(
             client.0.lock().expect("lock").closed,
             vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
@@ -1827,12 +1849,13 @@ mod tests {
         .expect("kept ok");
         assert_eq!(kept.output, "handed-off");
         assert_eq!(kept.cleanup.preserved_tabs, 1);
+        assert_eq!(client.0.lock().expect("lock").close_calls, 1);
         assert_eq!(
             client.0.lock().expect("lock").closed,
             vec![("scoped-s1".to_owned(), "c".repeat(64), true)]
         );
 
-        // 4. Unconfirmed close fails closed with ScopedSessionError::Close.
+        // 4. Unconfirmed close fails closed with ScopedSessionError::Close without double-closing.
         let client = ScopedMockClient::default();
         client.0.lock().expect("lock").fail_close = true;
         let close_err = with_session(
@@ -1850,6 +1873,11 @@ mod tests {
                 surviving_tabs: 1
             }))
         ));
+        assert_eq!(client.0.lock().expect("lock").close_calls, 1);
+        assert_eq!(
+            client.0.lock().expect("lock").closed,
+            vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+        );
 
         // 5. Open failure returns ScopedSessionError::Open without closing.
         let client = ScopedMockClient::default();
@@ -1860,6 +1888,7 @@ mod tests {
         .await
         .expect_err("open fail");
         assert!(matches!(open_err, ScopedSessionError::Open(_)));
+        assert_eq!(client.0.lock().expect("lock").close_calls, 0);
         assert!(client.0.lock().expect("lock").closed.is_empty());
     }
 
@@ -2022,5 +2051,79 @@ mod tests {
             sync_client.0.lock().expect("lock").closed,
             vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
         );
+    }
+
+    #[tokio::test]
+    async fn with_session_mid_close_cancellation_triggers_background_drop_guard() {
+        let target = TargetRef {
+            device: "local".to_owned(),
+            browser: BrowserChannel::ChromeBeta,
+            profile: "Default".to_owned(),
+        };
+        let caller = TaskIdentity {
+            caller_device: "local".to_owned(),
+            agent_id: "sdk".to_owned(),
+            task_id: "t-mid-close".to_owned(),
+            scoped_ci_task: false,
+        };
+
+        // 1. Task returns Ok(()), inline close_session hangs pending, and timeout cancels
+        //    with_session mid-close -> SessionCloseGuard::drop spawns background close_session.
+        let client = ScopedMockClient::default();
+        client.0.lock().expect("lock").hang_first_close = true;
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(40),
+            with_session(
+                &client,
+                target.clone(),
+                caller.clone(),
+                "mid-close-timeout",
+                |_session| async { Ok::<_, &'static str>(()) },
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        wait_for_scoped_close(&client).await;
+        {
+            let state = client.0.lock().expect("lock");
+            assert_eq!(state.close_calls, 2);
+            assert_eq!(
+                state.closed,
+                vec![("scoped-s1".to_owned(), "c".repeat(64), false)]
+            );
+        }
+
+        // 2. Mid-close cancellation after keep_tabs() also preserves keep_tabs = true in background.
+        let keep_client = ScopedMockClient::default();
+        keep_client.0.lock().expect("lock").hang_first_close = true;
+        let started = Arc::clone(&keep_client.0.lock().expect("lock").close_started_notify);
+        let mut cancelled_mid_close = false;
+        tokio::select! {
+            _ = with_session(
+                &keep_client,
+                target,
+                caller,
+                "mid-close-keep-tabs",
+                |session| async move {
+                    session.keep_tabs();
+                    Ok::<_, &'static str>(())
+                },
+            ) => {}
+            () = started.notified() => {
+                cancelled_mid_close = true;
+            }
+        }
+        assert!(cancelled_mid_close);
+
+        wait_for_scoped_close(&keep_client).await;
+        {
+            let state = keep_client.0.lock().expect("lock");
+            assert_eq!(state.close_calls, 2);
+            assert_eq!(
+                state.closed,
+                vec![("scoped-s1".to_owned(), "c".repeat(64), true)]
+            );
+        }
     }
 }

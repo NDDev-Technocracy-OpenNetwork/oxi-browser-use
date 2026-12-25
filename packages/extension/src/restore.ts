@@ -457,19 +457,33 @@ export class DebuggerSupervisor {
 
   /**
    * Detach `chrome.debugger` and require Chrome confirmation (or an error proving the debugger
-   * is already detached / the tab no longer exists). Throws `cleanup_unconfirmed` on timeout or
-   * unexpected detach errors, leaving the attachment pending so retries call `detach` again.
+   * is already detached / the tab no longer exists). Even when in-memory `attachments` is empty
+   * (for example after an MV3 service-worker restart), still probes Chrome via `debugger.detach`
+   * under `detachTimeoutMs`. Throws `cleanup_unconfirmed` on timeout or unexpected detach errors,
+   * leaving the attachment pending so retries call `detach` again or `onDetach` confirms it.
    */
   async detachStrict(tabId: number): Promise<void> {
-    const attachment = this.attachments.get(tabId);
+    let attachment = this.attachments.get(tabId);
     if (attachment === undefined) {
-      return;
+      attachment = {
+        journal: new SetupJournal(),
+        children: new Map(),
+        limiter: new ReattachLimiter(),
+        scriptIds: new Map(),
+        ready: Promise.resolve(),
+        attached: false,
+        detaching: true,
+        detachUnconfirmed: false,
+        detachInFlight: undefined,
+      };
+      this.attachments.set(tabId, attachment);
     }
     if (attachment.detachInFlight !== undefined) {
       return attachment.detachInFlight;
     }
     attachment.attached = false;
     attachment.detaching = true;
+    const targetAttachment = attachment;
     const attempt = (async () => {
       try {
         await withTimeout(
@@ -478,27 +492,27 @@ export class DebuggerSupervisor {
           "debugger detach",
         );
       } catch (error) {
-        if (this.attachments.get(tabId) !== attachment) {
+        if (this.attachments.get(tabId) !== targetAttachment) {
           // Chrome already confirmed detachment via `chrome.debugger.onDetach` while detach waited.
           return;
         }
         if (!isAlreadyDetachedError(error)) {
-          attachment.detachUnconfirmed = true;
+          targetAttachment.detachUnconfirmed = true;
           throw new ExtensionError(
             "cleanup_unconfirmed",
             `debugger detach unconfirmed: ${describeError(error)}`,
           );
         }
       }
-      if (this.attachments.get(tabId) === attachment) {
+      if (this.attachments.get(tabId) === targetAttachment) {
         this.attachments.delete(tabId);
       }
     })().finally(() => {
-      if (attachment.detachInFlight === attempt) {
-        attachment.detachInFlight = undefined;
+      if (targetAttachment.detachInFlight === attempt) {
+        targetAttachment.detachInFlight = undefined;
       }
     });
-    attachment.detachInFlight = attempt;
+    targetAttachment.detachInFlight = attempt;
     return attempt;
   }
 
@@ -575,19 +589,19 @@ export class DebuggerSupervisor {
   }
 
   /**
-   * Synchronously purge all planted state and require Chrome to confirm `chrome.debugger.detach`.
-   * Throws `cleanup_unconfirmed` if detachment cannot be confirmed.
+   * Synchronously purge any tracked planted state and require Chrome to confirm
+   * `chrome.debugger.detach` (even when in-memory attachments are empty after an MV3 service
+   * worker restart). Throws `cleanup_unconfirmed` if detachment cannot be confirmed.
    */
   async isolateStrict(tabId: number): Promise<void> {
     const attachment = this.attachments.get(tabId);
-    if (attachment === undefined) {
-      return;
+    if (attachment !== undefined) {
+      for (const [sessionId, journal] of attachment.children) {
+        this.purge({ tabId, sessionId }, journal);
+      }
+      attachment.children.clear();
+      this.purge({ tabId }, attachment.journal, attachment.scriptIds);
     }
-    for (const [sessionId, journal] of attachment.children) {
-      this.purge({ tabId, sessionId }, journal);
-    }
-    attachment.children.clear();
-    this.purge({ tabId }, attachment.journal, attachment.scriptIds);
     await this.detachStrict(tabId);
   }
 

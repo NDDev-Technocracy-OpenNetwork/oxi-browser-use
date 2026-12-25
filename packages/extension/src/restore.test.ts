@@ -492,4 +492,70 @@ describe("DebuggerSupervisor", () => {
     expect(supervisor.hasAttachment(tab)).toBe(false);
     expect(lost).toEqual([]);
   });
+
+  test("post-SW-restart isolateStrict probes Chrome even with empty in-memory attachments", async () => {
+    // Simulate a surviving pre-restart Chrome debugger attachment unknown to a fresh supervisor.
+    chrome.attached.add(tab);
+    expect(supervisor.hasAttachment(tab)).toBe(false);
+
+    // 1. Timeout fails closed with cleanup_unconfirmed, deduplicates concurrent calls, and blocks send().
+    const realDetach = chrome.api.debugger.detach;
+    let detachAttempts = 0;
+    chrome.api.debugger.detach = () => {
+      detachAttempts += 1;
+      return new Promise(() => undefined);
+    };
+    const [first, second] = await Promise.allSettled([
+      supervisor.isolateStrict(tab),
+      supervisor.isolateStrict(tab),
+    ]);
+    expect(detachAttempts).toBe(1);
+    expect(first.status).toBe("rejected");
+    expect(second.status).toBe("rejected");
+    if (first.status === "rejected") {
+      expect(first.reason).toMatchObject({ code: "cleanup_unconfirmed" });
+    }
+    expect(supervisor.hasAttachment(tab)).toBe(true);
+    expect(chrome.attached.has(tab)).toBe(true);
+    await expect(supervisor.send(tab, undefined, "Page.enable", {})).rejects.toMatchObject({
+      code: "cleanup_unconfirmed",
+    });
+
+    // 2. Unexpected error also fails closed with cleanup_unconfirmed.
+    chrome.api.debugger.detach = async () => {
+      throw new Error("IPC channel error");
+    };
+    await expect(supervisor.isolateStrict(tab)).rejects.toMatchObject({
+      code: "cleanup_unconfirmed",
+    });
+
+    // 3. Restoring Chrome detach confirms detachment of the surviving pre-restart session.
+    chrome.api.debugger.detach = realDetach;
+    chrome.log.length = 0;
+    await supervisor.isolateStrict(tab);
+    expect(chrome.log).toEqual([`detach:${tab}`]);
+    expect(chrome.attached.has(tab)).toBe(false);
+    expect(supervisor.hasAttachment(tab)).toBe(false);
+
+    // 4. Fresh supervisor with empty attachments also succeeds cleanly on already-detached error.
+    const freshSupervisor = new DebuggerSupervisor(
+      chrome.api,
+      {
+        isAgentTab: () => false,
+        isBorrowedTab: () => true,
+        mayReattach: () => false,
+        onLost: (_tabId, reason) => lost.push(reason),
+      },
+      () => 0,
+      25,
+    );
+    let alreadyDetachedCalls = 0;
+    chrome.api.debugger.detach = async () => {
+      alreadyDetachedCalls += 1;
+      throw new Error(`Debugger is not attached to the tab with id: ${tab}.`);
+    };
+    await freshSupervisor.isolateStrict(tab);
+    expect(alreadyDetachedCalls).toBe(1);
+    expect(freshSupervisor.hasAttachment(tab)).toBe(false);
+  });
 });
