@@ -505,7 +505,7 @@ export async function upgradeStatus(
     "Host: localhost",
     "Upgrade: websocket",
     "Connection: Upgrade",
-    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    `Sec-WebSocket-Key: ${Buffer.alloc(16, 1).toString("base64")}`,
     "Sec-WebSocket-Version: 13",
     ...headers,
     "",
