@@ -18,6 +18,7 @@ pub mod handoff;
 pub mod install;
 pub mod link;
 pub mod native_bridge;
+pub mod page;
 pub mod paths;
 pub mod route;
 pub mod security;
