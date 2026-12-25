@@ -169,8 +169,11 @@ const WRAPPER_ROLES = new Set<string>([
   "div",
 ]);
 
+const LIVE_REGION_ROLES = new Set<string>(["alert", "status", "log"]);
+
 const OUTLINE_KEEP_ROLES = new Set<string>([
   ...LANDMARK_ROLES,
+  ...LIVE_REGION_ROLES,
   "document",
   "rootwebarea",
   "heading",
@@ -179,8 +182,6 @@ const OUTLINE_KEEP_ROLES = new Set<string>([
   "tablist",
   "toolbar",
   "menu",
-  "alert",
-  "status",
 ]);
 
 type PlaywrightAriaRole = Parameters<Page["getByRole"]>[0];
@@ -685,6 +686,43 @@ function renderFrameTree(
   const visited = new Set<string>();
   const maxDepth = options.maxDepth ?? 48;
 
+  const hasVisibleContent = (candidate: RawAxNode, seen = new Set<string>()): boolean => {
+    if (seen.has(candidate.nodeId)) {
+      return false;
+    }
+    seen.add(candidate.nodeId);
+    const childNodes = (candidate.childIds ?? [])
+      .map((cid) => byId.get(cid))
+      .filter((child): child is RawAxNode => child !== undefined);
+    for (const child of childNodes) {
+      if (child.ignored === true) {
+        if (hasVisibleContent(child, seen)) {
+          return true;
+        }
+        continue;
+      }
+      const childSpec = analyzeAxNode(child, domIndex);
+      if (childSpec.role === "text") {
+        if (childSpec.name.length > 0) {
+          return true;
+        }
+        continue;
+      }
+      if (
+        childSpec.isInteractive ||
+        childSpec.name.length > 0 ||
+        childSpec.valueText.length > 0 ||
+        childSpec.annotations.length > 0
+      ) {
+        return true;
+      }
+      if (hasVisibleContent(child, seen)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const visit = (node: RawAxNode, depth: number, parentName: string): void => {
     if (visited.has(node.nodeId) || depth > maxDepth) {
       return;
@@ -769,7 +807,8 @@ function renderFrameTree(
       state.shadowElementCount += 1;
     }
 
-    const emitThisNode = shouldEmitNode(spec, options);
+    const hasVisibleChildren = LIVE_REGION_ROLES.has(spec.role) ? hasVisibleContent(node) : false;
+    const emitThisNode = shouldEmitNode(spec, options, hasVisibleChildren);
     const nextDepth = emitThisNode ? depth + 1 : depth;
 
     if (emitThisNode) {
@@ -804,16 +843,26 @@ function renderFrameTree(
   }
 }
 
-function shouldEmitNode(spec: FormattedNodeSpec, options: SnapshotFormatOptions): boolean {
+function shouldEmitNode(
+  spec: FormattedNodeSpec,
+  options: SnapshotFormatOptions,
+  hasVisibleChildren = false,
+): boolean {
   if (options.interactiveOnly === true) {
     return spec.isInteractive;
   }
   if (options.outline === true) {
+    if (LIVE_REGION_ROLES.has(spec.role)) {
+      return hasVisibleChildren || spec.name.length > 0;
+    }
     return (
       OUTLINE_KEEP_ROLES.has(spec.rawRole.toLowerCase()) ||
       OUTLINE_KEEP_ROLES.has(spec.role) ||
       spec.isInteractive
     );
+  }
+  if (LIVE_REGION_ROLES.has(spec.role) && hasVisibleChildren) {
+    return true;
   }
   // Skip completely empty unnamed containers with no value or annotations unless landmark/document.
   if (

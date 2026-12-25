@@ -30,6 +30,9 @@ const MAX_WS_CLOSE_REASON_BYTES = 123;
 const WS_CLOSE_FLUSH_TIMEOUT_MS = 250;
 const DEFAULT_LOG_CAPACITY = 500;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const MAX_CAPTURED_ERROR_BODY_CHARS = 2_048;
+const MAX_ABSENT_CONTENT_TYPE_BYTES = 16_384;
+const MAX_RAW_ERROR_BODY_SCAN_CHARS = 65_536;
 
 /** RFC 6455 normal closure status code (`1000`): daemon preserves the session for reuse. */
 export const WS_CLOSE_NORMAL = 1000;
@@ -140,6 +143,22 @@ export interface CapturedPageLog {
   readonly source: "console" | "pageerror" | "network";
   readonly level: "debug" | "log" | "info" | "warn" | "error";
   readonly text: string;
+  readonly method?: string;
+  readonly requestUrl?: string;
+  readonly status?: number;
+  readonly responseBody?: string;
+}
+
+interface MutableCapturedPageLog {
+  timestampMs: number;
+  pageUrl: string;
+  source: "console" | "pageerror" | "network";
+  level: "debug" | "log" | "info" | "warn" | "error";
+  text: string;
+  method?: string;
+  requestUrl?: string;
+  status?: number;
+  responseBody?: string;
 }
 
 export interface IsolatedBrowserHandle {
@@ -618,13 +637,69 @@ export class UnixCdpWebSocketTransport implements ConnectOverCDPTransport {
   }
 }
 
+function getHeaderCaseInsensitive(
+  headers: Readonly<Record<string, string>>,
+  targetName: string,
+): string | undefined {
+  const direct = headers[targetName];
+  if (direct !== undefined) {
+    return direct;
+  }
+  const lower = targetName.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function isReadableErrorContentType(contentType: string | undefined): boolean {
+  if (contentType === undefined) {
+    return true;
+  }
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType.length === 0) {
+    return true;
+  }
+  if (mediaType.startsWith("text/")) {
+    return true;
+  }
+  return (
+    mediaType === "application/json" ||
+    mediaType === "application/xml" ||
+    mediaType === "application/javascript" ||
+    mediaType === "application/x-www-form-urlencoded" ||
+    mediaType.endsWith("+json") ||
+    mediaType.endsWith("+xml")
+  );
+}
+
+function formatScrubbedErrorBody(rawBody: string): string {
+  const normalized = rawBody.trim();
+  if (normalized.length === 0) {
+    return "";
+  }
+  const clippedRaw = normalized.length > MAX_RAW_ERROR_BODY_SCAN_CHARS;
+  const scrubbed = scrubSensitiveText(
+    clippedRaw ? normalized.slice(0, MAX_RAW_ERROR_BODY_SCAN_CHARS) : normalized,
+  );
+  const suffix = "...[truncated]";
+  if (clippedRaw || scrubbed.length > MAX_CAPTURED_ERROR_BODY_CHARS) {
+    const keepLen = Math.max(0, MAX_CAPTURED_ERROR_BODY_CHARS - suffix.length);
+    return `${scrubbed.slice(0, keepLen)}${suffix}`;
+  }
+  return scrubbed;
+}
+
 /**
  * Bounded per-session log ring buffer surviving page navigations and redacting secrets.
  */
 export class PageLogCollector {
   private readonly capacity: number;
-  private readonly entries: CapturedPageLog[] = [];
+  private readonly entries: MutableCapturedPageLog[] = [];
   private readonly attachedPages = new WeakSet<Page>();
+  private readonly pendingBodyReads = new Set<Promise<void>>();
 
   constructor(capacity = DEFAULT_LOG_CAPACITY) {
     this.capacity = Math.max(10, capacity);
@@ -660,35 +735,109 @@ export class PageLogCollector {
 
     page.on("requestfailed", (req: Request) => {
       const failure = req.failure()?.errorText ?? "request failed";
+      const method = req.method();
+      const requestUrl = scrubSensitiveText(req.url());
       this.push({
         timestampMs: Date.now(),
         pageUrl: scrubSensitiveText(page.url()),
         source: "network",
         level: "error",
-        text: scrubSensitiveText(`${req.method()} ${req.url()} -> ${failure}`),
+        text: scrubSensitiveText(`${method} ${requestUrl} -> ${failure}`),
+        method,
+        requestUrl,
       });
     });
 
     page.on("response", (res: Response) => {
-      if (res.status() >= 400) {
-        this.push({
-          timestampMs: Date.now(),
-          pageUrl: scrubSensitiveText(page.url()),
-          source: "network",
-          level: res.status() >= 500 ? "error" : "warn",
-          text: scrubSensitiveText(
-            `${res.request().method()} ${res.url()} -> HTTP ${res.status()}`,
-          ),
+      const status = res.status();
+      if (status < 400) {
+        return;
+      }
+      const method = res.request().method();
+      const requestUrl = scrubSensitiveText(res.url());
+      const baseText = scrubSensitiveText(`${method} ${requestUrl} -> HTTP ${status}`);
+      const entry: MutableCapturedPageLog = {
+        timestampMs: Date.now(),
+        pageUrl: scrubSensitiveText(page.url()),
+        source: "network",
+        level: status >= 500 ? "error" : "warn",
+        text: baseText,
+        method,
+        requestUrl,
+        status,
+      };
+      this.pushMutable(entry);
+
+      const headers = typeof res.headers === "function" ? res.headers() : {};
+      const contentType = getHeaderCaseInsensitive(headers, "content-type");
+      const contentLengthRaw = getHeaderCaseInsensitive(headers, "content-length");
+      const contentLength =
+        contentLengthRaw !== undefined ? Number.parseInt(contentLengthRaw, 10) : Number.NaN;
+      const hasAbsentContentType = contentType === undefined || contentType.trim().length === 0;
+      const shouldReadBody =
+        isReadableErrorContentType(contentType) &&
+        (!hasAbsentContentType ||
+          Number.isNaN(contentLength) ||
+          contentLength <= MAX_ABSENT_CONTENT_TYPE_BYTES);
+
+      if (shouldReadBody && typeof res.text === "function") {
+        const readPromise = (async () => {
+          try {
+            const rawBody = await res.text();
+            if (rawBody.length === 0 || (hasAbsentContentType && rawBody.includes("\0"))) {
+              return;
+            }
+            const body = formatScrubbedErrorBody(rawBody);
+            if (body.length === 0) {
+              return;
+            }
+            entry.responseBody = body;
+            entry.text = `${baseText} | body: ${body}`;
+          } catch {
+            // Ignore unavailable error bodies (aborted requests, redirects, or closed pages).
+          }
+        })();
+        this.pendingBodyReads.add(readPromise);
+        void readPromise.finally(() => {
+          this.pendingBodyReads.delete(readPromise);
         });
       }
     });
   }
 
-  push(entry: CapturedPageLog): void {
+  private pushMutable(entry: MutableCapturedPageLog): void {
     if (this.entries.length >= this.capacity) {
       this.entries.shift();
     }
     this.entries.push(entry);
+  }
+
+  push(entry: CapturedPageLog): void {
+    this.pushMutable({ ...entry });
+  }
+
+  async flushPendingBodies(timeoutMs = 250): Promise<void> {
+    if (this.pendingBodyReads.size === 0) {
+      return;
+    }
+    const snapshot = Array.from(this.pendingBodyReads);
+    const allSettled = Promise.allSettled(snapshot).then(() => undefined);
+    if (timeoutMs <= 0) {
+      await allSettled;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([allSettled, timeoutPromise]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   all(): readonly CapturedPageLog[] {

@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { closeSync, constants as fsConstants, mkdirSync, openSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  writeSync,
+} from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { getCDPSession } from "./devtools.ts";
 import { resolveContainedArtifactPath } from "./security.ts";
@@ -46,7 +53,7 @@ export interface AccessibilityBadgePlacement {
 export interface CleanScreenshotOptions {
   readonly fullPage?: boolean;
   readonly clip?: Rect;
-  /** Optional relative file path written inside `artifactsDir`. */
+  /** Optional relative or contained absolute file path written inside `artifactsDir`. */
   readonly outputPath?: string;
   /** Contained artifact root required when `outputPath` is set. */
   readonly artifactsDir?: string;
@@ -564,7 +571,7 @@ async function readDocumentDimensions(
 async function withInspectorStyleSheet<T>(
   cdp: CDPSession,
   cssText: string,
-  fn: () => Promise<T>,
+  fn: (updateStyleSheet: (nextCssText: string) => Promise<void>) => Promise<T>,
 ): Promise<T> {
   await cdp.send("DOM.enable");
   await cdp.send("CSS.enable");
@@ -572,9 +579,12 @@ async function withInspectorStyleSheet<T>(
   const { styleSheetId } = await cdp.send("CSS.createStyleSheet", {
     frameId: frameTree.frameTree.frame.id,
   });
+  const updateStyleSheet = async (nextCssText: string): Promise<void> => {
+    await cdp.send("CSS.setStyleSheetText", { styleSheetId, text: nextCssText });
+  };
   try {
-    await cdp.send("CSS.setStyleSheetText", { styleSheetId, text: cssText });
-    return await fn();
+    await updateStyleSheet(cssText);
+    return await fn(updateStyleSheet);
   } finally {
     await cdp.send("CSS.setStyleSheetText", { styleSheetId, text: "" }).catch(() => {});
   }
@@ -603,6 +613,40 @@ export function writeFileNoFollow(filePath: string, buffer: Uint8Array): void {
   }
 }
 
+function normalizeArtifactOutputPath(artifactsDir: string, outputPath: string): string {
+  if (
+    !isAbsolute(outputPath) ||
+    outputPath.includes("\0") ||
+    artifactsDir.length === 0 ||
+    artifactsDir.includes("\0")
+  ) {
+    return outputPath;
+  }
+  const realRoot = realpathSync(artifactsDir);
+  const relFromReal = relative(realRoot, outputPath);
+  if (
+    relFromReal.length > 0 &&
+    !relFromReal.startsWith("..") &&
+    relFromReal !== ".." &&
+    !isAbsolute(relFromReal)
+  ) {
+    return relFromReal;
+  }
+  const lexicalRoot = resolve(artifactsDir);
+  if (lexicalRoot !== realRoot) {
+    const relFromLexical = relative(lexicalRoot, outputPath);
+    if (
+      relFromLexical.length > 0 &&
+      !relFromLexical.startsWith("..") &&
+      relFromLexical !== ".." &&
+      !isAbsolute(relFromLexical)
+    ) {
+      return relFromLexical;
+    }
+  }
+  throw new Error("artifact path escapes session boundary");
+}
+
 function writeArtifactIfRequested(
   buffer: Buffer,
   options: { readonly outputPath?: string; readonly artifactsDir?: string },
@@ -613,9 +657,13 @@ function writeArtifactIfRequested(
   if (options.artifactsDir === undefined) {
     throw new Error("artifactsDir is required when outputPath is specified");
   }
-  const contained = resolveContainedArtifactPath(options.artifactsDir, options.outputPath);
+  const normalizedOutputPath = normalizeArtifactOutputPath(
+    options.artifactsDir,
+    options.outputPath,
+  );
+  const contained = resolveContainedArtifactPath(options.artifactsDir, normalizedOutputPath);
   mkdirSync(dirname(contained), { recursive: true });
-  const verified = resolveContainedArtifactPath(options.artifactsDir, options.outputPath);
+  const verified = resolveContainedArtifactPath(options.artifactsDir, normalizedOutputPath);
   writeFileNoFollow(verified, buffer);
   return verified;
 }
@@ -825,87 +873,112 @@ export async function screenshotWithAccessibilityLabels(
     }));
 
   const fullPage = options.fullPage === true;
-  const before = await readViewportMetrics(page);
-  const captureBounds = fullPage
-    ? await readDocumentDimensions(page, { width: before.width, height: before.height })
-    : { width: before.width, height: before.height };
   const maxLabels = options.maxLabels ?? 150;
-  const rawCandidates = await measureSnapshotCandidates(
-    cdp,
-    snapshot,
-    maxLabels,
-    page.url(),
-    options.signal,
-  );
-  const candidates = fullPage
-    ? translateCandidatesToDocument(rawCandidates, { x: before.scrollX, y: before.scrollY })
-    : rawCandidates;
-  const { placements, clippedBadgeCount, skippedOffscreenCount } = computeBadgePlacements(
-    candidates,
-    captureBounds,
-    options.edgePadding !== undefined ? { padding: options.edgePadding } : {},
-  );
-
   const showOutlines = options.showOutlines !== false;
-  const overlayCss = buildBadgeOverlayCss(placements, {
-    includeCleanCss: true,
-    showOutlines,
-    fullPage,
-    ...(fullPage ? { documentSize: captureBounds } : {}),
-  });
 
-  const refsToRender = placements.map((p) => p.ref);
-
-  const buffer = await withInspectorStyleSheet(cdp, overlayCss, async () => {
-    // Build overlay using createElement + textContent ONLY (Trusted Types & strict CSP safe).
-    await page.evaluate(
-      ({
-        refs,
-        renderOutlines,
-      }: {
-        readonly refs: readonly string[];
-        readonly renderOutlines: boolean;
-      }) => {
-        const existing = document.querySelector('[data-oxi-a11y-overlay="1"]');
-        if (existing !== null) {
-          existing.remove();
-        }
-        const root = document.createElement("div");
-        root.setAttribute("data-oxi-a11y-overlay", "1");
-        root.setAttribute("aria-hidden", "true");
-        for (const ref of refs) {
-          if (renderOutlines) {
-            const box = document.createElement("div");
-            box.setAttribute("data-oxi-a11y-box", ref);
-            root.appendChild(box);
-          }
-          const badge = document.createElement("div");
-          badge.setAttribute("data-oxi-a11y-badge", ref);
-          badge.textContent = ref;
-          root.appendChild(badge);
-        }
-        (document.documentElement ?? document.body).appendChild(root);
-      },
-      { refs: refsToRender, renderOutlines: showOutlines },
-    );
-
-    try {
+  // Apply scrollbar-hiding clean capture CSS BEFORE measuring viewport & element boxes so
+  // right-edge fixed/sticky badges do not shift left once scrollbars disappear.
+  const captured = await withInspectorStyleSheet(
+    cdp,
+    buildCleanCaptureCss(),
+    async (updateStyleSheet) => {
       options.signal?.throwIfAborted();
-      return await page.screenshot({
-        scale: "device",
-        animations: "disabled",
-        caret: "hide",
-        fullPage: options.fullPage ?? false,
-        ...(options.clip !== undefined ? { clip: options.clip } : {}),
+      const measuredBefore = await readViewportMetrics(page);
+      const measuredBounds = fullPage
+        ? await readDocumentDimensions(page, {
+            width: measuredBefore.width,
+            height: measuredBefore.height,
+          })
+        : { width: measuredBefore.width, height: measuredBefore.height };
+      const rawCandidates = await measureSnapshotCandidates(
+        cdp,
+        snapshot,
+        maxLabels,
+        page.url(),
+        options.signal,
+      );
+      const candidates = fullPage
+        ? translateCandidatesToDocument(rawCandidates, {
+            x: measuredBefore.scrollX,
+            y: measuredBefore.scrollY,
+          })
+        : rawCandidates;
+      const computed = computeBadgePlacements(
+        candidates,
+        measuredBounds,
+        options.edgePadding !== undefined ? { padding: options.edgePadding } : {},
+      );
+
+      const overlayCss = buildBadgeOverlayCss(computed.placements, {
+        includeCleanCss: true,
+        showOutlines,
+        fullPage,
+        ...(fullPage ? { documentSize: measuredBounds } : {}),
       });
-    } finally {
-      await page
-        .evaluate(() => {
-          document.querySelector('[data-oxi-a11y-overlay="1"]')?.remove();
-        })
-        .catch(() => {});
-    }
-  });
+      await updateStyleSheet(overlayCss);
+
+      const refsToRender = computed.placements.map((p) => p.ref);
+
+      // Build overlay using createElement + textContent ONLY (Trusted Types & strict CSP safe).
+      await page.evaluate(
+        ({
+          refs,
+          renderOutlines,
+        }: {
+          readonly refs: readonly string[];
+          readonly renderOutlines: boolean;
+        }) => {
+          const existing = document.querySelector('[data-oxi-a11y-overlay="1"]');
+          if (existing !== null) {
+            existing.remove();
+          }
+          const root = document.createElement("div");
+          root.setAttribute("data-oxi-a11y-overlay", "1");
+          root.setAttribute("aria-hidden", "true");
+          for (const ref of refs) {
+            if (renderOutlines) {
+              const box = document.createElement("div");
+              box.setAttribute("data-oxi-a11y-box", ref);
+              root.appendChild(box);
+            }
+            const badge = document.createElement("div");
+            badge.setAttribute("data-oxi-a11y-badge", ref);
+            badge.textContent = ref;
+            root.appendChild(badge);
+          }
+          (document.documentElement ?? document.body).appendChild(root);
+        },
+        { refs: refsToRender, renderOutlines: showOutlines },
+      );
+
+      try {
+        options.signal?.throwIfAborted();
+        const pngBuffer = await page.screenshot({
+          scale: "device",
+          animations: "disabled",
+          caret: "hide",
+          fullPage: options.fullPage ?? false,
+          ...(options.clip !== undefined ? { clip: options.clip } : {}),
+        });
+        return {
+          buffer: pngBuffer,
+          before: measuredBefore,
+          captureBounds: measuredBounds,
+          placements: computed.placements,
+          clippedBadgeCount: computed.clippedBadgeCount,
+          skippedOffscreenCount: computed.skippedOffscreenCount,
+        };
+      } finally {
+        await page
+          .evaluate(() => {
+            document.querySelector('[data-oxi-a11y-overlay="1"]')?.remove();
+          })
+          .catch(() => {});
+      }
+    },
+  );
+  const { buffer, before, captureBounds, placements, clippedBadgeCount, skippedOffscreenCount } =
+    captured;
 
   const after = await readViewportMetrics(page);
   const { width: pixelWidth, height: pixelHeight } = readPngDimensions(buffer);
