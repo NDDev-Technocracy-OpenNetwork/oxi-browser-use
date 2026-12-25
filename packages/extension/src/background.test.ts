@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   browserChannel,
+  CLEANUP_RETRY_ALARM,
   ExtensionController,
   exceedsFrame,
   ORPHAN_SWEEP_ALARM,
@@ -2045,6 +2046,208 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
     expect(fresh.liveTabIds().toSorted()).toEqual(
       [ownerTab, borrowedTab, ...reviewTabIds].toSorted(),
     );
+    expect(fresh.ghosts).toEqual([]);
+  });
+
+  test("ungrouped agent popup opener never adopts user new tabs or same-window browser tabs while closing genuine popups", async () => {
+    const { chrome } = await start();
+    const { proof, tabId } = await openSession(chrome, "s1");
+
+    // Simulate Chrome refusing `tabs.group` on popup windows (windowId !== 1).
+    const realGroup = chrome.api.tabs.group;
+    chrome.api.tabs.group = async (options) => {
+      const targetTab = chrome.tabs.get(options.tabIds[0] ?? -1);
+      if (targetTab !== undefined && targetTab.windowId !== 1) {
+        throw new Error("Popup windows cannot hold tab groups");
+      }
+      return realGroup(options);
+    };
+
+    const popupWinId = chrome.openUserTab("https://example.com/popup-win", -1, tabId);
+    const popupWinTab = chrome.tabs.get(popupWinId);
+    if (popupWinTab !== undefined) {
+      popupWinTab.windowId = 2;
+      chrome.events.tabCreated.emit({ ...popupWinTab });
+    }
+    await settle();
+    expect(chrome.tabs.get(popupWinId)?.groupId).toBe(-1);
+
+    // Unrelated browser/new-tab tabs opened with `openerTabId: popupWinId` must NEVER be adopted.
+    const chromeNewTab = chrome.openUserTab("", -1, popupWinId);
+    const aboutNewTab = chrome.openUserTab("", -1, popupWinId);
+    const settingsTab = chrome.openUserTab("", -1, popupWinId);
+    const sameWindowUserTab = chrome.openUserTab("https://mail.example/", -1, popupWinId);
+    for (const [id, pendingUrl] of [
+      [chromeNewTab, "chrome://newtab/"],
+      [aboutNewTab, "about:newtab"],
+      [settingsTab, "chrome://settings/"],
+      [sameWindowUserTab, undefined],
+    ] as const) {
+      const tab = chrome.tabs.get(id);
+      if (tab !== undefined) {
+        tab.windowId = 2;
+        if (pendingUrl !== undefined) {
+          tab.pendingUrl = pendingUrl;
+        }
+        chrome.events.tabCreated.emit({ ...tab });
+      }
+    }
+
+    // Genuine same-window blank popup and cross-window popup from the ungrouped opener ARE adopted.
+    const blankChild = chrome.openUserTab("", -1, popupWinId);
+    const blankChildTab = chrome.tabs.get(blankChild);
+    if (blankChildTab !== undefined) {
+      blankChildTab.windowId = 2;
+      blankChildTab.pendingUrl = "about:blank";
+      chrome.events.tabCreated.emit({ ...blankChildTab });
+    }
+    const crossWindowChild = chrome.openUserTab("", -1, popupWinId);
+    const crossWindowTab = chrome.tabs.get(crossWindowChild);
+    if (crossWindowTab !== undefined) {
+      crossWindowTab.windowId = 3;
+      crossWindowTab.pendingUrl = "https://example.com/nested-window";
+      chrome.events.tabCreated.emit({ ...crossWindowTab });
+    }
+    await settle();
+
+    chrome.api.tabs.group = realGroup;
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    const report = chrome.port.ofType("cleanup_report").at(-1);
+    const closedTabs = Array.isArray(report?.closed_tabs) ? (report.closed_tabs as number[]) : [];
+    expect(closedTabs.toSorted()).toEqual(
+      [tabId, popupWinId, blankChild, crossWindowChild].toSorted(),
+    );
+    expect(report?.surviving_tabs).toEqual([]);
+    expect(chrome.liveTabIds().toSorted()).toEqual(
+      [chromeNewTab, aboutNewTab, settingsTab, sameWindowUserTab].toSorted(),
+    );
+  });
+
+  test("schedules one-shot CLEANUP_RETRY_ALARM for survivors while connected, host_disabled, or paused and clears it once empty", async () => {
+    const { chrome, controller } = await start();
+    const ownerTab = chrome.openUserTab("https://owner.example/");
+    const orphan = await openSession(chrome, "orphan-1");
+    const active = await openSession(chrome, "active-2");
+
+    // 1. Connected `reconcile_orphan_sessions` hits a transient ungroup failure -> schedules
+    //    one-shot CLEANUP_RETRY_ALARM while remaining connected, leaving active-2 unaffected.
+    chrome.port.onDisconnect.emit();
+    await settle();
+    chrome.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    chrome.ungroupFailures = 5;
+    await host(chrome, { ...ACK, reconcile_orphan_sessions: ["orphan-1"] });
+    await settle(650);
+
+    expect(controller.enabled).toBe(true);
+    expect(chrome.alarms.has(ORPHAN_SWEEP_ALARM)).toBe(false);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(true);
+    expect(chrome.alarmOptions.get(CLEANUP_RETRY_ALARM)).toEqual({ delayInMinutes: 0.5 });
+    expect(chrome.liveTabIds()).toContain(orphan.tabId);
+    expect(chrome.liveTabIds()).toContain(active.tabId);
+    expect(chrome.ghosts).toEqual([]);
+
+    // Firing CLEANUP_RETRY_ALARM while connected cleans up `orphan-1`, clears alarm, and preserves `active-2`.
+    chrome.events.alarm.emit({ name: CLEANUP_RETRY_ALARM });
+    await settle();
+    expect(chrome.liveTabIds()).not.toContain(orphan.tabId);
+    expect(chrome.liveTabIds()).toContain(active.tabId);
+    expect(chrome.liveTabIds()).toContain(ownerTab);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+    expect(
+      (await cdp(chrome, { session_id: "active-2", tab_id: active.tabId, method: "Page.enable" }))
+        .error,
+    ).toBeUndefined();
+
+    // 2. `host_disabled` (`closeAllOwned`) survivor schedules CLEANUP_RETRY_ALARM and cleans up on retry.
+    chrome.stuckTabs.add(active.tabId);
+    await host(chrome, { ...ACK, type: "policy_update", enabled: false });
+    await settle(650);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(true);
+    expect(chrome.liveTabIds()).toContain(active.tabId);
+
+    chrome.stuckTabs.clear();
+    chrome.events.alarm.emit({ name: CLEANUP_RETRY_ALARM });
+    await settle();
+    expect(chrome.liveTabIds()).toEqual([ownerTab]);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+
+    // 3. Explicit user Pause (`closeAllOwned`) survivor schedules CLEANUP_RETRY_ALARM and cleans up while paused.
+    await host(chrome, { ...ACK, type: "policy_update", enabled: true });
+    const pausedSession = await openSession(chrome, "s-pause");
+    chrome.stuckTabs.add(pausedSession.tabId);
+    const pausedState = await popup(chrome, "popup.enabled", false);
+    expect(pausedState.state.connection).toBe("paused");
+    expect(chrome.alarms.has("reconnect")).toBe(false);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(true);
+    expect(chrome.alarmOptions.get(CLEANUP_RETRY_ALARM)).toEqual({ delayInMinutes: 0.5 });
+    expect(chrome.liveTabIds()).toContain(pausedSession.tabId);
+
+    chrome.stuckTabs.clear();
+    chrome.events.alarm.emit({ name: CLEANUP_RETRY_ALARM });
+    await settle();
+    expect(chrome.liveTabIds()).toEqual([ownerTab]);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+    expect(chrome.ghosts).toEqual([]);
+
+    // 4. `session_close` survivor schedules CLEANUP_RETRY_ALARM and clears it immediately when
+    //    the user manually closes the surviving tab before the alarm fires.
+    await popup(chrome, "popup.enabled", true);
+    await host(chrome, { ...ACK, reconcile_orphan_sessions: [] });
+    const closeSurv = await openSession(chrome, "s-close-surv");
+    chrome.stuckTabs.add(closeSurv.tabId);
+    await host(chrome, { type: "session_close", ...closeSurv.proof, reason: "normal" });
+    await settle(650);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(true);
+    chrome.stuckTabs.clear();
+    await chrome.api.tabs.remove([closeSurv.tabId]);
+    await settle();
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([ownerTab]);
+  });
+
+  test("persists tombstone-discard survivors in storage.session across SW restarts, preserves CLEANUP_RETRY_ALARM across handshake, and cleans up on retry", async () => {
+    const { chrome } = await start();
+    const ownerTab = chrome.openUserTab("https://owner.example/");
+    const { proof, tabId } = await openSession(chrome, "s1");
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    expect(chrome.liveTabIds()).toEqual([ownerTab]);
+
+    // Late blank popup arrives via tombstone path and transiently fails removal.
+    const latePopup = chrome.openUserTab("", -1, tabId);
+    chrome.stuckTabs.add(latePopup);
+    const lateTab = chrome.tabs.get(latePopup);
+    if (lateTab !== undefined) {
+      chrome.events.tabCreated.emit({ ...lateTab });
+    }
+    await settle(650);
+
+    expect(chrome.session.data.pendingDiscardTabs).toEqual([{ tabId: latePopup, groupId: -1 }]);
+    expect("pendingDiscardTabs" in chrome.local.data).toBe(false);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(true);
+    expect(chrome.alarmOptions.get(CLEANUP_RETRY_ALARM)).toEqual({ delayInMinutes: 0.5 });
+
+    // Simulate MV3 service worker restart preserving storage.session, then complete handshake.
+    chrome.stuckTabs.clear();
+    const fresh = cloneChromeForRestart(chrome, false);
+    fresh.stuckTabs.add(latePopup);
+    await popup(chrome, "popup.enabled", false);
+    running = fresh;
+    const restarted = new ExtensionController(fresh.api);
+    await restarted.start();
+    await host(fresh, { ...ACK, reconcile_orphan_sessions: [] });
+
+    // Handshake MUST NOT clear CLEANUP_RETRY_ALARM while pendingDiscardTabs remain.
+    expect(fresh.alarms.has(CLEANUP_RETRY_ALARM)).toBe(true);
+    expect(fresh.liveTabIds().toSorted()).toEqual([ownerTab, latePopup].toSorted());
+
+    // Once Chrome allows removal, firing CLEANUP_RETRY_ALARM closes the survivor and clears alarm.
+    fresh.stuckTabs.clear();
+    fresh.events.alarm.emit({ name: CLEANUP_RETRY_ALARM });
+    await settle();
+    expect(fresh.liveTabIds()).toEqual([ownerTab]);
+    expect(fresh.session.data.pendingDiscardTabs).toEqual([]);
+    expect(fresh.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
     expect(fresh.ghosts).toEqual([]);
   });
 });

@@ -5,7 +5,13 @@ import type { ChromeApi, ChromePort, ChromeTab, Debuggee, MessageSender } from "
 import { extensionApi } from "./chrome.ts";
 import { NATIVE_HOST_NAME, PROTOCOL_VERSION } from "./contract.generated.ts";
 import type { BorrowedOwnerTab, SessionTitle } from "./groups.ts";
-import { GroupRegistry, OWNER_LEASE_ALARM, OwnerBorrowedRegistry, sha256Hex } from "./groups.ts";
+import {
+  GroupRegistry,
+  isBrowserInternalTab,
+  OWNER_LEASE_ALARM,
+  OwnerBorrowedRegistry,
+  sha256Hex,
+} from "./groups.ts";
 import { HANDOFF_DONE, HandoffRequests, notifyOwner, PersonalTab } from "./handoff.ts";
 import type { EffectiveSettings, ManagedSettings, OwnerSettings } from "./policy.ts";
 import {
@@ -60,6 +66,9 @@ const RECONNECT_ALARM = "reconnect";
 /** One-shot alarm scheduled only while disconnected with positively verified owned sessions. */
 export const ORPHAN_SWEEP_ALARM = "orphan-session-sweep";
 const ORPHAN_SWEEP_DELAY_MINUTES = 1;
+/** One-shot alarm scheduled only while closing sessions or discarded popups still have survivors. */
+export const CLEANUP_RETRY_ALARM = "cleanup-survivor-retry";
+const CLEANUP_RETRY_DELAY_MINUTES = 0.5;
 /** Shortest period Chrome accepts. The alarm also wakes a service worker that Chrome stopped. */
 const RECONNECT_ALARM_MINUTES = 0.5;
 const MAX_BACKOFF_MS = 30_000;
@@ -193,6 +202,9 @@ export class ExtensionController {
         this.tabReleased(sessionId, oldTabId);
         void this.reportLiveTab(sessionId, "created", newTabId);
       },
+      onCleanupBacklog: () => {
+        this.syncCleanupRetryAlarm().catch(logFailure);
+      },
     });
     this.personal = new PersonalTab(api, {
       onGranted: (sessionId, tabId) => {
@@ -281,13 +293,20 @@ export class ExtensionController {
       if (tabId === undefined || openerTabId === undefined) {
         return;
       }
-      // Browser UI and extension tabs (such as Ctrl+T chrome://newtab/ or popup.html) are never
-      // page-initiated popups of an agent tab.
-      if (isRestrictedUrl(tab.pendingUrl ?? "") || isRestrictedUrl(tab.url ?? "")) {
+      // Browser UI and extension tabs (such as Ctrl+T chrome://newtab/, about:newtab, or
+      // popup.html) are never page-initiated popups of an agent tab.
+      if (
+        isRestrictedUrl(tab.pendingUrl ?? "") ||
+        isRestrictedUrl(tab.url ?? "") ||
+        isBrowserInternalTab(tab)
+      ) {
         return;
       }
       later(async () => {
         await this.groups.adoptFromCreated(openerTabId, tab);
+        if (this.groups.hasCleanupBacklog()) {
+          await this.syncCleanupRetryAlarm();
+        }
         if (this.groups.sessionOf(tabId) !== undefined) {
           this.isolateIfHidden(tabId, tab.url, tab.pendingUrl);
         }
@@ -298,8 +317,12 @@ export class ExtensionController {
     });
     api.tabs.onRemoved.addListener((tabId) => {
       later(async () => {
+        const hadBacklog = this.groups.hasCleanupBacklog();
         await this.handoffs.clear(tabId);
         await this.groups.tabRemoved(tabId);
+        if (hadBacklog && !this.groups.hasCleanupBacklog()) {
+          await this.clearCleanupRetryAlarm();
+        }
         await this.personal.tabRemoved(tabId);
         await this.borrowed.detachByTab(tabId, "tab_closed");
         this.finishUpdateWhenIdle();
@@ -321,6 +344,9 @@ export class ExtensionController {
     api.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId, url }) => {
       later(async () => {
         await this.groups.adopt(sourceTabId, tabId);
+        if (this.groups.hasCleanupBacklog()) {
+          await this.syncCleanupRetryAlarm();
+        }
         // Its navigation started before the tab had an owner.
         if (this.groups.sessionOf(tabId) !== undefined) {
           this.isolateIfHidden(tabId, url);
@@ -371,6 +397,8 @@ export class ExtensionController {
             await this.closeAllOwnedTabs();
           }
         });
+      } else if (name === CLEANUP_RETRY_ALARM) {
+        later(() => this.retryPendingCleanup());
       }
     });
     api.notifications.onClicked.addListener((id) => {
@@ -457,6 +485,7 @@ export class ExtensionController {
         if (this.port === undefined && this.groups.activeCount > 0) {
           await this.scheduleOrphanSweepAlarm();
         }
+        await this.syncCleanupRetryAlarm();
       }
       const [stored, policy] = await Promise.all([
         this.call(this.api.storage.local.get(SETTINGS_KEY)),
@@ -511,18 +540,35 @@ export class ExtensionController {
     await this.call(this.api.alarms.clear(ORPHAN_SWEEP_ALARM)).catch(logFailure);
   }
 
+  private async syncCleanupRetryAlarm(): Promise<void> {
+    if (this.groups.hasCleanupBacklog()) {
+      await this.call(
+        this.api.alarms.create(CLEANUP_RETRY_ALARM, {
+          delayInMinutes: CLEANUP_RETRY_DELAY_MINUTES,
+        }),
+      ).catch(logFailure);
+    } else {
+      await this.clearCleanupRetryAlarm();
+    }
+  }
+
+  private async clearCleanupRetryAlarm(): Promise<void> {
+    await this.call(this.api.alarms.clear(CLEANUP_RETRY_ALARM)).catch(logFailure);
+  }
+
   /**
    * End all agent access now. On explicit user pause, close positively verified same-browser-run
    * owned agent tabs while keeping `owner_borrowed`, `personal`, and `owner_review` untouched.
    */
   private async stop(state: ConnectionState): Promise<void> {
+    const alreadyStopped = this.state === state && this.port === undefined;
     this.setState(state);
     await this.borrowed.detachAll("kill_switch");
     const { port } = this;
     this.closePort();
     port?.disconnect();
     await Promise.allSettled([this.personal.revoke(), this.supervisor.detachAll()]);
-    if (state === "paused") {
+    if (state === "paused" && !alreadyStopped) {
       await this.closeAllOwnedTabs();
     }
     this.broadcast();
@@ -787,6 +833,7 @@ export class ExtensionController {
         this.forgetTab(tabId);
       }
     }
+    await this.syncCleanupRetryAlarm();
     if (results.length > 0) {
       this.finishUpdateWhenIdle();
       this.broadcast();
@@ -805,10 +852,26 @@ export class ExtensionController {
     if (this.groups.activeCount === 0) {
       await this.clearOrphanSweepAlarm();
     }
+    await this.syncCleanupRetryAlarm();
     if (results.length > 0) {
       this.finishUpdateWhenIdle();
       this.broadcast();
     }
+  }
+
+  private async retryPendingCleanup(): Promise<void> {
+    const { closedTabs } = await this.groups.retryPendingCleanup((owned, sessionId) =>
+      this.beforeCloseOwned(owned, sessionId),
+    );
+    for (const tabId of closedTabs) {
+      this.forgetTab(tabId);
+    }
+    if (this.groups.activeCount === 0) {
+      await this.clearOrphanSweepAlarm();
+    }
+    await this.syncCleanupRetryAlarm();
+    this.finishUpdateWhenIdle();
+    this.broadcast();
   }
 
   private sendTelemetryMode(): void {
@@ -840,7 +903,15 @@ export class ExtensionController {
       if (this.personal.hasSession(proof.sessionId) || this.borrowed.hasSession(proof.sessionId)) {
         throw new ExtensionError("invalid_configuration", "session is already open");
       }
-      const { groupId } = await this.groups.open(proof, message.groupTitle, message.groupColor);
+      let groupId: number;
+      try {
+        ({ groupId } = await this.groups.open(proof, message.groupTitle, message.groupColor));
+      } catch (error) {
+        if (this.groups.hasCleanupBacklog()) {
+          await this.syncCleanupRetryAlarm();
+        }
+        throw error;
+      }
       const tabs = await Promise.all(
         this.groups.tabIds(proof.sessionId).map((tabId) => this.describeTab(tabId)),
       );
@@ -901,11 +972,15 @@ export class ExtensionController {
     const report = await this.groups.close(proof, keepTabs, async (owned) => {
       await this.beforeCloseOwned(owned, proof.sessionId);
     });
+    for (const tabId of report.closed_tabs) {
+      this.forgetTab(tabId);
+    }
     if (report.surviving_tabs.length === 0) {
       for (const tabId of tabIds) {
         this.forgetTab(tabId);
       }
     }
+    await this.syncCleanupRetryAlarm();
     return report;
   }
 
@@ -1835,7 +1910,11 @@ export class ExtensionController {
     tab: ChromeTab,
   ): Promise<void> {
     if (change.groupId !== undefined) {
+      const hadBacklog = this.groups.hasCleanupBacklog();
       await this.groups.regrouped(tabId);
+      if (hadBacklog && !this.groups.hasCleanupBacklog()) {
+        await this.clearCleanupRetryAlarm();
+      }
     }
     if (change.url !== undefined) {
       const lease = this.borrowed.byTab(tabId);
@@ -1944,6 +2023,7 @@ export class ExtensionController {
   private finishUpdateWhenIdle(): void {
     const busy =
       this.groups.activeCount > 0 ||
+      this.groups.hasCleanupBacklog() ||
       this.personal.titles.length > 0 ||
       this.personal.sharedTabId !== undefined ||
       this.borrowed.activeCount > 0 ||
