@@ -150,10 +150,10 @@ enum Command {
         /// Private (`0600`) Unix socket path of the session's CDP relay (defaults to `OXI_BROWSER_USE_CDP_SOCKET`).
         #[arg(long = "cdp-socket", global = true, value_name = "PATH")]
         socket: Option<PathBuf>,
-        /// Ephemeral CDP session bearer token (prefer `--token-env` / `OXI_BROWSER_USE_SESSION_TOKEN` to avoid argv exposure).
+        /// Ephemeral CDP session bearer token or `/session/<token>` path (prefer `OXI_BROWSER_USE_SESSION_TOKEN` / `OXI_BROWSER_USE_CDP_PATH` or `OXI_BROWSER_USE_SESSION_ID` + `OXI_BROWSER_USE_RECOVERY_DIGEST` over CLI args).
         #[arg(long = "session-token", global = true, value_name = "TOKEN")]
         token: Option<String>,
-        /// Environment variable containing the ephemeral CDP session bearer token.
+        /// Environment variable containing the ephemeral CDP session bearer token (or `/session/<token>` path; falls back to `OXI_BROWSER_USE_CDP_PATH`).
         #[arg(
             long = "token-env",
             global = true,
@@ -161,6 +161,12 @@ enum Command {
             value_name = "VAR"
         )]
         token_env: String,
+        /// Session identifier for local daemon CDP endpoint lookup (paired with `OXI_BROWSER_USE_RECOVERY_DIGEST` / `--digest`; falls back to `OXI_BROWSER_USE_SESSION_ID`).
+        #[arg(long = "session-id", global = true, value_name = "SESSION_ID")]
+        session_id: Option<String>,
+        /// Recovery digest for local daemon CDP endpoint lookup (prefer `OXI_BROWSER_USE_RECOVERY_DIGEST` env var to avoid argv exposure).
+        #[arg(long = "digest", global = true, value_name = "DIGEST")]
+        digest: Option<String>,
         #[command(subcommand)]
         command: Box<PageCommand>,
     },
@@ -688,15 +694,30 @@ async fn execute(
         socket,
         token,
         token_env,
+        session_id,
+        digest,
         command,
     } = command
     {
-        let protected_domains = HostPaths::from_env()
-            .ok()
+        let host_paths = HostPaths::from_env().ok();
+        let protected_domains = host_paths
+            .as_ref()
             .and_then(|paths| HostConfig::load(&paths.config_file()).ok())
             .map(|cfg| cfg.settings.protected_domains)
             .unwrap_or_default();
-        run_page(socket, token, &token_env, *command, protected_domains, json).await?;
+        let daemon_socket = route
+            .socket
+            .clone()
+            .or_else(|| host_paths.as_ref().map(HostPaths::daemon_socket));
+        let endpoint = CliPageEndpointArgs {
+            cdp_socket: socket,
+            token,
+            token_env,
+            session_id,
+            digest,
+            daemon_socket,
+        };
+        run_page(endpoint, *command, protected_domains, json).await?;
         return Ok(Outcome::Done);
     }
     let paths = HostPaths::from_env()?;
@@ -1310,6 +1331,29 @@ fn page_error_to_host(err: PageError, token: &str, secret: Option<&str>) -> Host
     driver_error_to_host(map_page_error(err, token, secret))
 }
 
+const DEFAULT_SESSION_TOKEN_ENV: &str = "OXI_BROWSER_USE_SESSION_TOKEN";
+const FALLBACK_CDP_PATH_ENV: &str = "OXI_BROWSER_USE_CDP_PATH";
+
+struct CliPageEndpointArgs {
+    cdp_socket: Option<PathBuf>,
+    token: Option<String>,
+    token_env: String,
+    session_id: Option<String>,
+    digest: Option<String>,
+    daemon_socket: Option<PathBuf>,
+}
+
+fn normalize_cli_session_token(raw: &str) -> Result<String, HostError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("/session/").unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.contains('/') || stripped.chars().any(char::is_whitespace) {
+        return Err(HostError::Invalid(
+            "invalid CDP session token: expected <token> or /session/<token>".to_owned(),
+        ));
+    }
+    Ok(stripped.to_owned())
+}
+
 fn resolve_cli_cdp_socket(socket: Option<PathBuf>) -> Result<PathBuf, HostError> {
     socket
         .or_else(|| {
@@ -1319,29 +1363,95 @@ fn resolve_cli_cdp_socket(socket: Option<PathBuf>) -> Result<PathBuf, HostError>
         })
         .ok_or_else(|| {
             HostError::Invalid(
-                "missing CDP socket: pass --cdp-socket <path> or set OXI_BROWSER_USE_CDP_SOCKET"
+                "missing CDP socket: pass --cdp-socket <path> (or set OXI_BROWSER_USE_CDP_SOCKET), or pass --session-id and --digest for local daemon lookup"
                     .to_owned(),
             )
         })
 }
 
 fn resolve_cli_session_token(token: Option<String>, token_env: &str) -> Result<String, HostError> {
-    if let Some(explicit) = token.filter(|t| !t.is_empty()) {
-        return Ok(explicit);
+    if let Some(explicit) = token.filter(|t| !t.trim().is_empty()) {
+        return normalize_cli_session_token(&explicit);
     }
     if token_env.trim().is_empty() {
         return Err(HostError::Invalid(
             "--token-env must name a non-empty environment variable".to_owned(),
         ));
     }
-    std::env::var(token_env)
+    if let Some(from_env) = std::env::var(token_env)
         .ok()
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| {
-            HostError::Invalid(format!(
-                "missing CDP session token: pass --session-token or set {token_env}"
-            ))
-        })
+        .filter(|t| !t.trim().is_empty())
+    {
+        return normalize_cli_session_token(&from_env);
+    }
+    if token_env == DEFAULT_SESSION_TOKEN_ENV
+        && let Some(from_path) = std::env::var(FALLBACK_CDP_PATH_ENV)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+    {
+        return normalize_cli_session_token(&from_path);
+    }
+    Err(HostError::Invalid(format!(
+        "missing CDP session token: set {token_env} (or {FALLBACK_CDP_PATH_ENV}, accepting bare token or /session/<token> from `session new --cdp --json`), or set OXI_BROWSER_USE_SESSION_ID and OXI_BROWSER_USE_RECOVERY_DIGEST for local daemon lookup"
+    )))
+}
+
+async fn resolve_cli_page_endpoint(
+    args: CliPageEndpointArgs,
+) -> Result<(PathBuf, String), HostError> {
+    let session_id = args
+        .session_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OXI_BROWSER_USE_SESSION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let digest = args.digest.filter(|s| !s.trim().is_empty()).or_else(|| {
+        std::env::var("OXI_BROWSER_USE_RECOVERY_DIGEST")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let has_direct_socket = args.cdp_socket.is_some()
+        || std::env::var_os("OXI_BROWSER_USE_CDP_SOCKET").is_some_and(|v| !v.is_empty());
+
+    match (session_id, digest) {
+        (Some(session_id), Some(recovery_digest)) if !has_direct_socket || args.token.is_none() => {
+            let daemon_socket = args.daemon_socket.ok_or_else(|| {
+                HostError::Invalid(
+                    "cannot locate local daemon socket for --session-id lookup; pass --socket <daemon.sock> or explicit --cdp-socket and --session-token"
+                        .to_owned(),
+                )
+            })?;
+            let reply = host_request(
+                &daemon_socket,
+                &HostRequest::CdpEndpoint {
+                    session_id,
+                    recovery_digest,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .await?;
+            match reply {
+                HostReply::CdpEndpoint { socket_path, path } => {
+                    let token = normalize_cli_session_token(&path)?;
+                    Ok((PathBuf::from(socket_path), token))
+                }
+                _ => Err(HostError::Invalid(
+                    "daemon returned unexpected reply for CDP endpoint lookup".to_owned(),
+                )),
+            }
+        }
+        (Some(_), None) | (None, Some(_)) if !has_direct_socket => Err(HostError::Invalid(
+            "local daemon CDP lookup requires both --session-id (or OXI_BROWSER_USE_SESSION_ID) and --digest (or OXI_BROWSER_USE_RECOVERY_DIGEST)"
+                .to_owned(),
+        )),
+        _ => {
+            let socket_path = resolve_cli_cdp_socket(args.cdp_socket)?;
+            let session_token = resolve_cli_session_token(args.token, &args.token_env)?;
+            Ok((socket_path, session_token))
+        }
+    }
 }
 
 fn load_snapshot_refs_file(path: &Path) -> Result<BTreeMap<String, SnapshotRefTarget>, HostError> {
@@ -1443,15 +1553,12 @@ async fn read_fill_value_stdin() -> Result<String, HostError> {
 }
 
 async fn run_page(
-    socket: Option<PathBuf>,
-    token: Option<String>,
-    token_env: &str,
+    endpoint: CliPageEndpointArgs,
     command: PageCommand,
     protected_domains: Vec<String>,
     json_out: bool,
 ) -> Result<(), HostError> {
-    let socket_path = resolve_cli_cdp_socket(socket)?;
-    let session_token = resolve_cli_session_token(token, token_env)?;
+    let (socket_path, session_token) = resolve_cli_page_endpoint(endpoint).await?;
 
     // Validate local file paths and CLI-only arguments before opening a CDP socket.
     match &command {
@@ -1885,4 +1992,172 @@ async fn query_viewport_dimensions(engine: &PageEngine) -> (u32, u32) {
         .filter(|&n| n > 0)
         .unwrap_or(720);
     (w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    #[test]
+    fn normalize_cli_session_token_accepts_bare_and_session_path() {
+        assert_eq!(
+            normalize_cli_session_token("abcd1234efgh5678")
+                .ok()
+                .as_deref(),
+            Some("abcd1234efgh5678")
+        );
+        assert_eq!(
+            normalize_cli_session_token("/session/abcd1234efgh5678")
+                .ok()
+                .as_deref(),
+            Some("abcd1234efgh5678")
+        );
+        assert_eq!(
+            normalize_cli_session_token("  /session/abcd1234efgh5678\n")
+                .ok()
+                .as_deref(),
+            Some("abcd1234efgh5678")
+        );
+    }
+
+    #[test]
+    fn normalize_cli_session_token_rejects_empty_and_malformed_paths() {
+        assert!(normalize_cli_session_token("").is_err());
+        assert!(normalize_cli_session_token("/session/").is_err());
+        assert!(normalize_cli_session_token("/session//session/abcd").is_err());
+        assert!(normalize_cli_session_token("/other/abcd").is_err());
+        assert!(normalize_cli_session_token("abc def").is_err());
+    }
+
+    #[test]
+    fn resolve_cli_session_token_strips_session_prefix_on_explicit_arg() {
+        assert_eq!(
+            resolve_cli_session_token(
+                Some("/session/tok_example_123456".to_owned()),
+                DEFAULT_SESSION_TOKEN_ENV,
+            )
+            .ok()
+            .as_deref(),
+            Some("tok_example_123456")
+        );
+    }
+
+    async fn mock_cdp_endpoint_daemon(reply: HostReply) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!(
+            "oxi-cli-ep-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).ok();
+        let handle = tokio::spawn(async move {
+            if let Some(listener) = listener
+                && let Ok((stream, _)) = listener.accept().await
+            {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                if let Ok(mut encoded) = serde_json::to_vec(&reply) {
+                    encoded.push(b'\n');
+                    let _ = w.write_all(&encoded).await;
+                    let _ = w.flush().await;
+                }
+            }
+        });
+        (sock, handle)
+    }
+
+    #[tokio::test]
+    async fn resolve_cli_page_endpoint_resolves_local_daemon_and_fails_closed_on_foreign_or_expired()
+     {
+        // Valid owned session returns normalized socket + bare token.
+        let (ok_sock, ok_task) = mock_cdp_endpoint_daemon(HostReply::CdpEndpoint {
+            socket_path: "/tmp/mock-cdp.sock".to_owned(),
+            path: "/session/mock_ephemeral_token_12345678".to_owned(),
+        })
+        .await;
+        let resolved = resolve_cli_page_endpoint(CliPageEndpointArgs {
+            cdp_socket: None,
+            token: None,
+            token_env: DEFAULT_SESSION_TOKEN_ENV.to_owned(),
+            session_id: Some("sess-owned".to_owned()),
+            digest: Some("digest-valid-1234".to_owned()),
+            daemon_socket: Some(ok_sock.clone()),
+        })
+        .await;
+        let _ = ok_task.await;
+        if let Some(parent) = ok_sock.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        assert_eq!(
+            resolved.ok(),
+            Some((
+                PathBuf::from("/tmp/mock-cdp.sock"),
+                "mock_ephemeral_token_12345678".to_owned()
+            ))
+        );
+
+        // Foreign / mismatched digest session fails closed with UnauthorizedCaller.
+        let foreign_digest = "secret-foreign-digest-999999";
+        let (bad_sock, bad_task) =
+            mock_cdp_endpoint_daemon(HostReply::Refused(Refusal::UnauthorizedCaller {
+                reason: "recovery_digest_mismatch".to_owned(),
+            }))
+            .await;
+        let refused = resolve_cli_page_endpoint(CliPageEndpointArgs {
+            cdp_socket: None,
+            token: None,
+            token_env: DEFAULT_SESSION_TOKEN_ENV.to_owned(),
+            session_id: Some("sess-foreign".to_owned()),
+            digest: Some(foreign_digest.to_owned()),
+            daemon_socket: Some(bad_sock.clone()),
+        })
+        .await;
+        let _ = bad_task.await;
+        if let Some(parent) = bad_sock.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        match refused {
+            Err(HostError::Refused(Refusal::UnauthorizedCaller { ref reason })) => {
+                assert_eq!(reason, "recovery_digest_mismatch");
+                assert!(!reason.contains(foreign_digest));
+            }
+            other => assert!(
+                matches!(
+                    other,
+                    Err(HostError::Refused(Refusal::UnauthorizedCaller { .. }))
+                ),
+                "expected UnauthorizedCaller refusal"
+            ),
+        }
+
+        // Expired / unknown session fails closed with BrowserUnavailable.
+        let (exp_sock, exp_task) =
+            mock_cdp_endpoint_daemon(HostReply::Refused(Refusal::BrowserUnavailable {
+                reason: "session_not_found".to_owned(),
+            }))
+            .await;
+        let expired = resolve_cli_page_endpoint(CliPageEndpointArgs {
+            cdp_socket: None,
+            token: None,
+            token_env: DEFAULT_SESSION_TOKEN_ENV.to_owned(),
+            session_id: Some("sess-expired".to_owned()),
+            digest: Some("digest-expired-0000".to_owned()),
+            daemon_socket: Some(exp_sock.clone()),
+        })
+        .await;
+        let _ = exp_task.await;
+        if let Some(parent) = exp_sock.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        assert!(matches!(
+            expired,
+            Err(HostError::Refused(Refusal::BrowserUnavailable { .. }))
+        ));
+    }
 }
