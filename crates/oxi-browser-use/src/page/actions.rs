@@ -1343,17 +1343,51 @@ async fn click_resolved_object(
     let mut center: Option<(f64, f64, Option<String>)> = None;
 
     let point_fn = r#"function() {
-  if (!(this instanceof Element)) return null;
+  if (!this || this.nodeType !== 1) return null;
+  const doc = this.ownerDocument || document;
+  const win = (doc && doc.defaultView) || window;
+  const frames = [];
+  let cur = win;
+  while (cur) {
+    let fe = null;
+    try { fe = cur.frameElement; } catch (_) { fe = null; }
+    if (!fe) break;
+    frames.push(fe);
+    cur = fe.ownerDocument && fe.ownerDocument.defaultView;
+  }
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
+    if (typeof frames[i].scrollIntoView === "function") {
+      frames[i].scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    }
+  }
   if (typeof this.scrollIntoView === "function") {
     this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   }
   const rect = this.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
-  const x1 = Math.max(0, rect.left);
-  const y1 = Math.max(0, rect.top);
-  const x2 = Math.min(window.innerWidth || rect.right, rect.right);
-  const y2 = Math.min(window.innerHeight || rect.bottom, rect.bottom);
+  let x1 = Math.max(0, rect.left);
+  let y1 = Math.max(0, rect.top);
+  let x2 = Math.min((win && win.innerWidth) || rect.right, rect.right);
+  let y2 = Math.min((win && win.innerHeight) || rect.bottom, rect.bottom);
   if (x2 <= x1 || y2 <= y1) return null;
+  for (const fe of frames) {
+    const parentWin = fe.ownerDocument && fe.ownerDocument.defaultView;
+    const fr = fe.getBoundingClientRect();
+    const cs = parentWin ? parentWin.getComputedStyle(fe) : null;
+    const ox = fr.left + (cs ? (Number.parseFloat(cs.borderLeftWidth) || 0) + (Number.parseFloat(cs.paddingLeft) || 0) : 0);
+    const oy = fr.top + (cs ? (Number.parseFloat(cs.borderTopWidth) || 0) + (Number.parseFloat(cs.paddingTop) || 0) : 0);
+    x1 += ox;
+    x2 += ox;
+    y1 += oy;
+    y2 += oy;
+    if (parentWin) {
+      x1 = Math.max(0, Math.max(x1, fr.left));
+      y1 = Math.max(0, Math.max(y1, fr.top));
+      x2 = Math.min(parentWin.innerWidth || x2, Math.min(x2, fr.right));
+      y2 = Math.min(parentWin.innerHeight || y2, Math.min(y2, fr.bottom));
+      if (x2 <= x1 || y2 <= y1) return null;
+    }
+  }
   return {
     x: (x1 + x2) / 2,
     y: (y1 + y2) / 2,

@@ -1,13 +1,15 @@
 //! Optional opt-in JSON-RPC 2.0 stdio MCP server exposing compact browser-control
 //! tools over any [`OxiBrowserUse`] client or router with zero open TCP ports.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oxi_browser_use_contract::{
     AuthorizedLoginRequest, DEFAULT_LOGIN_TIMEOUT_MS, DEFAULT_OWNER_TAB_LEASE_TTL_SECS,
-    OwnerTabRequest, Refusal, RoutineConsentGrant, TargetRef, TaskIdentity,
+    MAX_CDP_WS_MESSAGE_BYTES, OwnerTabRequest, Refusal, RoutineConsentGrant, TargetRef,
+    TaskIdentity,
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, TransportError, write_json_line,
@@ -16,6 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, BufReader};
 
+use crate::page_driver::{
+    PageCleanHtmlRequest, PageClickRequest, PageDriver, PageDriverError, PageEndpoint,
+    PageFillRequest, PageFilterValues, PageInspectRequest, PageLogsRequest, PageMarkdownRequest,
+    PageNavigateRequest, PagePressRequest, PageRect, PageScreenshotFormat, PageScreenshotOutput,
+    PageScreenshotRequest, PageSelectRequest, PageSnapshotRequest, PageViewport,
+};
 use crate::{ClientError, OpenedSession, OxiBrowserUse, RevokeReport, refusal_code};
 
 /// Default MCP protocol version advertised during `initialize`.
@@ -51,6 +59,39 @@ pub const TOOL_OWNER_TAB_AUDIT: &str = "owner_tab_audit";
 /// Tool name executing a secret-isolated, extension-mediated native-autofill login on an owned session.
 pub const TOOL_SESSION_LOGIN: &str = "session_login";
 
+/// Tool name navigating a session tab to a URL and waiting for load/network settle.
+pub const TOOL_PAGE_NAVIGATE: &str = "page_navigate";
+
+/// Tool name capturing a compact accessibility tree snapshot (or smart diff) of the active tab.
+pub const TOOL_PAGE_SNAPSHOT: &str = "page_snapshot";
+
+/// Tool name extracting clean GitHub-Flavored Markdown from the active tab.
+pub const TOOL_PAGE_MARKDOWN: &str = "page_markdown";
+
+/// Tool name extracting bloat-stripped semantic HTML from the active tab.
+pub const TOOL_PAGE_CLEAN_HTML: &str = "page_clean_html";
+
+/// Tool name capturing a clean or accessibility-labeled screenshot of the active tab.
+pub const TOOL_PAGE_SCREENSHOT: &str = "page_screenshot";
+
+/// Tool name clicking an element by snapshot ref or CSS selector.
+pub const TOOL_PAGE_CLICK: &str = "page_click";
+
+/// Tool name filling a non-secret input by snapshot ref or CSS selector (refuses password inputs).
+pub const TOOL_PAGE_FILL: &str = "page_fill";
+
+/// Tool name selecting an `<option>` on a `<select>` by snapshot ref or CSS selector.
+pub const TOOL_PAGE_SELECT: &str = "page_select";
+
+/// Tool name dispatching a keyboard key press or modifier chord on the active tab.
+pub const TOOL_PAGE_PRESS: &str = "page_press";
+
+/// Tool name inspecting layout, scroll, style, ARIA, and safe form-control state of an element.
+pub const TOOL_PAGE_INSPECT: &str = "page_inspect";
+
+/// Tool name querying scrubbed console, uncaught exception, and failed network logs.
+pub const TOOL_PAGE_LOGS: &str = "page_logs";
+
 /// Default per-resource deadline enforced when closing sessions or detaching leases on MCP exit.
 pub const DEFAULT_MCP_DISCONNECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -68,9 +109,10 @@ const ERR_INTERNAL: i64 = -32603;
 /// Pure JSON-RPC 2.0 stdio MCP server over any [`OxiBrowserUse`] implementation.
 ///
 /// Opens zero TCP listeners and installs no global tracing subscriber.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpServer<C> {
     client: C,
+    page_driver: Option<Arc<dyn PageDriver>>,
     default_caller: Option<TaskIdentity>,
     enforce_default_caller: bool,
     allow_revoke: bool,
@@ -79,6 +121,23 @@ pub struct McpServer<C> {
     write_timeout: Duration,
     server_name: String,
     server_version: String,
+}
+
+impl<C: fmt::Debug> fmt::Debug for McpServer<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpServer")
+            .field("client", &self.client)
+            .field("page_driver_attached", &self.page_driver.is_some())
+            .field("default_caller", &self.default_caller)
+            .field("enforce_default_caller", &self.enforce_default_caller)
+            .field("allow_revoke", &self.allow_revoke)
+            .field("allow_owner_tabs", &self.allow_owner_tabs)
+            .field("cleanup_timeout", &self.cleanup_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("server_name", &self.server_name)
+            .field("server_version", &self.server_version)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +158,8 @@ struct TrackedBorrowedLease {
 struct TrackedResources {
     owned_sessions: HashMap<String, TrackedSession>,
     borrowed_leases: HashMap<String, TrackedBorrowedLease>,
+    session_endpoints: HashMap<String, PageEndpoint>,
+    explicit_endpoints: Vec<PageEndpoint>,
 }
 
 fn lock_tracker(tracker: &Mutex<TrackedResources>) -> MutexGuard<'_, TrackedResources> {
@@ -257,12 +318,222 @@ struct SessionLoginArgs {
     timeout_ms: u32,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageNavigateArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    url: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    network_idle_ms: Option<u64>,
+    #[serde(default)]
+    wait_until_load: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageSnapshotArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    outline: bool,
+    #[serde(default)]
+    interactive_only: bool,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    context_lines: Option<usize>,
+    #[serde(default)]
+    max_depth: Option<usize>,
+    #[serde(default)]
+    diff_previous: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageMarkdownArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    include_chrome: bool,
+    #[serde(default)]
+    main_content_only: Option<bool>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageCleanHtmlArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    pierce_shadow_dom: Option<bool>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageScreenshotArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    format: Option<PageScreenshotFormat>,
+    #[serde(default)]
+    quality: Option<u8>,
+    #[serde(default)]
+    full_page: bool,
+    #[serde(default)]
+    with_accessibility_labels: bool,
+    #[serde(default)]
+    max_labels: Option<usize>,
+    #[serde(default)]
+    viewport: Option<PageViewport>,
+    #[serde(default)]
+    clip: Option<PageRect>,
+    #[serde(default)]
+    output_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageClickArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    ref_id: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageFillArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    ref_id: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageSelectArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    ref_id: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPagePressArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageInspectArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    ref_id: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPageLogsArgs {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cdp_socket: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    level: Option<PageFilterValues>,
+    #[serde(default)]
+    source: Option<PageFilterValues>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    since_ms: Option<u64>,
+    #[serde(default)]
+    fold_consecutive: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolTextContent {
     #[serde(rename = "type")]
     kind: &'static str,
     text: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolImageContent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    data: String,
+    mime_type: String,
 }
 
 impl<C> McpServer<C>
@@ -274,6 +545,7 @@ where
     pub fn new(client: C) -> Self {
         Self {
             client,
+            page_driver: None,
             default_caller: None,
             enforce_default_caller: false,
             allow_revoke: true,
@@ -283,6 +555,15 @@ where
             server_name: "oxi-browser-use".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
+    }
+
+    /// Attach an opt-in [`PageDriver`] so `tools/list` advertises the 11 declarative `page_*`
+    /// tools and `tools/call` dispatches them cleanly while preserving backward compatibility
+    /// when omitted.
+    #[must_use]
+    pub fn with_page_driver(mut self, driver: Arc<dyn PageDriver>) -> Self {
+        self.page_driver = Some(driver);
+        self
     }
 
     /// Override the per-resource timeout used when cleaning up tracked sessions/leases on exit.
@@ -385,6 +666,11 @@ where
     {
         let write_timeout = self.write_timeout.max(Duration::from_millis(1));
         let write_timeout_ms = u32::try_from(write_timeout.as_millis()).unwrap_or(u32::MAX);
+        let response_limit = if self.page_driver.is_some() {
+            MAX_CDP_WS_MESSAGE_BYTES
+        } else {
+            CONTROL_PAYLOAD_LIMIT
+        };
         loop {
             match read_bounded_line(&mut reader, CONTROL_REQUEST_LIMIT).await {
                 Ok(None) => return Ok(()),
@@ -398,7 +684,7 @@ where
                     {
                         tokio::time::timeout(
                             write_timeout,
-                            write_json_line(&mut writer, &response, CONTROL_PAYLOAD_LIMIT),
+                            write_json_line(&mut writer, &response, response_limit),
                         )
                         .await
                         .map_err(|_| {
@@ -416,7 +702,7 @@ where
                     );
                     let _ = tokio::time::timeout(
                         write_timeout,
-                        write_json_line(&mut writer, &err_resp, CONTROL_PAYLOAD_LIMIT),
+                        write_json_line(&mut writer, &err_resp, response_limit),
                     )
                     .await;
                     return Err(ClientError::Transport(TransportError::FrameTooLarge {
@@ -430,14 +716,24 @@ where
     }
 
     async fn cleanup_tracked(&self, tracker: &Mutex<TrackedResources>) {
-        let (owned_sessions, borrowed_leases) = {
+        let (owned_sessions, borrowed_leases, session_endpoints, explicit_endpoints) = {
             let mut state = lock_tracker(tracker);
             (
                 std::mem::take(&mut state.owned_sessions),
                 std::mem::take(&mut state.borrowed_leases),
+                std::mem::take(&mut state.session_endpoints),
+                std::mem::take(&mut state.explicit_endpoints),
             )
         };
         let timeout = self.cleanup_timeout.max(Duration::from_millis(1));
+        if let Some(driver) = &self.page_driver {
+            let mut seen = HashSet::new();
+            for endpoint in session_endpoints.into_values().chain(explicit_endpoints) {
+                if seen.insert(endpoint.clone()) {
+                    let _ = tokio::time::timeout(timeout, driver.page_disconnect(endpoint)).await;
+                }
+            }
+        }
         for (session_id, session) in owned_sessions {
             let _ = tokio::time::timeout(
                 timeout,
@@ -658,6 +954,8 @@ where
                     );
                 }
                 let session_id = parsed.session_id;
+                self.disconnect_tracked_keys(tracker, &[session_id.as_str()])
+                    .await;
                 let outcome = self
                     .client
                     .close_session(
@@ -703,6 +1001,7 @@ where
                     );
                 }
                 let target = parsed.target;
+                self.disconnect_revoked_target(tracker, &target).await;
                 let outcome = self.client.revoke(target.clone(), parsed.reason).await;
                 if let (Ok(_), Some(tracker)) = (&outcome, tracker) {
                     let mut state = lock_tracker(tracker);
@@ -799,6 +1098,18 @@ where
                     Err(resp) => return resp,
                 };
                 let lease_id = parsed.lease_id;
+                let tracked_session_id = tracker.and_then(|t| {
+                    lock_tracker(t)
+                        .borrowed_leases
+                        .get(&lease_id)
+                        .map(|lease| lease.session_id.clone())
+                });
+                let mut disconnect_keys = vec![lease_id.as_str()];
+                if let Some(ref sid) = tracked_session_id {
+                    disconnect_keys.push(sid.as_str());
+                }
+                self.disconnect_tracked_keys(tracker, &disconnect_keys)
+                    .await;
                 let outcome = self
                     .client
                     .detach_owner_tab(
@@ -881,10 +1192,627 @@ where
                 };
                 tool_outcome_response(id, self.client.session_login(request, caller).await)
             }
+            TOOL_PAGE_NAVIGATE | TOOL_PAGE_SNAPSHOT | TOOL_PAGE_MARKDOWN | TOOL_PAGE_CLEAN_HTML
+            | TOOL_PAGE_SCREENSHOT | TOOL_PAGE_CLICK | TOOL_PAGE_FILL | TOOL_PAGE_SELECT
+            | TOOL_PAGE_PRESS | TOOL_PAGE_INSPECT | TOOL_PAGE_LOGS => {
+                self.handle_page_tool_call(id, call.name.as_str(), args, tracker)
+                    .await
+            }
             unknown => jsonrpc_error(
                 id,
                 ERR_INVALID_PARAMS,
                 &format!("unknown MCP tool: {unknown}"),
+            ),
+        }
+    }
+
+    async fn disconnect_tracked_keys(
+        &self,
+        tracker: Option<&Mutex<TrackedResources>>,
+        keys: &[&str],
+    ) {
+        let (Some(driver), Some(tracker)) = (&self.page_driver, tracker) else {
+            return;
+        };
+        let endpoints: Vec<PageEndpoint> = {
+            let mut state = lock_tracker(tracker);
+            let mut removed = Vec::new();
+            let mut seen = HashSet::new();
+            for &key in keys {
+                if let Some(ep) = state.session_endpoints.remove(key)
+                    && seen.insert(ep.clone())
+                {
+                    removed.push(ep);
+                }
+            }
+            removed
+        };
+        let timeout = self.cleanup_timeout.max(Duration::from_millis(1));
+        for endpoint in endpoints {
+            let _ = tokio::time::timeout(timeout, driver.page_disconnect(endpoint)).await;
+        }
+    }
+
+    async fn disconnect_revoked_target(
+        &self,
+        tracker: Option<&Mutex<TrackedResources>>,
+        target: &TargetRef,
+    ) {
+        let (Some(driver), Some(tracker)) = (&self.page_driver, tracker) else {
+            return;
+        };
+        let endpoints: Vec<PageEndpoint> = {
+            let mut state = lock_tracker(tracker);
+            let mut matching_keys = Vec::new();
+            for (sid, session) in &state.owned_sessions {
+                if target_matches_revoke(&session.target, target) {
+                    matching_keys.push(sid.clone());
+                }
+            }
+            for (lid, lease) in &state.borrowed_leases {
+                if target_matches_revoke(&lease.target, target) {
+                    matching_keys.push(lid.clone());
+                    matching_keys.push(lease.session_id.clone());
+                }
+            }
+            let mut removed = Vec::new();
+            let mut seen = HashSet::new();
+            for key in matching_keys {
+                if let Some(ep) = state.session_endpoints.remove(&key)
+                    && seen.insert(ep.clone())
+                {
+                    removed.push(ep);
+                }
+            }
+            removed
+        };
+        let timeout = self.cleanup_timeout.max(Duration::from_millis(1));
+        for endpoint in endpoints {
+            let _ = tokio::time::timeout(timeout, driver.page_disconnect(endpoint)).await;
+        }
+    }
+
+    async fn resolve_page_endpoint(
+        &self,
+        id: &Value,
+        driver: &Arc<dyn PageDriver>,
+        session_id: Option<String>,
+        cdp_socket: Option<String>,
+        session_token: Option<String>,
+        tracker: Option<&Mutex<TrackedResources>>,
+    ) -> Result<PageEndpoint, Value> {
+        let cdp_socket = cdp_socket.filter(|s| !s.trim().is_empty());
+        let session_token = session_token.filter(|s| !s.trim().is_empty());
+        let session_id = session_id.filter(|s| !s.trim().is_empty());
+
+        match (cdp_socket, session_token) {
+            (Some(socket), Some(token)) => {
+                let endpoint = PageEndpoint {
+                    cdp_socket: socket,
+                    session_token: token,
+                };
+                if let Some(tracker) = tracker {
+                    let mut state = lock_tracker(tracker);
+                    if let Some(sid) = session_id {
+                        state.session_endpoints.insert(sid, endpoint.clone());
+                    } else if !state.explicit_endpoints.contains(&endpoint) {
+                        state.explicit_endpoints.push(endpoint.clone());
+                    }
+                }
+                Ok(endpoint)
+            }
+            (Some(_), None) | (None, Some(_)) => Err(jsonrpc_error(
+                id.clone(),
+                ERR_INVALID_PARAMS,
+                "cdp_socket and session_token must be provided together",
+            )),
+            (None, None) => {
+                let Some(sid) = session_id else {
+                    return Err(jsonrpc_error(
+                        id.clone(),
+                        ERR_INVALID_PARAMS,
+                        "page tool requires session_id or both cdp_socket and session_token",
+                    ));
+                };
+                let Some(tracker) = tracker else {
+                    return Err(jsonrpc_error(
+                        id.clone(),
+                        ERR_INVALID_PARAMS,
+                        "session_id resolution requires an active MCP connection; pass cdp_socket and session_token",
+                    ));
+                };
+                let lookup = {
+                    let state = lock_tracker(tracker);
+                    if let Some(cached) = state.session_endpoints.get(&sid) {
+                        Ok(Some(cached.clone()))
+                    } else if let Some(owned) = state.owned_sessions.get(&sid) {
+                        Err((sid.clone(), owned.recovery_digest.clone(), None))
+                    } else if let Some((lease_id, lease)) = state
+                        .borrowed_leases
+                        .iter()
+                        .find(|(lid, l)| *lid == &sid || l.session_id == sid)
+                    {
+                        Err((
+                            lease.session_id.clone(),
+                            lease.recovery_digest.clone(),
+                            Some(lease_id.clone()),
+                        ))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                match lookup {
+                    Ok(Some(cached)) => Ok(cached),
+                    Ok(None) => Err(jsonrpc_error(
+                        id.clone(),
+                        ERR_INVALID_PARAMS,
+                        "unknown session_id on this MCP connection; open a session first or provide cdp_socket and session_token",
+                    )),
+                    Err((actual_sid, digest, alias_lease_id)) => {
+                        match driver.resolve_session_endpoint(&actual_sid, &digest).await {
+                            Ok(endpoint) => {
+                                let mut state = lock_tracker(tracker);
+                                state.session_endpoints.insert(actual_sid, endpoint.clone());
+                                if let Some(lease_id) = alias_lease_id {
+                                    state.session_endpoints.insert(lease_id, endpoint.clone());
+                                }
+                                Ok(endpoint)
+                            }
+                            Err(err) => Err(page_error_response(id.clone(), err, None, None)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_page_tool_call(
+        &self,
+        id: Value,
+        tool_name: &str,
+        args: Value,
+        tracker: Option<&Mutex<TrackedResources>>,
+    ) -> Value {
+        let Some(driver) = self.page_driver.as_ref() else {
+            return tool_outcome_response::<Value>(
+                id,
+                Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                    reason: "mcp_page_driver_disabled".to_owned(),
+                })),
+            );
+        };
+
+        match tool_name {
+            TOOL_PAGE_NAVIGATE => {
+                let parsed: McpPageNavigateArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_navigate arguments: {err}"),
+                        );
+                    }
+                };
+                if parsed.url.trim().is_empty() {
+                    return jsonrpc_error(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "page_navigate requires non-empty url",
+                    );
+                }
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageNavigateRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    url: parsed.url,
+                    timeout_ms: parsed.timeout_ms,
+                    network_idle_ms: parsed.network_idle_ms,
+                    wait_until_load: parsed.wait_until_load,
+                };
+                page_value_response(id, driver.page_navigate(req).await, &token, None)
+            }
+            TOOL_PAGE_SNAPSHOT => {
+                let parsed: McpPageSnapshotArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_snapshot arguments: {err}"),
+                        );
+                    }
+                };
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageSnapshotRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    outline: parsed.outline,
+                    interactive_only: parsed.interactive_only,
+                    search: parsed.search,
+                    context_lines: parsed.context_lines,
+                    max_depth: parsed.max_depth,
+                    diff_previous: parsed.diff_previous,
+                };
+                page_value_response(id, driver.page_snapshot(req).await, &token, None)
+            }
+            TOOL_PAGE_MARKDOWN => {
+                let parsed: McpPageMarkdownArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_markdown arguments: {err}"),
+                        );
+                    }
+                };
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageMarkdownRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    include_chrome: parsed.include_chrome,
+                    main_content_only: parsed.main_content_only,
+                    selector: parsed.selector,
+                    max_chars: parsed.max_chars,
+                };
+                page_value_response(id, driver.page_markdown(req).await, &token, None)
+            }
+            TOOL_PAGE_CLEAN_HTML => {
+                let parsed: McpPageCleanHtmlArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_clean_html arguments: {err}"),
+                        );
+                    }
+                };
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageCleanHtmlRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    selector: parsed.selector,
+                    pierce_shadow_dom: parsed.pierce_shadow_dom,
+                    max_chars: parsed.max_chars,
+                };
+                page_value_response(id, driver.page_clean_html(req).await, &token, None)
+            }
+            TOOL_PAGE_SCREENSHOT => {
+                let parsed: McpPageScreenshotArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_screenshot arguments: {err}"),
+                        );
+                    }
+                };
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageScreenshotRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    format: parsed.format,
+                    quality: parsed.quality,
+                    full_page: parsed.full_page,
+                    with_accessibility_labels: parsed.with_accessibility_labels,
+                    max_labels: parsed.max_labels,
+                    viewport: parsed.viewport,
+                    clip: parsed.clip,
+                    output_path: parsed.output_path,
+                };
+                page_screenshot_response(id, driver.page_screenshot(req).await, &token)
+            }
+            TOOL_PAGE_CLICK => {
+                let parsed: McpPageClickArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_click arguments: {err}"),
+                        );
+                    }
+                };
+                if let Err(msg) = validate_ref_or_selector(&parsed.ref_id, &parsed.selector) {
+                    return jsonrpc_error(id, ERR_INVALID_PARAMS, msg);
+                }
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageClickRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    ref_id: parsed.ref_id,
+                    selector: parsed.selector,
+                };
+                page_value_response(id, driver.page_click(req).await, &token, None)
+            }
+            TOOL_PAGE_FILL => {
+                let parsed: McpPageFillArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_fill arguments: {err}"),
+                        );
+                    }
+                };
+                if let Err(msg) = validate_ref_or_selector(&parsed.ref_id, &parsed.selector) {
+                    return jsonrpc_error(id, ERR_INVALID_PARAMS, msg);
+                }
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let secret_guard = parsed.value.clone();
+                let req = PageFillRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    ref_id: parsed.ref_id,
+                    selector: parsed.selector,
+                    value: parsed.value,
+                };
+                page_value_response(
+                    id,
+                    driver.page_fill(req).await,
+                    &token,
+                    Some(secret_guard.as_str()),
+                )
+            }
+            TOOL_PAGE_SELECT => {
+                let parsed: McpPageSelectArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_select arguments: {err}"),
+                        );
+                    }
+                };
+                if let Err(msg) = validate_ref_or_selector(&parsed.ref_id, &parsed.selector) {
+                    return jsonrpc_error(id, ERR_INVALID_PARAMS, msg);
+                }
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageSelectRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    ref_id: parsed.ref_id,
+                    selector: parsed.selector,
+                    value: parsed.value,
+                };
+                page_value_response(id, driver.page_select(req).await, &token, None)
+            }
+            TOOL_PAGE_PRESS => {
+                let parsed: McpPagePressArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_press arguments: {err}"),
+                        );
+                    }
+                };
+                if parsed.key.trim().is_empty() {
+                    return jsonrpc_error(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "page_press requires non-empty key",
+                    );
+                }
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PagePressRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    key: parsed.key,
+                };
+                page_value_response(id, driver.page_press(req).await, &token, None)
+            }
+            TOOL_PAGE_INSPECT => {
+                let parsed: McpPageInspectArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_inspect arguments: {err}"),
+                        );
+                    }
+                };
+                if let Err(msg) = validate_ref_or_selector(&parsed.ref_id, &parsed.selector) {
+                    return jsonrpc_error(id, ERR_INVALID_PARAMS, msg);
+                }
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageInspectRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    ref_id: parsed.ref_id,
+                    selector: parsed.selector,
+                };
+                page_value_response(id, driver.page_inspect(req).await, &token, None)
+            }
+            TOOL_PAGE_LOGS => {
+                let parsed: McpPageLogsArgs = match serde_json::from_value(args) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            &format!("invalid page_logs arguments: {err}"),
+                        );
+                    }
+                };
+                let ep = match self
+                    .resolve_page_endpoint(
+                        &id,
+                        driver,
+                        parsed.session_id,
+                        parsed.cdp_socket,
+                        parsed.session_token,
+                        tracker,
+                    )
+                    .await
+                {
+                    Ok(ep) => ep,
+                    Err(resp) => return resp,
+                };
+                let token = ep.session_token.clone();
+                let req = PageLogsRequest {
+                    cdp_socket: ep.cdp_socket,
+                    session_token: ep.session_token,
+                    limit: parsed.limit,
+                    level: parsed.level,
+                    source: parsed.source,
+                    search: parsed.search,
+                    since_ms: parsed.since_ms,
+                    fold_consecutive: parsed.fold_consecutive,
+                };
+                page_value_response(id, driver.page_logs(req).await, &token, None)
+            }
+            other => jsonrpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                &format!("unknown MCP page tool: {other}"),
             ),
         }
     }
@@ -1114,7 +2042,473 @@ where
                 }
             }));
         }
+        if self.page_driver.is_some() {
+            tools.extend(page_tool_definitions());
+        }
         tools
+    }
+}
+
+fn page_tool_definitions() -> Vec<Value> {
+    let endpoint_props = |extra: serde_json::Map<String, Value>| -> Value {
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "session_id".to_owned(),
+            json!({ "type": "string", "minLength": 1, "description": "Session or lease ID previously opened on this MCP connection." }),
+        );
+        props.insert(
+            "cdp_socket".to_owned(),
+            json!({ "type": "string", "minLength": 1, "description": "Explicit private AF_UNIX CDP socket path (paired with session_token)." }),
+        );
+        props.insert(
+            "session_token".to_owned(),
+            json!({ "type": "string", "minLength": 1, "description": "Explicit ephemeral CDP session bearer token (never logged or returned)." }),
+        );
+        for (k, v) in extra {
+            props.insert(k, v);
+        }
+        Value::Object(props)
+    };
+
+    let map_from = |value: Value| -> serde_json::Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        }
+    };
+
+    vec![
+        json!({
+            "name": TOOL_PAGE_NAVIGATE,
+            "description": "Navigate the session page to an HTTP(S) URL (enforcing restricted-scheme and protected-domain checks) and wait for load and network-idle settle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "url": { "type": "string", "minLength": 1 },
+                    "timeout_ms": { "type": "integer", "minimum": 50 },
+                    "network_idle_ms": { "type": "integer", "minimum": 0 },
+                    "wait_until_load": { "type": "boolean" }
+                }))),
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_SNAPSHOT,
+            "description": "Capture a compact accessibility tree snapshot with deterministic e1..eN refs, Shadow DOM and iframe stitching, optional search, and line-level smart diffing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "outline": { "type": "boolean" },
+                    "interactive_only": { "type": "boolean" },
+                    "search": { "type": "string" },
+                    "context_lines": { "type": "integer", "minimum": 0 },
+                    "max_depth": { "type": "integer", "minimum": 1 },
+                    "diff_previous": { "type": "boolean" }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_MARKDOWN,
+            "description": "Extract clean GitHub-Flavored Markdown (tables, headings, fenced code, resolved links, EN/RU/KK Unicode) while stripping navigation chrome and never reading password values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "include_chrome": { "type": "boolean" },
+                    "main_content_only": { "type": "boolean" },
+                    "selector": { "type": "string", "minLength": 1 },
+                    "max_chars": { "type": "integer", "minimum": 1 }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_CLEAN_HTML,
+            "description": "Extract bloat-stripped semantic HTML with optional Shadow DOM piercing and zero password/secret values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "selector": { "type": "string", "minLength": 1 },
+                    "pierce_shadow_dom": { "type": "boolean" },
+                    "max_chars": { "type": "integer", "minimum": 1 }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_SCREENSHOT,
+            "description": "Capture a clean or CSP-safe accessibility-labeled screenshot with optional DPR/viewport override (restored automatically) and optional private 0600 file output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "full_page": { "type": "boolean" },
+                    "with_accessibility_labels": { "type": "boolean" },
+                    "max_labels": { "type": "integer", "minimum": 1 },
+                    "viewport": {
+                        "type": "object",
+                        "properties": {
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 },
+                            "dpr": { "type": "number", "exclusiveMinimum": 0 },
+                            "mobile": { "type": "boolean" }
+                        },
+                        "required": ["width", "height", "dpr"],
+                        "additionalProperties": false
+                    },
+                    "clip": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number", "exclusiveMinimum": 0 },
+                            "height": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "required": ["x", "y", "width", "height"],
+                        "additionalProperties": false
+                    },
+                    "output_path": { "type": "string", "minLength": 1 }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_CLICK,
+            "description": "Click an element identified by a cached snapshot ref_id (e.g. e3) or CSS selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "ref_id": { "type": "string", "minLength": 1 },
+                    "selector": { "type": "string", "minLength": 1 }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_FILL,
+            "description": "Fill a non-secret input identified by snapshot ref_id or CSS selector. Fails closed on password/OTP/secret inputs (use session_login for blind credentials) and never echoes the value.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "ref_id": { "type": "string", "minLength": 1 },
+                    "selector": { "type": "string", "minLength": 1 },
+                    "value": { "type": "string" }
+                }))),
+                "required": ["value"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_SELECT,
+            "description": "Select an <option> by value or visible label on a <select> element identified by snapshot ref_id or CSS selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "ref_id": { "type": "string", "minLength": 1 },
+                    "selector": { "type": "string", "minLength": 1 },
+                    "value": { "type": "string" }
+                }))),
+                "required": ["value"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_PRESS,
+            "description": "Dispatch a trusted keyboard key press or modifier chord (e.g. Enter, Tab, Control+a) on the active tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "key": { "type": "string", "minLength": 1 }
+                }))),
+                "required": ["key"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_INSPECT,
+            "description": "Inspect layout bounds, ancestor clipping, scroll overflow, computed styles, ARIA attributes, and safe form-control state (omitting password values).",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "ref_id": { "type": "string", "minLength": 1 },
+                    "selector": { "type": "string", "minLength": 1 }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": TOOL_PAGE_LOGS,
+            "description": "Query filtered, optionally consecutive-folded, secret-scrubbed console, uncaught pageerror, and failed network logs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": endpoint_props(map_from(json!({
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "level": {
+                        "oneOf": [
+                            { "type": "string", "enum": ["debug", "log", "info", "warn", "error"] },
+                            {
+                                "type": "array",
+                                "items": { "type": "string", "enum": ["debug", "log", "info", "warn", "error"] }
+                            }
+                        ]
+                    },
+                    "source": {
+                        "oneOf": [
+                            { "type": "string", "enum": ["console", "pageerror", "network"] },
+                            {
+                                "type": "array",
+                                "items": { "type": "string", "enum": ["console", "pageerror", "network"] }
+                            }
+                        ]
+                    },
+                    "search": { "type": "string" },
+                    "since_ms": { "type": "integer", "minimum": 0 },
+                    "fold_consecutive": { "type": "boolean" }
+                }))),
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn validate_ref_or_selector(
+    ref_id: &Option<String>,
+    selector: &Option<String>,
+) -> Result<(), &'static str> {
+    let has_ref = ref_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
+    match (has_ref, has_sel) {
+        (true, false) | (false, true) => Ok(()),
+        (true, true) => Err("specify either ref_id or selector, not both"),
+        (false, false) => Err("specify either ref_id or selector"),
+    }
+}
+
+fn scrub_secret_str(input: &str, token: Option<&str>, secret: Option<&str>) -> String {
+    let mut out = input.to_owned();
+    if let Some(tok) = token
+        && !tok.is_empty()
+    {
+        out = out.replace(tok, "[REDACTED_SESSION_TOKEN]");
+    }
+    if let Some(sec) = secret
+        && !sec.is_empty()
+    {
+        out = out.replace(sec, "[REDACTED]");
+    }
+    out
+}
+
+fn scrub_secret_value(value: &mut Value, token: Option<&str>, secret: Option<&str>) {
+    match value {
+        Value::String(s) => {
+            *s = scrub_secret_str(s, token, secret);
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_secret_value(item, token, secret);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_secret_value(val, token, secret);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn page_error_response(
+    id: Value,
+    err: PageDriverError,
+    token: Option<&str>,
+    secret: Option<&str>,
+) -> Value {
+    match err {
+        PageDriverError::Refused(refusal) => {
+            let code = refusal_code(&refusal);
+            let mut structured = json!({
+                "refusal_code": code,
+                "refusal": refusal,
+                "message": scrub_secret_str(&refusal.to_string(), token, secret)
+            });
+            scrub_secret_value(&mut structured, token, secret);
+            let text = serde_json::to_string(&structured).unwrap_or_else(|_| code.to_owned());
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [ToolTextContent { kind: "text", text }],
+                    "structuredContent": structured,
+                    "isError": true
+                }),
+            )
+        }
+        PageDriverError::PasswordFillRefused => {
+            let msg = PageDriverError::PasswordFillRefused.to_string();
+            let structured = json!({
+                "error_code": "password_fill_refused",
+                "error": msg
+            });
+            let text = serde_json::to_string(&structured).unwrap_or(msg);
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [ToolTextContent { kind: "text", text }],
+                    "structuredContent": structured,
+                    "isError": true
+                }),
+            )
+        }
+        PageDriverError::InvalidInput(msg) => {
+            let safe = scrub_secret_str(&msg, token, secret);
+            let structured = json!({
+                "error_code": "invalid_input",
+                "error": safe
+            });
+            let text = serde_json::to_string(&structured).unwrap_or(safe);
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [ToolTextContent { kind: "text", text }],
+                    "structuredContent": structured,
+                    "isError": true
+                }),
+            )
+        }
+        PageDriverError::TargetNotFound(msg) => {
+            let safe = scrub_secret_str(&msg, token, secret);
+            let structured = json!({
+                "error_code": "target_not_found",
+                "error": safe
+            });
+            let text = serde_json::to_string(&structured).unwrap_or(safe);
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [ToolTextContent { kind: "text", text }],
+                    "structuredContent": structured,
+                    "isError": true
+                }),
+            )
+        }
+        PageDriverError::Timeout {
+            operation,
+            timeout_ms,
+        } => {
+            let safe_op = scrub_secret_str(&operation, token, secret);
+            let msg = format!("page operation {safe_op} timed out after {timeout_ms}ms");
+            let structured = json!({
+                "error_code": "timeout",
+                "operation": safe_op,
+                "timeout_ms": timeout_ms,
+                "error": msg
+            });
+            let text = serde_json::to_string(&structured).unwrap_or(msg);
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [ToolTextContent { kind: "text", text }],
+                    "structuredContent": structured,
+                    "isError": true
+                }),
+            )
+        }
+        PageDriverError::Driver(msg) => {
+            let safe = scrub_secret_str(&msg, token, secret);
+            let structured = json!({
+                "error_code": "page_driver_error",
+                "error": safe
+            });
+            let text = serde_json::to_string(&structured).unwrap_or(safe);
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [ToolTextContent { kind: "text", text }],
+                    "structuredContent": structured,
+                    "isError": true
+                }),
+            )
+        }
+    }
+}
+
+fn page_value_response(
+    id: Value,
+    result: Result<Value, PageDriverError>,
+    token: &str,
+    secret: Option<&str>,
+) -> Value {
+    match result {
+        Ok(mut structured) => {
+            scrub_secret_value(&mut structured, Some(token), secret);
+            match serde_json::to_string(&structured) {
+                Ok(text) => jsonrpc_result(
+                    id,
+                    json!({
+                        "content": [ToolTextContent { kind: "text", text }],
+                        "structuredContent": structured,
+                        "isError": false
+                    }),
+                ),
+                Err(err) => jsonrpc_error(
+                    id,
+                    ERR_INTERNAL,
+                    &format!("failed to serialize page tool response: {err}"),
+                ),
+            }
+        }
+        Err(err) => page_error_response(id, err, Some(token), secret),
+    }
+}
+
+fn page_screenshot_response(
+    id: Value,
+    result: Result<PageScreenshotOutput, PageDriverError>,
+    token: &str,
+) -> Value {
+    match result {
+        Ok(output) => {
+            let mut structured = match serde_json::to_value(&output) {
+                Ok(val) => val,
+                Err(err) => {
+                    return jsonrpc_error(
+                        id,
+                        ERR_INTERNAL,
+                        &format!("failed to encode page_screenshot response: {err}"),
+                    );
+                }
+            };
+            scrub_secret_value(&mut structured, Some(token), None);
+            let content = if let Some(base64_data) = output.base64 {
+                let mut summary = structured.clone();
+                if let Value::Object(ref mut map) = summary {
+                    map.remove("base64");
+                }
+                let text = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_owned());
+                json!([
+                    ToolImageContent {
+                        kind: "image",
+                        data: base64_data,
+                        mime_type: output.mime_type,
+                    },
+                    ToolTextContent { kind: "text", text },
+                ])
+            } else {
+                let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
+                json!([ToolTextContent { kind: "text", text }])
+            };
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": content,
+                    "structuredContent": structured,
+                    "isError": false
+                }),
+            )
+        }
+        Err(err) => page_error_response(id, err, Some(token), None),
     }
 }
 
@@ -2192,5 +3586,407 @@ mod tests {
             login_tool["inputSchema"]["properties"]["allowed_auth_origins"]["maxItems"],
             4
         );
+    }
+
+    #[derive(Default)]
+    struct MockPageDriverState {
+        calls: Vec<String>,
+        disconnected: Vec<PageEndpoint>,
+        fail_password_fill: bool,
+        leak_token_in_error: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockPageDriver {
+        state: Arc<Mutex<MockPageDriverState>>,
+    }
+
+    impl PageDriver for MockPageDriver {
+        fn page_navigate<'a>(
+            &'a self,
+            request: PageNavigateRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                let mut st = self.state.lock().expect("lock");
+                st.calls.push(format!("navigate:{}", request.url));
+                if st.leak_token_in_error {
+                    return Err(PageDriverError::Driver(format!(
+                        "simulated failure with token {}",
+                        request.session_token
+                    )));
+                }
+                if request.url.starts_with("chrome://") {
+                    return Err(PageDriverError::Refused(Refusal::ProtectedDomain));
+                }
+                Ok(json!({
+                    "loaded": true,
+                    "url": request.url,
+                    "ready_state": "complete",
+                    "elapsed_ms": 12,
+                    "pending_requests": 0
+                }))
+            })
+        }
+
+        fn page_snapshot<'a>(
+            &'a self,
+            request: PageSnapshotRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push(format!("snapshot:diff={}", request.diff_previous));
+                Ok(json!({
+                    "text": "- button \"Save\" [ref=e1]",
+                    "full_text": "- button \"Save\" [ref=e1]",
+                    "refs": {},
+                    "ref_count": 1,
+                    "approx_tokens": 7,
+                    "frame_count": 1,
+                    "shadow_element_count": 0
+                }))
+            })
+        }
+
+        fn page_markdown<'a>(
+            &'a self,
+            _request: PageMarkdownRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push("markdown".to_owned());
+                Ok(json!({
+                    "markdown": "# Heading",
+                    "title": "Demo",
+                    "url": "https://app.example/",
+                    "char_count": 9,
+                    "approx_tokens": 3,
+                    "word_count": 2,
+                    "stats": { "headings": 1, "tables": 0, "code_blocks": 0, "links": 0, "list_items": 0, "shadow_roots_pierced": 0 }
+                }))
+            })
+        }
+
+        fn page_clean_html<'a>(
+            &'a self,
+            _request: PageCleanHtmlRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push("clean_html".to_owned());
+                Ok(json!({
+                    "html": "<main><h1>Heading</h1></main>",
+                    "title": "Demo",
+                    "url": "https://app.example/",
+                    "char_count": 29,
+                    "approx_tokens": 8
+                }))
+            })
+        }
+
+        fn page_screenshot<'a>(
+            &'a self,
+            request: PageScreenshotRequest,
+        ) -> crate::PageDriverFuture<'a, Result<PageScreenshotOutput, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push("screenshot".to_owned());
+                let format = request.format.unwrap_or(PageScreenshotFormat::Png);
+                Ok(PageScreenshotOutput {
+                    format,
+                    mime_type: format.mime_type().to_owned(),
+                    width: 640,
+                    height: 480,
+                    dpr: request.viewport.map_or(1.0, |v| v.dpr),
+                    byte_len: 12,
+                    base64: request
+                        .output_path
+                        .is_none()
+                        .then(|| "iVBORw0KGgo=".to_owned()),
+                    output_path: request.output_path,
+                    badge_count: usize::from(request.with_accessibility_labels),
+                    clipped_skipped: 0,
+                    clipped_badge_count: 0,
+                    labels: Vec::new(),
+                    snapshot: None,
+                })
+            })
+        }
+
+        fn page_click<'a>(
+            &'a self,
+            request: PageClickRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push(format!("click:{:?}/{:?}", request.ref_id, request.selector));
+                Ok(json!({ "x": 10.0, "y": 20.0, "tag_name": "button" }))
+            })
+        }
+
+        fn page_fill<'a>(
+            &'a self,
+            request: PageFillRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                let mut st = self.state.lock().expect("lock");
+                st.calls.push("fill".to_owned());
+                if st.fail_password_fill {
+                    return Err(PageDriverError::PasswordFillRefused);
+                }
+                if st.leak_token_in_error {
+                    return Err(PageDriverError::Driver(format!(
+                        "bad fill {} with {}",
+                        request.value, request.session_token
+                    )));
+                }
+                Ok(json!({ "tag_name": "input", "char_count": request.value.chars().count() }))
+            })
+        }
+
+        fn page_select<'a>(
+            &'a self,
+            request: PageSelectRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push(format!("select:{}", request.value));
+                Ok(json!({ "selected_value": request.value, "selected_label": request.value }))
+            })
+        }
+
+        fn page_press<'a>(
+            &'a self,
+            request: PagePressRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push(format!("press:{}", request.key));
+                Ok(json!({ "ok": true, "key": request.key }))
+            })
+        }
+
+        fn page_inspect<'a>(
+            &'a self,
+            _request: PageInspectRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push("inspect".to_owned());
+                Ok(json!({ "tag_name": "button", "viewport_visible": true }))
+            })
+        }
+
+        fn page_logs<'a>(
+            &'a self,
+            _request: PageLogsRequest,
+        ) -> crate::PageDriverFuture<'a, Result<Value, PageDriverError>> {
+            Box::pin(async move {
+                self.state
+                    .lock()
+                    .expect("lock")
+                    .calls
+                    .push("logs".to_owned());
+                Ok(json!({ "entries": [], "count": 0 }))
+            })
+        }
+
+        fn page_disconnect<'a>(
+            &'a self,
+            endpoint: PageEndpoint,
+        ) -> crate::PageDriverFuture<'a, Result<(), PageDriverError>> {
+            Box::pin(async move {
+                self.state.lock().expect("lock").disconnected.push(endpoint);
+                Ok(())
+            })
+        }
+
+        fn resolve_session_endpoint<'a>(
+            &'a self,
+            session_id: &'a str,
+            _recovery_digest: &'a str,
+        ) -> crate::PageDriverFuture<'a, Result<PageEndpoint, PageDriverError>> {
+            let sid = session_id.to_owned();
+            Box::pin(async move {
+                Ok(PageEndpoint {
+                    cdp_socket: format!("/tmp/mock-{sid}.sock"),
+                    session_token: format!("test-mock-{sid}-aaaaaaaaaaaa"),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_page_tools_are_opt_in_and_fail_closed_without_driver() {
+        let server = McpServer::new(MockClient);
+        let refused = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"page_navigate","arguments":{"cdp_socket":"/tmp/cdp.sock","session_token":"test-disabled-aaaaaaaaaaaaaaaa","url":"https://example.org"}}}"#,
+            )
+            .await
+            .expect("refusal response");
+        assert_eq!(refused["result"]["isError"], true);
+        assert_eq!(
+            refused["result"]["structuredContent"]["refusal"]["reason"],
+            "mcp_page_driver_disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_with_page_driver_advertises_all_11_tools_resolves_session_id_redacts_secrets_and_disconnects()
+     {
+        let client = RecordingClient::default();
+        let driver = Arc::new(MockPageDriver::default());
+        let caller = TaskIdentity {
+            caller_device: "hub".to_owned(),
+            agent_id: "mcp-agent".to_owned(),
+            task_id: "mcp-task".to_owned(),
+            scoped_ci_task: false,
+        };
+        let server = McpServer::new(client.clone())
+            .with_enforced_caller(caller)
+            .with_allow_owner_tabs(true)
+            .with_page_driver(driver.clone());
+
+        let tools = server
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .expect("tools/list");
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected in [
+            TOOL_PAGE_NAVIGATE,
+            TOOL_PAGE_SNAPSHOT,
+            TOOL_PAGE_MARKDOWN,
+            TOOL_PAGE_CLEAN_HTML,
+            TOOL_PAGE_SCREENSHOT,
+            TOOL_PAGE_CLICK,
+            TOOL_PAGE_FILL,
+            TOOL_PAGE_SELECT,
+            TOOL_PAGE_PRESS,
+            TOOL_PAGE_INSPECT,
+            TOOL_PAGE_LOGS,
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+
+        // Full serve_io flow: open sess-1 (explicit close), open sess-2 (auto-cleanup on EOF),
+        // call page_* with session_id (no token ever in responses!) and explicit endpoint.
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"p1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"page_navigate","arguments":{"session_id":"sess-1","url":"https://app.example/"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"page_snapshot","arguments":{"session_id":"sess-1","diff_previous":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"page_markdown","arguments":{"session_id":"sess-1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"page_clean_html","arguments":{"session_id":"sess-1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"page_screenshot","arguments":{"session_id":"sess-1","with_accessibility_labels":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"page_click","arguments":{"session_id":"sess-1","ref_id":"e1"}}}"#,
+            r##"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"page_fill","arguments":{"session_id":"sess-1","selector":"#name","value":"hello-secret-input"}}}"##,
+            r##"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"page_select","arguments":{"session_id":"sess-1","selector":"#sel","value":"opt1"}}}"##,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"page_press","arguments":{"session_id":"sess-1","key":"Enter"}}}"#,
+            r##"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"page_inspect","arguments":{"session_id":"sess-1","selector":"#name"}}}"##,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"page_logs","arguments":{"session_id":"sess-1","level":"error","source":["console","network"],"fold_consecutive":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"session_close","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_id":"sess-1","recovery_digest":"0000000000000000000000000000000000000000000000000000000000000001"}}}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"session_label":"p2"}}}"#,
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"page_navigate","arguments":{"session_id":"sess-2","url":"https://app.example/2"}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut output = Vec::new();
+        server
+            .serve_io(requests.as_bytes(), &mut output)
+            .await
+            .expect("serve_io succeeds");
+
+        let raw_out = String::from_utf8(output).expect("utf-8");
+        assert!(
+            !raw_out.contains("test-mock-"),
+            "session token must never appear in MCP output"
+        );
+        assert!(
+            !raw_out.contains("hello-secret-input"),
+            "page_fill value must never appear in MCP output"
+        );
+
+        let lines: Vec<Value> = raw_out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 15);
+        for line in &lines {
+            assert_eq!(line["result"]["isError"], false, "unexpected error: {line}");
+        }
+        // Screenshot without output_path emits an MCP image content block alongside text metadata.
+        assert_eq!(lines[5]["result"]["content"][0]["type"], "image");
+        assert_eq!(lines[5]["result"]["content"][0]["mimeType"], "image/png");
+
+        {
+            let st = driver.state.lock().expect("lock");
+            assert_eq!(st.disconnected.len(), 2);
+            assert_eq!(st.disconnected[0].cdp_socket, "/tmp/mock-sess-1.sock");
+            assert_eq!(st.disconnected[1].cdp_socket, "/tmp/mock-sess-2.sock");
+        }
+
+        // Verify password refusal & secret/token redaction on error responses.
+        {
+            let mut st = driver.state.lock().expect("lock");
+            st.fail_password_fill = true;
+        }
+        let pw_resp = server
+            .handle_json_line(
+                r##"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"page_fill","arguments":{"cdp_socket":"/tmp/cdp.sock","session_token":"test-pw-aaaaaaaaaaaaaaaaaaaa","selector":"#pw","value":"fake-pw-999"}}}"##,
+            )
+            .await
+            .expect("pw resp");
+        assert_eq!(pw_resp["result"]["isError"], true);
+        assert_eq!(
+            pw_resp["result"]["structuredContent"]["error_code"],
+            "password_fill_refused"
+        );
+        let pw_text = pw_resp.to_string();
+        assert!(!pw_text.contains("fake-pw-999"));
+        assert!(!pw_text.contains("test-pw-aaaaaaaaaaaaaaaaaaaa"));
+
+        {
+            let mut st = driver.state.lock().expect("lock");
+            st.fail_password_fill = false;
+            st.leak_token_in_error = true;
+        }
+        let leak_resp = server
+            .handle_json_line(
+                r##"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"page_fill","arguments":{"cdp_socket":"/tmp/cdp.sock","session_token":"test-leak-aaaaaaaaaaaaaaaaaa","selector":"#u","value":"test-non-echo-value"}}}"##,
+            )
+            .await
+            .expect("leak resp");
+        let leak_text = leak_resp.to_string();
+        assert!(!leak_text.contains("test-leak-aaaaaaaaaaaaaaaaaa"));
+        assert!(!leak_text.contains("test-non-echo-value"));
     }
 }

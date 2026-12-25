@@ -42,7 +42,7 @@ test-one package test_name *args:
 e2e:
     cargo build --locked --bin oxi-browser-use
     bun run build
-    OXI_E2E=1 xvfb-run -a -s "-screen 0 1600x1200x24" bun test packages/executor/src/e2e_integrated.test.ts
+    OXI_E2E=1 xvfb-run -a -s "-screen 0 1600x1200x24" bun test packages/executor/src/e2e_integrated.test.ts packages/executor/src/e2e_page_parity.test.ts
 
 # Build release CLI/host binary and MV3 extension bundle
 build:

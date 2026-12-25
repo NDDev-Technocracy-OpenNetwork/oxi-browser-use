@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod mcp;
+pub mod page_driver;
 pub mod router;
 pub mod telemetry_adapter;
 
@@ -31,6 +32,7 @@ use thiserror::Error;
 use tokio::io::BufReader;
 use tokio::sync::Semaphore;
 
+pub use page_driver::{PageDriver, PageDriverError, PageDriverFuture, PageEndpoint};
 pub use telemetry_adapter::{
     BoundedTelemetrySink, OTLP_JSON_CONTENT_TYPE, OTLP_PROTOBUF_CONTENT_TYPE, OtlpMetadataRecord,
     OtlpResourceMetadata, sanitize_bounded_label,
