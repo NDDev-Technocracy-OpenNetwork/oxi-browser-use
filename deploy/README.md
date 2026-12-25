@@ -20,7 +20,7 @@ third-party registry publishing until verified fleet rollout completes:
 
 - `policies/linux/oxi-browser-use.json.example` — Linux Chromium/Chrome managed policy template
   configuring `ExtensionSettings` (`force_installed` + HTTPS GitHub Releases `update.xml`) and
-  `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble.policy` matching
+  `3rdparty.extensions.ncglmljpkcjkpdcbhnhdajcbagigoble` matching
   `packages/extension/managed_schema.json`.
 - `policies/macos/chrome-enterprise-core.md` — Official macOS Chrome Enterprise Core
   (`/Library/Google/Chrome/CloudManagementEnrollmentToken`) enrollment guide (works across Chrome

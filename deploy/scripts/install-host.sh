@@ -30,6 +30,7 @@ POLICY_ENABLED="true"
 TELEMETRY_MODE="standard"
 ENTERPRISE_CONSENT="true"
 CONSENT_REVISION="1"
+ALLOW_TASK_SCOPED_OWNER_TABS=""
 STATE_DIR=""
 
 CHANNELS=()
@@ -62,6 +63,8 @@ usage() {
     "  --enterprise-consent <true|false> Managed enterpriseConsent flag (default: true)" \
     "  --consent-revision <int>          Managed consentRevision >= 1 (default: 1)" \
     "  --protected-domain <domain>       Add protected domain to managed policy (repeatable)" \
+    "  --allow-task-scoped-owner-tabs <true|false>" \
+    "                                    Optional allowTaskScopedOwnerTabs policy flag (omitted by default)" \
     "  --state-dir <dir>                 Directory for 1-command rollback backups" \
     "  -h, --help                        Show this help"
 }
@@ -318,6 +321,7 @@ render_linux_policy_json() {
   local ext_id="$1"
   local update_url="$2"
   local domains_json=""
+  local owner_tabs_entry=""
   local i
   if [[ "${#PROTECTED_DOMAINS[@]}" -eq 0 ]]; then
     domains_json="[]"
@@ -325,16 +329,20 @@ render_linux_policy_json() {
     domains_json=$'[\n'
     for ((i = 0; i < ${#PROTECTED_DOMAINS[@]}; i++)); do
       if ((i + 1 < ${#PROTECTED_DOMAINS[@]})); then
-        domains_json="${domains_json}            \"${PROTECTED_DOMAINS[$i]}\","$'\n'
+        domains_json="${domains_json}          \"${PROTECTED_DOMAINS[$i]}\","$'\n'
       else
-        domains_json="${domains_json}            \"${PROTECTED_DOMAINS[$i]}\""$'\n'
+        domains_json="${domains_json}          \"${PROTECTED_DOMAINS[$i]}\""$'\n'
       fi
     done
-    domains_json="${domains_json}          ]"
+    domains_json="${domains_json}        ]"
   fi
 
-  printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "%s"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "policy": {\n          "enabled": %s,\n          "telemetryMode": "%s",\n          "enterpriseConsent": %s,\n          "consentRevision": %s,\n          "protectedDomains": %s\n        }\n      }\n    }\n  }\n}\n' \
-    "$ext_id" "$update_url" "$ext_id" "$POLICY_ENABLED" "$TELEMETRY_MODE" "$ENTERPRISE_CONSENT" "$CONSENT_REVISION" "$domains_json"
+  if [[ -n "$ALLOW_TASK_SCOPED_OWNER_TABS" ]]; then
+    owner_tabs_entry=$',\n'"        \"allowTaskScopedOwnerTabs\": ${ALLOW_TASK_SCOPED_OWNER_TABS}"
+  fi
+
+  printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "%s"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "enabled": %s,\n        "telemetryMode": "%s",\n        "enterpriseConsent": %s,\n        "consentRevision": %s,\n        "protectedDomains": %s%s\n      }\n    }\n  }\n}\n' \
+    "$ext_id" "$update_url" "$ext_id" "$POLICY_ENABLED" "$TELEMETRY_MODE" "$ENTERPRISE_CONSENT" "$CONSENT_REVISION" "$domains_json" "$owner_tabs_entry"
 }
 
 install_binary() {
@@ -457,6 +465,12 @@ while [[ $# -gt 0 ]]; do
       require_value "$@"
       validate_domain "$2"
       PROTECTED_DOMAINS+=("$2")
+      shift 2
+      ;;
+    --allow-task-scoped-owner-tabs)
+      require_value "$@"
+      validate_bool "--allow-task-scoped-owner-tabs" "$2"
+      ALLOW_TASK_SCOPED_OWNER_TABS="$2"
       shift 2
       ;;
     --state-dir)

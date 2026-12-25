@@ -17,6 +17,9 @@
 # 7. Invalid inputs (bad extension ID, non-HTTPS update URL, unsupported channel) fail closed.
 # 8. Rollback ownership guard leaves pre-existing oxi-browser-use files untouched when
 #    neither .bak nor .absent markers exist in --state-dir.
+# 9. Optional --allow-task-scoped-owner-tabs <true|false> emits schema-valid
+#    allowTaskScopedOwnerTabs only when explicitly passed, and Linux managed JSON
+#    rejects erroneous "policy" wrapper nesting.
 
 set -euo pipefail
 
@@ -86,8 +89,9 @@ assert_files_identical() {
 validate_policy_json() {
   local policy_path="$1"
   local expected_id="${2:-}"
+  local expected_owner_tabs="${3:-}"
   python3 -c 'import json, re, sys
-schema_path, policy_path, expected_id = sys.argv[1], sys.argv[2], sys.argv[3]
+schema_path, policy_path, expected_id, expected_owner_tabs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(schema_path, "r", encoding="utf-8") as fh:
     schema = json.load(fh)
 with open(policy_path, "r", encoding="utf-8") as fh:
@@ -111,12 +115,20 @@ for ext_id, ext_cfg in doc["ExtensionSettings"].items():
     assert "@" not in update_url, "update_url must not embed credentials"
     assert ext_id in extensions, f"{ext_id} missing from 3rdparty.extensions"
 
-for ext_id, wrapper in extensions.items():
-    assert isinstance(wrapper, dict) and set(wrapper.keys()) == {"policy"}, "extension wrapper must contain only policy"
-    pol = wrapper["policy"]
-    assert isinstance(pol, dict), "policy must be object"
+for ext_id, pol in extensions.items():
+    if expected_id:
+        assert ext_id == expected_id, f"unexpected 3rdparty extension id {ext_id}"
+    assert isinstance(pol, dict), "3rdparty.extensions.<id> must be an object"
+    assert "policy" not in pol, "3rdparty.extensions.<id> must not wrap keys in a policy object"
+    assert len(pol) > 0, "3rdparty.extensions.<id> must not be empty"
     unknown = set(pol.keys()) - set(schema_props.keys())
     assert not unknown, f"unknown policy keys not in managed_schema.json: {sorted(unknown)}"
+    if expected_owner_tabs == "absent":
+        assert "allowTaskScopedOwnerTabs" not in pol, "allowTaskScopedOwnerTabs must be omitted by default"
+    elif expected_owner_tabs == "true":
+        assert pol.get("allowTaskScopedOwnerTabs") is True, "expected allowTaskScopedOwnerTabs=true"
+    elif expected_owner_tabs == "false":
+        assert pol.get("allowTaskScopedOwnerTabs") is False, "expected allowTaskScopedOwnerTabs=false"
     for key, val in pol.items():
         spec = schema_props[key]
         t = spec["type"]
@@ -137,7 +149,7 @@ for ext_id, wrapper in extensions.items():
             item_type = spec["items"]["type"]
             if item_type == "string":
                 assert all(isinstance(x, str) and len(x) > 0 for x in val), f"{key} items must be non-empty strings"
-' "$MANAGED_SCHEMA" "$policy_path" "$expected_id"
+' "$MANAGED_SCHEMA" "$policy_path" "$expected_id" "$expected_owner_tabs"
 }
 
 validate_native_manifest_json() {
@@ -176,7 +188,7 @@ assert re.fullmatch(r"[a-p]{32}", expected_id), f"invalid extension id {expected
 }
 
 printf '1. Validating static templates against managed_schema.json and official extension ID...\n'
-validate_policy_json "$LINUX_POLICY_TEMPLATE" "$OFFICIAL_EXT_ID"
+validate_policy_json "$LINUX_POLICY_TEMPLATE" "$OFFICIAL_EXT_ID" "absent"
 validate_native_manifest_json "$NATIVE_HOST_TEMPLATE" "$OFFICIAL_EXT_ID"
 
 printf '2. Testing Linux --dry-run non-mutation and restrictive 0700 policy dir fixture...\n'
@@ -272,7 +284,7 @@ for pbase in \
   assert_mode "${pbase}/policies" "755"
   assert_mode "${pbase}/policies/managed" "755"
   assert_mode "${pbase}/policies/managed/oxi-browser-use.json" "644"
-  validate_policy_json "${pbase}/policies/managed/oxi-browser-use.json" "$OFFICIAL_EXT_ID"
+  validate_policy_json "${pbase}/policies/managed/oxi-browser-use.json" "$OFFICIAL_EXT_ID" "absent"
 done
 
 assert_mode "${LINUX_ROOT}/usr/local/bin/oxi-browser-use" "755"
@@ -427,6 +439,9 @@ fi
 if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --telemetry-mode verbose >/dev/null 2>&1; then
   fail "accepted invalid telemetry mode"
 fi
+if "$INSTALL_SCRIPT" --dry-run --root "$LINUX_ROOT" --allow-task-scoped-owner-tabs maybe >/dev/null 2>&1; then
+  fail "accepted invalid allow-task-scoped-owner-tabs value"
+fi
 
 printf '8. Testing rollback ownership guard preserves pre-existing files without rollback markers...\n'
 UNTRACKED_ROOT="${WORK_DIR}/untracked-rollback-root"
@@ -488,5 +503,41 @@ fi
 assert_files_identical "${EXPECTED_DIR}/manifest.json" "$UNTRACKED_MANIFEST"
 assert_files_identical "${EXPECTED_DIR}/policy.json" "$UNTRACKED_POLICY"
 assert_files_identical "${EXPECTED_DIR}/admission.json" "$UNTRACKED_ADMISSION"
+
+printf '9. Testing --allow-task-scoped-owner-tabs and rejecting wrapped policy JSON...\n'
+OWNER_TABS_ROOT="${WORK_DIR}/owner-tabs-root"
+OWNER_TABS_HOME="${OWNER_TABS_ROOT}/home/tester"
+OWNER_TABS_POLICY="${OWNER_TABS_ROOT}/etc/opt/chrome/policies/managed/oxi-browser-use.json"
+
+"$INSTALL_SCRIPT" \
+  --root "$OWNER_TABS_ROOT" \
+  --home "$OWNER_TABS_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --install-policy \
+  --protected-domain bank.example \
+  --protected-domain idp.example \
+  --allow-task-scoped-owner-tabs true >/dev/null
+
+validate_policy_json "$OWNER_TABS_POLICY" "$OFFICIAL_EXT_ID" "true"
+
+"$INSTALL_SCRIPT" \
+  --root "$OWNER_TABS_ROOT" \
+  --home "$OWNER_TABS_HOME" \
+  --platform linux \
+  --scope user \
+  --channel chrome-beta \
+  --install-policy \
+  --allow-task-scoped-owner-tabs false >/dev/null
+
+validate_policy_json "$OWNER_TABS_POLICY" "$OFFICIAL_EXT_ID" "false"
+
+WRAPPED_POLICY="${WORK_DIR}/wrapped-policy.json"
+printf '{\n  "ExtensionSettings": {\n    "%s": {\n      "installation_mode": "force_installed",\n      "update_url": "https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/releases/latest/download/update.xml"\n    }\n  },\n  "3rdparty": {\n    "extensions": {\n      "%s": {\n        "policy": {\n          "enabled": true,\n          "telemetryMode": "standard",\n          "enterpriseConsent": true,\n          "consentRevision": 1,\n          "protectedDomains": []\n        }\n      }\n    }\n  }\n}\n' "$OFFICIAL_EXT_ID" "$OFFICIAL_EXT_ID" > "$WRAPPED_POLICY"
+
+if validate_policy_json "$WRAPPED_POLICY" "$OFFICIAL_EXT_ID" >/dev/null 2>&1; then
+  fail "accepted Linux managed policy wrapped in an erroneous policy object"
+fi
 
 printf 'DEPLOY_FIXTURES_OK\n'
