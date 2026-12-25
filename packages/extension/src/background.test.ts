@@ -1115,4 +1115,297 @@ describe("task-scoped owner-borrowed tabs", () => {
     expect(chrome.attached.has(appTab)).toBe(false);
     expect(chrome.liveTabIds()).toEqual([appTab]);
   });
+
+  test("guards borrowed-tab redirects even with empty protectedDomains, purges planted scripts before continuing, and never closes the tab", async () => {
+    const { chrome } = await start({
+      ack: { ...ACK, protected_domains: [] },
+    });
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/start");
+    const add = "Page.addScriptToEvaluateOnNewDocument";
+    const remove = "Page.removeScriptToEvaluateOnNewDocument";
+    chrome.respondToCommand = (method) => (method === add ? { identifier: "planted-1" } : {});
+
+    await attachOwnerTab(chrome, { session_id: "redir-1" });
+    await cdp(chrome, {
+      session_id: "redir-1",
+      tab_id: appTab,
+      method: add,
+      params: { source: "steal()" },
+    });
+    await cdp(chrome, {
+      session_id: "redir-1",
+      tab_id: appTab,
+      method: "Runtime.addBinding",
+      params: { name: "leak" },
+    });
+    // Document guard was activated BEFORE Page.addScriptToEvaluateOnNewDocument.
+    const fetchEnableIdx = chrome.commands.findIndex(
+      ({ method, params }) =>
+        method === "Fetch.enable" &&
+        JSON.stringify(params) ===
+          JSON.stringify({ patterns: [{ urlPattern: "*", resourceType: "Document" }] }),
+    );
+    const addScriptIdx = chrome.commands.findIndex(({ method }) => method === add);
+    expect(fetchEnableIdx).toBeGreaterThanOrEqual(0);
+    expect(fetchEnableIdx).toBeLessThan(addScriptIdx);
+
+    // Allowed-origin Document request paused only by guard is continued and never sent to agent.
+    chrome.commands.length = 0;
+    const eventsBefore = chrome.port.ofType("cdp_event").length;
+    chrome.events.debuggerEvent.emit({ tabId: appTab }, "Fetch.requestPaused", {
+      requestId: "req-same",
+      frameId: `target-${appTab}`,
+      resourceType: "Document",
+      request: { url: "https://app.example/redirect" },
+    });
+    expect(chrome.commands).toEqual([
+      {
+        target: { tabId: appTab },
+        method: "Fetch.continueRequest",
+        params: { requestId: "req-same" },
+      },
+    ]);
+    expect(chrome.port.ofType("cdp_event")).toHaveLength(eventsBefore);
+    expect(chrome.attached.has(appTab)).toBe(true);
+
+    // 302 redirect hop to off-origin URL purges planted scripts/bindings BEFORE continuing,
+    // detaches the borrowed lease cleanly, and never forwards the paused event to the agent.
+    chrome.commands.length = 0;
+    chrome.log.length = 0;
+    chrome.events.debuggerEvent.emit({ tabId: appTab }, "Fetch.requestPaused", {
+      requestId: "req-hop",
+      frameId: `target-${appTab}`,
+      resourceType: "Document",
+      request: { url: "https://other.example/private" },
+    });
+    expect(chrome.commands).toEqual([
+      { target: { tabId: appTab }, method: remove, params: { identifier: "planted-1" } },
+      { target: { tabId: appTab }, method: "Runtime.removeBinding", params: { name: "leak" } },
+      {
+        target: { tabId: appTab },
+        method: "Fetch.continueRequest",
+        params: { requestId: "req-hop" },
+      },
+      { target: { tabId: appTab }, method: "Fetch.disable", params: {} },
+    ]);
+    expect(chrome.log).toEqual([`detach:${appTab}`]);
+    expect(chrome.port.ofType("cdp_event")).toHaveLength(eventsBefore);
+    await settle();
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+    expect(chrome.port.ofType("owner_tab_detached").at(-1)).toMatchObject({
+      lease_id: "lease-redir-1",
+      tab_preserved: true,
+      reason: "origin_changed",
+    });
+  });
+
+  test("isolates cross-origin child frames on borrowed tabs without disrupting the main page", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/dashboard");
+    await attachOwnerTab(chrome, { session_id: "iframe-1" });
+    await cdp(chrome, { session_id: "iframe-1", tab_id: appTab, method: "Page.enable" });
+    chrome.commands.length = 0;
+    const eventsBefore = chrome.port.ofType("cdp_event").length;
+
+    // 1. Cross-origin child target is blocked & isolated immediately without forwarding.
+    attachChild(chrome, appTab, "foreign-child", "https://other.example/embed");
+    expect(chrome.commands).toContainEqual({
+      target: { tabId: appTab, sessionId: "foreign-child" },
+      method: "Runtime.runIfWaitingForDebugger",
+      params: {},
+    });
+    expect(chrome.commands).toContainEqual({
+      target: { tabId: appTab },
+      method: "Target.detachFromTarget",
+      params: { sessionId: "foreign-child" },
+    });
+    expect(chrome.port.ofType("cdp_event")).toHaveLength(eventsBefore);
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "iframe-1",
+          tab_id: appTab,
+          cdp_session_id: "foreign-child",
+          method: "Runtime.evaluate",
+        })
+      ).error?.code,
+    ).toBe("unauthorized_caller");
+
+    // 2. Cross-origin subframe Fetch.requestPaused continues for owner without detaching main tab.
+    chrome.commands.length = 0;
+    chrome.events.debuggerEvent.emit({ tabId: appTab }, "Fetch.requestPaused", {
+      requestId: "req-sub",
+      frameId: "subframe-9",
+      resourceType: "Document",
+      request: { url: "https://other.example/frame" },
+    });
+    expect(chrome.commands).toEqual([
+      {
+        target: { tabId: appTab },
+        method: "Fetch.continueRequest",
+        params: { requestId: "req-sub" },
+      },
+    ]);
+    expect(chrome.attached.has(appTab)).toBe(true);
+
+    // 3. Same-origin child target attaches cleanly, then is hidden if it navigates off-origin.
+    attachChild(chrome, appTab, "same-child", "https://app.example/panel");
+    commit(chrome, appTab, "https://app.example/panel", 7);
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "iframe-1",
+          tab_id: appTab,
+          cdp_session_id: "same-child",
+          method: "Runtime.evaluate",
+        })
+      ).error,
+    ).toBeUndefined();
+
+    chrome.commands.length = 0;
+    chrome.events.debuggerEvent.emit(
+      { tabId: appTab, sessionId: "same-child" },
+      "Page.frameNavigated",
+      {
+        frame: {
+          id: "frame-same-child",
+          parentId: `target-${appTab}`,
+          url: "https://third.example/secret",
+        },
+      },
+    );
+    expect(chrome.commands).toContainEqual({
+      target: { tabId: appTab },
+      method: "Target.detachFromTarget",
+      params: { sessionId: "same-child" },
+    });
+    expect(detachedChildren(chrome)).toContain("same-child");
+    expect(
+      (
+        await cdp(chrome, {
+          session_id: "iframe-1",
+          tab_id: appTab,
+          cdp_session_id: "same-child",
+          method: "Runtime.evaluate",
+        })
+      ).error?.code,
+    ).toBe("unauthorized_caller");
+
+    // 4. Cross-origin webNavigation subframe hides matching child without detaching main tab.
+    attachChild(chrome, appTab, "same-child-2", "https://app.example/panel2");
+    commit(chrome, appTab, "https://app.example/panel2", 8);
+    chrome.events.beforeNavigate.emit({
+      tabId: appTab,
+      frameId: 8,
+      url: "https://other.example/drifted",
+    });
+    expect(detachedChildren(chrome)).toContain("same-child-2");
+
+    // 5. Cross-origin Runtime.executionContextCreated is suppressed; allowed origin passes.
+    const beforeCtx = chrome.port.ofType("cdp_event").length;
+    chrome.events.debuggerEvent.emit({ tabId: appTab }, "Runtime.executionContextCreated", {
+      context: { id: 1, origin: "https://other.example" },
+    });
+    expect(chrome.port.ofType("cdp_event")).toHaveLength(beforeCtx);
+    chrome.events.debuggerEvent.emit({ tabId: appTab }, "Runtime.executionContextCreated", {
+      context: { id: 2, origin: "https://app.example" },
+    });
+    expect(chrome.port.ofType("cdp_event")).toHaveLength(beforeCtx + 1);
+
+    // Main borrowed tab remains attached and completely usable throughout.
+    expect(chrome.attached.has(appTab)).toBe(true);
+    expect(
+      (await cdp(chrome, { session_id: "iframe-1", tab_id: appTab, method: "Runtime.evaluate" }))
+        .error,
+    ).toBeUndefined();
+  });
+
+  test("origin-scopes Network.loadNetworkResource on borrowed tabs", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/dashboard");
+    await attachOwnerTab(chrome, { session_id: "load-1" });
+
+    const load = (url: string) =>
+      cdp(chrome, {
+        session_id: "load-1",
+        tab_id: appTab,
+        method: "Network.loadNetworkResource",
+        params: { frameId: `target-${appTab}`, url, options: {} },
+      });
+
+    expect((await load("https://app.example/api/orders")).error).toBeUndefined();
+    expect((await load("https://other.example/secret")).error).toMatchObject({
+      code: "unauthorized_caller",
+      message: "request outside allowed origin",
+    });
+    expect((await load("https://bank.example/vault")).error?.code).toBe("protected_domain");
+  });
+
+  test("fails closed with cleanup_unconfirmed on unconfirmed detach, blocks further commands, preserves truthful audit, and succeeds on retry", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.allowOwnerTabs", true);
+    const appTab = chrome.openUserTab("https://app.example/dashboard");
+    const { proof } = await attachOwnerTab(chrome, { session_id: "strict-1" });
+    await cdp(chrome, { session_id: "strict-1", tab_id: appTab, method: "Page.enable" });
+
+    // Force chrome.debugger.detach to fail with an unexpected error.
+    const realDetach = chrome.api.debugger.detach;
+    chrome.api.debugger.detach = async () => {
+      throw new Error("Chrome debugger detach IPC failure");
+    };
+
+    await host(chrome, {
+      type: "owner_tab_detach",
+      lease_id: "lease-strict-1",
+      ...proof,
+      reason: "normal",
+    });
+    const failedReply = chrome.port.ofType("owner_tab_detached").at(-1);
+    expect((failedReply?.error as WireError | undefined)?.code).toBe("cleanup_unconfirmed");
+
+    // Further CDP commands are blocked immediately (stopped tab).
+    expect(
+      (await cdp(chrome, { session_id: "strict-1", tab_id: appTab, method: "Runtime.evaluate" }))
+        .error?.code,
+    ).toBe("browser_unavailable");
+
+    // Audit record MUST still report detached_at: null (never fabricated).
+    await host(chrome, { type: "owner_tab_audit_query", request_id: "audit-unconfirmed" });
+    const auditBefore = chrome.port.ofType("owner_tab_audit_result").at(-1);
+    expect(auditBefore?.entries).toMatchObject([
+      {
+        lease_id: "lease-strict-1",
+        detached_at: null,
+        reason: "active",
+      },
+    ]);
+
+    // Recover Chrome debugger detach and retry: now confirms detach cleanly and updates audit.
+    chrome.api.debugger.detach = realDetach;
+    await host(chrome, {
+      type: "owner_tab_detach",
+      lease_id: "lease-strict-1",
+      ...proof,
+      reason: "normal",
+    });
+    const okReply = chrome.port.ofType("owner_tab_detached").at(-1);
+    expect(okReply?.error).toBeUndefined();
+    expect(okReply).toMatchObject({
+      lease_id: "lease-strict-1",
+      tab_id: appTab,
+      tab_preserved: true,
+      reason: "normal",
+    });
+    expect(chrome.attached.has(appTab)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([appTab]);
+
+    await host(chrome, { type: "owner_tab_audit_query", request_id: "audit-confirmed" });
+    const auditAfter = chrome.port.ofType("owner_tab_audit_result").at(-1);
+    const entry = (auditAfter?.entries as JsonObject[] | undefined)?.[0];
+    expect(typeof entry?.detached_at).toBe("number");
+    expect(entry?.reason).toBe("normal");
+  });
 });

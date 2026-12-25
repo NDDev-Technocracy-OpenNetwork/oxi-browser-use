@@ -152,6 +152,11 @@ explicit task-scoped access guardrails:
        `ScopedCiGrant::allow_task_scoped_owner_tabs = true`.
    - Unlisted callers, ungranted tasks, or profiles where `allowTaskScopedOwnerTabs` is absent or
      `false` fail closed immediately.
+   - `McpServer` disables `owner_tab_attach`, `owner_tab_detach`, and `owner_tab_audit` by default
+     (`with_allow_owner_tabs(false)`). `oxi-browser-use mcp` enforces its bound caller identity
+     (`with_enforced_caller`) and refuses owner-tab tools fail-closed (`mcp_owner_tabs_disabled`)
+     in `--local` or direct socket mode, exposing them only when routed through a `fleet.toml`
+     `HubRouter` policy.
 2. **Least-data matching (zero broad tab enumeration):**
    - Agents **never** receive a full list of open user tabs, window titles, or browsing history.
    - A task submits a narrow scoped `OwnerTabRequest` specifying an exact `http://` or `https://`

@@ -77,6 +77,7 @@ struct MockSpokeState {
     profiles: Vec<(BrowserChannel, String)>,
     sessions: HashMap<String, StoredSession>,
     received_requests: Vec<Request>,
+    audit_entries: Vec<OwnerTabAuditEntry>,
     next_session_num: usize,
 }
 
@@ -106,6 +107,10 @@ impl MockSpokeHandle {
         self.state.lock().expect("lock spoke state").sessions.len()
     }
 
+    fn set_audit_entries(&self, entries: Vec<OwnerTabAuditEntry>) {
+        self.state.lock().expect("lock spoke state").audit_entries = entries;
+    }
+
     fn last_caller(&self) -> Option<TaskIdentity> {
         self.state
             .lock()
@@ -129,6 +134,7 @@ fn spawn_mock_spoke(
         profiles,
         sessions: HashMap::new(),
         received_requests: Vec::new(),
+        audit_entries: Vec::new(),
         next_session_num: 1,
     }));
     let (tx, mut rx) = oneshot::channel();
@@ -298,18 +304,26 @@ fn handle_mock_spoke_request(state: &Arc<Mutex<MockSpokeState>>, req: Request) -
                 reason,
             }
         }
-        Request::OwnerTabAudit { .. } => Reply::OwnerTabAudit {
-            entries: vec![OwnerTabAuditEntry {
-                lease_id: "lease-1".to_owned(),
-                task_id: "t".to_owned(),
-                agent_id: "a".to_owned(),
-                origin: "https://app.example".to_owned(),
-                purpose: "check".to_owned(),
-                granted_at: 1_000,
-                detached_at: Some(2_000),
-                reason: "normal".to_owned(),
-            }],
-        },
+        Request::OwnerTabAudit { limit, .. } => {
+            let mut entries = if guard.audit_entries.is_empty() {
+                vec![OwnerTabAuditEntry {
+                    lease_id: "lease-1".to_owned(),
+                    task_id: "t".to_owned(),
+                    agent_id: "a".to_owned(),
+                    origin: "https://app.example".to_owned(),
+                    purpose: "check".to_owned(),
+                    granted_at: 1_000,
+                    detached_at: Some(2_000),
+                    reason: "normal".to_owned(),
+                }]
+            } else {
+                guard.audit_entries.clone()
+            };
+            if let Some(max) = limit {
+                entries.truncate(usize::try_from(max).unwrap_or(usize::MAX));
+            }
+            Reply::OwnerTabAudit { entries }
+        }
     }
 }
 
@@ -1207,10 +1221,38 @@ async fn mcp_stdio_jsonrpc_full_roundtrip_over_duplex_streams() {
             "session_new",
             "session_close",
             "revoke",
-            "owner_tab_attach",
-            "owner_tab_detach",
-            "owner_tab_audit"
         ]
+    );
+
+    // 3b. Direct owner_tab_attach fails closed when allow_owner_tabs is default (false).
+    let owner_tab_disabled = rpc(
+        &mut client_to_srv,
+        &mut resp_reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "owner_tab_attach",
+                "arguments": {
+                    "target": { "device": "spoke-a", "browser": "chrome-beta", "profile": "Default" },
+                    "caller": {
+                        "caller_device": "hub",
+                        "agent_id": "mcp-agent",
+                        "task_id": "mcp-task-0",
+                        "scoped_ci_task": false
+                    },
+                    "allowed_origin": "https://app.example",
+                    "purpose": "attempt"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(owner_tab_disabled["result"]["isError"], true);
+    assert_eq!(
+        owner_tab_disabled["result"]["structuredContent"]["refusal"]["reason"],
+        "mcp_owner_tabs_disabled"
     );
 
     // 4. targets_list aggregates online + sleeping devices
@@ -1769,6 +1811,162 @@ async fn router_gates_task_scoped_owner_tabs_and_keeps_telemetry_metadata_only()
         assert!(!raw.contains("Verify order badge"), "purpose leaked: {raw}");
         assert!(!raw.contains("synth-ci-owner-grant"), "token leaked: {raw}");
     }
+
+    spoke.shutdown().await;
+}
+
+#[tokio::test]
+async fn router_enforces_owner_tab_audit_policy_and_ci_task_scoping() {
+    let dir = TempSocketDir::new("otab-audit");
+    let spoke_sock = dir.sock("spoke.sock");
+    let spoke = spawn_mock_spoke(
+        spoke_sock.clone(),
+        "spoke-a",
+        vec![(BrowserChannel::ChromeBeta, "Default".to_owned())],
+    );
+    spoke.set_audit_entries(vec![
+        OwnerTabAuditEntry {
+            lease_id: "lease-other-task".to_owned(),
+            task_id: "other-task".to_owned(),
+            agent_id: "lead".to_owned(),
+            origin: "https://other.example".to_owned(),
+            purpose: "Other task".to_owned(),
+            granted_at: 4_000,
+            detached_at: Some(4_500),
+            reason: "normal".to_owned(),
+        },
+        OwnerTabAuditEntry {
+            lease_id: "lease-ci-wrong-agent".to_owned(),
+            task_id: "ci-owner-granted".to_owned(),
+            agent_id: "different-agent".to_owned(),
+            origin: "https://app.example".to_owned(),
+            purpose: "Different agent".to_owned(),
+            granted_at: 3_000,
+            detached_at: Some(3_500),
+            reason: "normal".to_owned(),
+        },
+        OwnerTabAuditEntry {
+            lease_id: "lease-ci-mine-2".to_owned(),
+            task_id: "ci-owner-granted".to_owned(),
+            agent_id: "ci-runner".to_owned(),
+            origin: "https://app.example".to_owned(),
+            purpose: "CI check 2".to_owned(),
+            granted_at: 2_000,
+            detached_at: Some(2_500),
+            reason: "normal".to_owned(),
+        },
+        OwnerTabAuditEntry {
+            lease_id: "lease-ci-mine-1".to_owned(),
+            task_id: "ci-owner-granted".to_owned(),
+            agent_id: "ci-runner".to_owned(),
+            origin: "https://app.example".to_owned(),
+            purpose: "CI check 1".to_owned(),
+            granted_at: 1_000,
+            detached_at: Some(1_500),
+            reason: "normal".to_owned(),
+        },
+    ]);
+
+    let fleet = FleetConfig {
+        local_device: Some("hub".to_owned()),
+        default_allowed_callers: vec!["hub".to_owned(), "ci-burst-1".to_owned()],
+        devices: vec![FleetDeviceConfig {
+            device_id: "spoke-a".to_owned(),
+            transport: DeviceTransportConfig::LocalUnix {
+                socket_path: spoke_sock,
+            },
+            allowed_callers: Vec::new(),
+            intermittent: false,
+            sleeping: false,
+            timeout_ms: 5_000,
+            declared_targets: Vec::new(),
+        }],
+    };
+    // Note: CallerPolicy.allow_task_scoped_owner_tabs defaults to false and hub is NOT in
+    // owner_tab_allowed_hosts.
+    let policy = CallerPolicy::new()
+        .with_owned_hosts(vec!["hub".to_owned()])
+        .with_scoped_ci_grant(
+            ScopedCiGrant::new("ci-burst-1", "ci-isolated-only")
+                .with_allowed_targets(vec!["spoke-a".to_owned()]),
+        )
+        .with_scoped_ci_grant(
+            ScopedCiGrant::new("ci-burst-1", "ci-owner-granted")
+                .with_allowed_targets(vec!["spoke-a".to_owned()])
+                .with_allow_task_scoped_owner_tabs(true),
+        );
+    let router = HubRouter::from_fleet(fleet, policy).expect("build audit policy router");
+    let target = TargetRef {
+        device: "spoke-a".to_owned(),
+        browser: BrowserChannel::ChromeBeta,
+        profile: "Default".to_owned(),
+    };
+
+    // (a) Scoped CI grant with allow_task_scoped_owner_tabs = false is refused owner_tab_audit.
+    let ci_denied = TaskIdentity {
+        caller_device: "ci-burst-1".to_owned(),
+        agent_id: "ci-runner".to_owned(),
+        task_id: "ci-isolated-only".to_owned(),
+        scoped_ci_task: true,
+    };
+    let ci_err = router
+        .owner_tab_audit(target.clone(), ci_denied, Some(10))
+        .await
+        .expect_err("CI grant without owner-tab access must be refused audit");
+    assert!(matches!(
+        ci_err,
+        ClientError::Refused(Refusal::UnauthorizedCaller { reason })
+        if reason == "ci_task_owner_tab_access_not_granted"
+    ));
+
+    // (c) Owned-host caller when allow_task_scoped_owner_tabs = false is refused owner_tab_audit.
+    let hub_caller = TaskIdentity {
+        caller_device: "hub".to_owned(),
+        agent_id: "lead".to_owned(),
+        task_id: "audit-1".to_owned(),
+        scoped_ci_task: false,
+    };
+    let owned_err = router
+        .owner_tab_audit(target.clone(), hub_caller, Some(10))
+        .await
+        .expect_err("owned host without owner-tab grant must be refused audit");
+    assert!(matches!(
+        owned_err,
+        ClientError::Refused(Refusal::UnauthorizedCaller { reason })
+        if reason == "owner_tab_access_not_granted"
+    ));
+    assert!(spoke.snapshot_requests().is_empty());
+
+    // (b) Scoped CI grant with allow_task_scoped_owner_tabs = true sees ONLY its own
+    //     (task_id, agent_id) entries, and `limit` is enforced AFTER filtering.
+    let ci_allowed = TaskIdentity {
+        caller_device: "ci-burst-1".to_owned(),
+        agent_id: "ci-runner".to_owned(),
+        task_id: "ci-owner-granted".to_owned(),
+        scoped_ci_task: true,
+    };
+    let scoped_all = router
+        .owner_tab_audit(target.clone(), ci_allowed.clone(), Some(10))
+        .await
+        .expect("authorized CI audit succeeds");
+    assert_eq!(
+        scoped_all
+            .iter()
+            .map(|e| e.lease_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lease-ci-mine-2", "lease-ci-mine-1"]
+    );
+    let scoped_limited = router
+        .owner_tab_audit(target, ci_allowed, Some(1))
+        .await
+        .expect("limited CI audit succeeds");
+    assert_eq!(
+        scoped_limited
+            .iter()
+            .map(|e| e.lease_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lease-ci-mine-2"]
+    );
 
     spoke.shutdown().await;
 }

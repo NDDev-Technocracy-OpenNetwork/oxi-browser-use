@@ -1475,20 +1475,33 @@ impl HubRouter {
         let res = async {
             let entry = self.lookup_device(&target.device)?;
             let sanitized_caller = self
-                .authorize_caller(&entry, &caller, None, trusted_peer_device)
+                .authorize_owner_tab_caller(&entry, &caller, None, trusted_peer_device)
                 .await?;
             if entry.config.sleeping {
                 return Err(ClientError::Refused(Refusal::DeviceSleeping {
                     device: entry.config.device_id.clone(),
                 }));
             }
+            let scoped_ci = sanitized_caller.scoped_ci_task;
             let req = Request::OwnerTabAudit {
                 target,
-                caller: sanitized_caller,
-                limit,
+                caller: sanitized_caller.clone(),
+                // Request unfiltered bounded entries for scoped CI callers so filtering
+                // runs before enforcing `limit`.
+                limit: if scoped_ci { None } else { limit },
             };
             let reply = self.forward_to_device(&entry, &req, Gate::Enforce).await;
-            decode_owner_tab_audit_reply(reply)
+            let mut entries = decode_owner_tab_audit_reply(reply)?;
+            if scoped_ci {
+                entries.retain(|item| {
+                    item.task_id == sanitized_caller.task_id
+                        && item.agent_id == sanitized_caller.agent_id
+                });
+                if let Some(max) = limit {
+                    entries.truncate(usize::try_from(max).unwrap_or(usize::MAX));
+                }
+            }
+            Ok(entries)
         }
         .await;
 

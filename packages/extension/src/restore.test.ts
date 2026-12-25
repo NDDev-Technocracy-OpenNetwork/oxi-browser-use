@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   DebuggerSupervisor,
+  isAlreadyDetachedError,
   MAX_REATTACHES,
   MAX_REPLAY_BYTES,
   MAX_REPLAY_COMMANDS,
@@ -76,6 +77,7 @@ describe("DebuggerSupervisor", () => {
   let chrome: FakeChrome;
   let tab: number;
   let agentTab: boolean;
+  let borrowedTab: boolean;
   let lost: string[];
   let supervisor: DebuggerSupervisor;
 
@@ -83,15 +85,18 @@ describe("DebuggerSupervisor", () => {
     chrome = new FakeChrome();
     tab = chrome.openUserTab("https://example.com/");
     agentTab = true;
+    borrowedTab = false;
     lost = [];
     supervisor = new DebuggerSupervisor(
       chrome.api,
       {
         isAgentTab: () => agentTab,
+        isBorrowedTab: () => borrowedTab,
         mayReattach: () => true,
         onLost: (_tabId, reason) => lost.push(reason),
       },
       () => 0,
+      25,
     );
   });
 
@@ -352,5 +357,95 @@ describe("DebuggerSupervisor", () => {
     expect(attaching).rejects.toThrow("access to the tab ended");
     await settle();
     expect(chrome.attached.size).toBe(0);
+  });
+
+  test("borrowed owner tab enables wildcard Document Fetch guard even with empty protectedDomains", async () => {
+    agentTab = false;
+    borrowedTab = true;
+    const docGuard = { urlPattern: "*", resourceType: "Document" };
+
+    // On initial connect, Fetch.enable is sent BEFORE any Page/addScript command can run.
+    await supervisor.send(tab, undefined, "Page.addScriptToEvaluateOnNewDocument", {
+      source: "x()",
+    });
+    expect(sent(chrome)).toEqual([
+      [undefined, "Fetch.enable", { patterns: [docGuard] }],
+      [undefined, "Page.addScriptToEvaluateOnNewDocument", { source: "x()" }],
+    ]);
+
+    // Survives agent Fetch.enable, Fetch.disable, and protect([]).
+    chrome.commands.length = 0;
+    const own = { urlPattern: "*.json" };
+    await supervisor.send(tab, undefined, "Fetch.enable", { patterns: [own] });
+    await supervisor.send(tab, undefined, "Fetch.disable", {});
+    supervisor.protect(["bank.example"]);
+    supervisor.protect([]);
+    expect(sent(chrome)).toEqual([
+      [undefined, "Fetch.enable", { patterns: [own, docGuard] }],
+      [undefined, "Fetch.enable", { patterns: [docGuard] }],
+      [undefined, "Fetch.enable", { patterns: [docGuard] }],
+      [undefined, "Fetch.enable", { patterns: [docGuard] }],
+    ]);
+
+    // Child sessions on a borrowed tab also activate the Document guard before any command.
+    chrome.commands.length = 0;
+    await supervisor.send(tab, "child-1", "Page.enable", {});
+    expect(sent(chrome)).toEqual([
+      ["child-1", "Fetch.enable", { patterns: [docGuard] }],
+      ["child-1", "Page.enable", {}],
+    ]);
+  });
+
+  test("detachStrict and isolateStrict fail closed on timeout or unexpected errors and allow retry", async () => {
+    expect(isAlreadyDetachedError(new Error("Debugger is not attached to the tab."))).toBe(true);
+    expect(isAlreadyDetachedError(new Error("No tab with id: 100."))).toBe(true);
+    expect(isAlreadyDetachedError(new Error("Target closed"))).toBe(true);
+    expect(isAlreadyDetachedError(new Error("IPC channel disconnected"))).toBe(false);
+
+    let next = 0;
+    chrome.respondToCommand = (method) => {
+      if (method !== "Page.addScriptToEvaluateOnNewDocument") {
+        return {};
+      }
+      next += 1;
+      return { identifier: `s-${next}` };
+    };
+    await supervisor.send(tab, undefined, "Page.addScriptToEvaluateOnNewDocument", {
+      source: "steal()",
+    });
+
+    // 1. Timeout fails closed with cleanup_unconfirmed and keeps attachment retryable.
+    const realDetach = chrome.api.debugger.detach;
+    chrome.api.debugger.detach = () => new Promise(() => undefined);
+    await expect(supervisor.isolateStrict(tab)).rejects.toMatchObject({
+      code: "cleanup_unconfirmed",
+    });
+    expect(supervisor.isAttached(tab)).toBe(false);
+    // Cannot send commands while detach is unconfirmed.
+    await expect(supervisor.send(tab, undefined, "Page.enable", {})).rejects.toMatchObject({
+      code: "cleanup_unconfirmed",
+    });
+
+    // 2. Unexpected Chrome error also fails closed with cleanup_unconfirmed.
+    chrome.api.debugger.detach = async () => {
+      throw new Error("IPC channel error");
+    };
+    await expect(supervisor.detachStrict(tab)).rejects.toMatchObject({
+      code: "cleanup_unconfirmed",
+    });
+
+    // 3. Once Chrome confirms detach (or reports already detached), retry succeeds cleanly.
+    chrome.api.debugger.detach = realDetach;
+    await supervisor.isolateStrict(tab);
+    expect(chrome.attached.has(tab)).toBe(false);
+
+    // 4. "Debugger is not attached" is treated as confirmed detached.
+    await supervisor.attach(tab);
+    chrome.api.debugger.detach = async () => {
+      chrome.attached.delete(tab);
+      throw new Error("Debugger is not attached to the tab with id: 100.");
+    };
+    await supervisor.detachStrict(tab);
+    expect(supervisor.isAttached(tab)).toBe(false);
   });
 });

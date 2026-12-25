@@ -59,6 +59,7 @@ pub struct McpServer<C> {
     default_caller: Option<TaskIdentity>,
     enforce_default_caller: bool,
     allow_revoke: bool,
+    allow_owner_tabs: bool,
     server_name: String,
     server_version: String,
 }
@@ -191,20 +192,21 @@ where
             default_caller: None,
             enforce_default_caller: false,
             allow_revoke: true,
+            allow_owner_tabs: false,
             server_name: "oxi-browser-use".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
 
-    /// Configure an optional default [`TaskIdentity`] used when `session_new` omits `caller`.
+    /// Configure an optional default [`TaskIdentity`] used when a tool call omits `caller`.
     #[must_use]
     pub fn with_default_caller(mut self, caller: TaskIdentity) -> Self {
         self.default_caller = Some(caller);
         self
     }
 
-    /// Enforce a fixed [`TaskIdentity`] for `session_new`, rejecting any attempt by an MCP
-    /// client to spoof a different caller identity.
+    /// Enforce a fixed [`TaskIdentity`] across all caller-scoped tools, rejecting any attempt
+    /// by an MCP client to spoof a different caller identity.
     #[must_use]
     pub fn with_enforced_caller(mut self, caller: TaskIdentity) -> Self {
         self.default_caller = Some(caller);
@@ -219,6 +221,17 @@ where
     #[must_use]
     pub const fn with_allow_revoke(mut self, allow_revoke: bool) -> Self {
         self.allow_revoke = allow_revoke;
+        self
+    }
+
+    /// Enable or disable the `owner_tab_attach`, `owner_tab_detach`, and `owner_tab_audit`
+    /// MCP tools (defaults to `false`, fail-closed).
+    ///
+    /// When set to `false`, owner-tab tools are omitted from `tools/list` and direct calls are
+    /// refused fail-closed with [`Refusal::UnauthorizedCaller`].
+    #[must_use]
+    pub const fn with_allow_owner_tabs(mut self, allow_owner_tabs: bool) -> Self {
+        self.allow_owner_tabs = allow_owner_tabs;
         self
     }
 
@@ -419,34 +432,9 @@ where
                         "session_label must not be empty",
                     );
                 }
-                let caller = if self.enforce_default_caller {
-                    let Some(enforced) = self.default_caller.clone() else {
-                        return jsonrpc_error(
-                            id,
-                            ERR_INVALID_PARAMS,
-                            "session_new requires caller TaskIdentity",
-                        );
-                    };
-                    if let Some(requested) = parsed.caller
-                        && requested != enforced
-                    {
-                        return tool_outcome_response::<OpenedSession>(
-                            id,
-                            Err(ClientError::Refused(Refusal::UnauthorizedCaller {
-                                reason: "mcp_caller_mismatch".to_owned(),
-                            })),
-                        );
-                    }
-                    enforced
-                } else {
-                    let Some(caller) = parsed.caller.or_else(|| self.default_caller.clone()) else {
-                        return jsonrpc_error(
-                            id,
-                            ERR_INVALID_PARAMS,
-                            "session_new requires caller TaskIdentity",
-                        );
-                    };
-                    caller
+                let caller = match self.resolve_caller(&id, TOOL_SESSION_NEW, parsed.caller) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
                 };
                 tool_outcome_response(
                     id,
@@ -514,6 +502,14 @@ where
                 tool_outcome_response(id, self.client.revoke(parsed.target, parsed.reason).await)
             }
             TOOL_OWNER_TAB_ATTACH => {
+                if !self.allow_owner_tabs {
+                    return tool_outcome_response::<Value>(
+                        id,
+                        Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                            reason: "mcp_owner_tabs_disabled".to_owned(),
+                        })),
+                    );
+                }
                 let parsed: OwnerTabAttachArgs = match serde_json::from_value(args) {
                     Ok(a) => a,
                     Err(err) => {
@@ -546,6 +542,14 @@ where
                 tool_outcome_response(id, self.client.attach_owner_tab(request, caller).await)
             }
             TOOL_OWNER_TAB_DETACH => {
+                if !self.allow_owner_tabs {
+                    return tool_outcome_response::<Value>(
+                        id,
+                        Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                            reason: "mcp_owner_tabs_disabled".to_owned(),
+                        })),
+                    );
+                }
                 let parsed: OwnerTabDetachArgs = match serde_json::from_value(args) {
                     Ok(a) => a,
                     Err(err) => {
@@ -581,6 +585,14 @@ where
                 )
             }
             TOOL_OWNER_TAB_AUDIT => {
+                if !self.allow_owner_tabs {
+                    return tool_outcome_response::<Value>(
+                        id,
+                        Err(ClientError::Refused(Refusal::UnauthorizedCaller {
+                            reason: "mcp_owner_tabs_disabled".to_owned(),
+                        })),
+                    );
+                }
                 let parsed: OwnerTabAuditArgs = match serde_json::from_value(args) {
                     Ok(a) => a,
                     Err(err) => {
@@ -724,69 +736,71 @@ where
                 }
             }));
         }
-        let owner_tab_attach_required = if self.default_caller.is_some() {
-            json!(["target", "allowed_origin", "purpose"])
-        } else {
-            json!(["target", "caller", "allowed_origin", "purpose"])
-        };
-        let owner_tab_detach_required = if self.default_caller.is_some() {
-            json!(["target", "lease_id", "recovery_digest"])
-        } else {
-            json!(["target", "caller", "lease_id", "recovery_digest"])
-        };
-        let owner_tab_audit_required = if self.default_caller.is_some() {
-            json!(["target"])
-        } else {
-            json!(["target", "caller"])
-        };
-        tools.push(json!({
-            "name": TOOL_OWNER_TAB_ATTACH,
-            "description": "Borrow a single existing owner tab matching a narrow origin/prefix selector (detach-only, never closed).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": target_ref_schema(),
-                    "caller": task_identity_schema(),
-                    "allowed_origin": { "type": "string", "minLength": 1 },
-                    "url_prefix": { "type": "string", "minLength": 1 },
-                    "tab_id": { "type": "integer", "minimum": 1 },
-                    "purpose": { "type": "string", "minLength": 1, "maxLength": 120 },
-                    "lease_ttl_secs": { "type": "integer", "minimum": 1, "maximum": 900 }
-                },
-                "required": owner_tab_attach_required,
-                "additionalProperties": false
-            }
-        }));
-        tools.push(json!({
-            "name": TOOL_OWNER_TAB_DETACH,
-            "description": "Detach chrome.debugger from a borrowed owner tab and end its lease without closing the tab.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": target_ref_schema(),
-                    "caller": task_identity_schema(),
-                    "lease_id": { "type": "string", "minLength": 1 },
-                    "recovery_digest": { "type": "string", "minLength": 1 },
-                    "reason": { "type": "string", "minLength": 1 }
-                },
-                "required": owner_tab_detach_required,
-                "additionalProperties": false
-            }
-        }));
-        tools.push(json!({
-            "name": TOOL_OWNER_TAB_AUDIT,
-            "description": "Query bounded metadata-only audit entries for task-scoped owner-tab borrows.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": target_ref_schema(),
-                    "caller": task_identity_schema(),
-                    "limit": { "type": "integer", "minimum": 1 }
-                },
-                "required": owner_tab_audit_required,
-                "additionalProperties": false
-            }
-        }));
+        if self.allow_owner_tabs {
+            let owner_tab_attach_required = if self.default_caller.is_some() {
+                json!(["target", "allowed_origin", "purpose"])
+            } else {
+                json!(["target", "caller", "allowed_origin", "purpose"])
+            };
+            let owner_tab_detach_required = if self.default_caller.is_some() {
+                json!(["target", "lease_id", "recovery_digest"])
+            } else {
+                json!(["target", "caller", "lease_id", "recovery_digest"])
+            };
+            let owner_tab_audit_required = if self.default_caller.is_some() {
+                json!(["target"])
+            } else {
+                json!(["target", "caller"])
+            };
+            tools.push(json!({
+                "name": TOOL_OWNER_TAB_ATTACH,
+                "description": "Borrow a single existing owner tab matching a narrow origin/prefix selector (detach-only, never closed).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": target_ref_schema(),
+                        "caller": task_identity_schema(),
+                        "allowed_origin": { "type": "string", "minLength": 1 },
+                        "url_prefix": { "type": "string", "minLength": 1 },
+                        "tab_id": { "type": "integer", "minimum": 1 },
+                        "purpose": { "type": "string", "minLength": 1, "maxLength": 120 },
+                        "lease_ttl_secs": { "type": "integer", "minimum": 1, "maximum": 900 }
+                    },
+                    "required": owner_tab_attach_required,
+                    "additionalProperties": false
+                }
+            }));
+            tools.push(json!({
+                "name": TOOL_OWNER_TAB_DETACH,
+                "description": "Detach chrome.debugger from a borrowed owner tab and end its lease without closing the tab.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": target_ref_schema(),
+                        "caller": task_identity_schema(),
+                        "lease_id": { "type": "string", "minLength": 1 },
+                        "recovery_digest": { "type": "string", "minLength": 1 },
+                        "reason": { "type": "string", "minLength": 1 }
+                    },
+                    "required": owner_tab_detach_required,
+                    "additionalProperties": false
+                }
+            }));
+            tools.push(json!({
+                "name": TOOL_OWNER_TAB_AUDIT,
+                "description": "Query bounded metadata-only audit entries for task-scoped owner-tab borrows.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": target_ref_schema(),
+                        "caller": task_identity_schema(),
+                        "limit": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": owner_tab_audit_required,
+                    "additionalProperties": false
+                }
+            }));
+        }
         tools
     }
 }
@@ -1138,6 +1152,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        // Owner-tab tools are fail-closed (omitted) by default until explicitly enabled.
         assert_eq!(
             names,
             vec![
@@ -1146,11 +1161,39 @@ mod tests {
                 "session_new",
                 "session_close",
                 "revoke",
-                "owner_tab_attach",
-                "owner_tab_detach",
-                "owner_tab_audit"
             ]
         );
+
+        // Direct calls to owner-tab tools fail closed with mcp_owner_tabs_disabled by default.
+        for (req_id, payload) in [
+            (
+                3,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owner_tab_attach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"caller":{"caller_device":"hub","agent_id":"a","task_id":"t","scoped_ci_task":false},"allowed_origin":"https://app.example","purpose":"inspect"}}}"#,
+            ),
+            (
+                4,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owner_tab_detach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"caller":{"caller_device":"hub","agent_id":"a","task_id":"t","scoped_ci_task":false},"lease_id":"lease-1","recovery_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}"#,
+            ),
+            (
+                5,
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owner_tab_audit","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"caller":{"caller_device":"hub","agent_id":"a","task_id":"t","scoped_ci_task":false}}}}"#,
+            ),
+        ] {
+            let refused = server
+                .handle_json_line(payload)
+                .await
+                .expect("owner tab refusal response");
+            assert_eq!(refused["id"], req_id);
+            assert_eq!(refused["result"]["isError"], true);
+            assert_eq!(
+                refused["result"]["structuredContent"]["refusal_code"],
+                "unauthorized_caller"
+            );
+            assert_eq!(
+                refused["result"]["structuredContent"]["refusal"]["reason"],
+                "mcp_owner_tabs_disabled"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1163,7 +1206,8 @@ mod tests {
         };
         let server = McpServer::new(MockClient)
             .with_enforced_caller(enforced)
-            .with_allow_revoke(false);
+            .with_allow_revoke(false)
+            .with_allow_owner_tabs(true);
 
         let tools = server
             .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
@@ -1176,6 +1220,9 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert!(!names.contains(&"revoke"));
+        assert!(names.contains(&"owner_tab_attach"));
+        assert!(names.contains(&"owner_tab_detach"));
+        assert!(names.contains(&"owner_tab_audit"));
 
         let revoke_call = server
             .handle_json_line(
@@ -1199,6 +1246,22 @@ mod tests {
         assert_eq!(
             spoof_call["result"]["structuredContent"]["refusal_code"],
             "unauthorized_caller"
+        );
+        assert_eq!(
+            spoof_call["result"]["structuredContent"]["refusal"]["reason"],
+            "mcp_caller_mismatch"
+        );
+
+        let spoof_owner_tab = server
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"owner_tab_attach","arguments":{"target":{"device":"hub","browser":"chrome-beta","profile":"Default"},"caller":{"caller_device":"other-host","agent_id":"spoof","task_id":"t-1","scoped_ci_task":false},"allowed_origin":"https://app.example","purpose":"spoof"}}}"#,
+            )
+            .await
+            .expect("spoof owner_tab response");
+        assert_eq!(spoof_owner_tab["result"]["isError"], true);
+        assert_eq!(
+            spoof_owner_tab["result"]["structuredContent"]["refusal"]["reason"],
+            "mcp_caller_mismatch"
         );
 
         let valid_call = server

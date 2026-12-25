@@ -578,6 +578,110 @@ fn mcp_serves_local_and_fleet_targets_on_stdio() {
     }
 }
 
+#[test]
+fn mcp_local_refuses_owner_tabs_and_enforces_caller_identity() {
+    let home = Home::new("mcploc");
+    let fleet = home.fleet();
+    let _daemon = home.daemon();
+    let target = serde_json::json!({"device": "spoke", "browser": "chrome-beta", "profile": "p"});
+    let input: String = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "owner_tab_attach",
+                "arguments": {
+                    "target": target,
+                    "allowed_origin": "https://app.example",
+                    "purpose": "inspect"
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "session_new",
+                "arguments": {
+                    "target": target,
+                    "caller": {
+                        "caller_device": "spoofed-host",
+                        "agent_id": "spoof",
+                        "task_id": "t-spoof",
+                        "scoped_ci_task": false
+                    },
+                    "session_label": "spoof"
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect();
+
+    // 1. Both `--local` and direct socket mode omit & refuse owner-tab tools and block caller spoofing.
+    for args in [vec!["mcp", "--local"], vec!["mcp"]] {
+        let output = home.pipe(&args, &input);
+        assert!(output.status.success(), "{args:?}");
+        let replies: Vec<Value> = String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        let tool_names: Vec<&str> = replies[0]["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"owner_tab_attach"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"owner_tab_detach"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"owner_tab_audit"), "{tool_names:?}");
+        assert_eq!(replies[1]["result"]["isError"], true);
+        assert_eq!(
+            replies[1]["result"]["structuredContent"]["refusal"]["reason"],
+            "mcp_owner_tabs_disabled"
+        );
+        assert_eq!(replies[2]["result"]["isError"], true);
+        assert_eq!(
+            replies[2]["result"]["structuredContent"]["refusal"]["reason"],
+            "mcp_caller_mismatch"
+        );
+    }
+
+    // 2. `--fleet` exposes owner-tab tools through HubRouter (which enforces CallerPolicy)
+    //    and still enforces bound caller identity against spoofing.
+    let output = home.pipe(&["mcp", "--fleet", fleet.as_str()], &input);
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON"))
+        .collect();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    let tool_names: Vec<&str> = replies[0]["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"owner_tab_attach"), "{tool_names:?}");
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["refusal"]["reason"],
+        "owner_tab_access_not_granted"
+    );
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["refusal"]["reason"],
+        "mcp_caller_mismatch"
+    );
+}
+
 /// The browser is the parent process of its native host, also behind a wrapper script.
 #[cfg(target_os = "linux")]
 #[test]

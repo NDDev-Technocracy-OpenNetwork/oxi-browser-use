@@ -237,6 +237,7 @@ export class ExtensionController {
     });
     this.supervisor = new DebuggerSupervisor(api, {
       isAgentTab: (tabId) => this.groups.sessionOf(tabId) !== undefined,
+      isBorrowedTab: (tabId) => this.borrowed.hasTab(tabId),
       mayReattach: (tabId) => this.mayReattachTab(tabId),
       onLost: (tabId, reason) => {
         this.debuggerLost(tabId, reason);
@@ -631,11 +632,14 @@ export class ExtensionController {
         return;
       case "owner_tab_detach":
         this.detachOwnerTab(message.request).catch((error: unknown) => {
+          const lease =
+            this.borrowed.byLease(message.request.leaseId) ??
+            this.borrowed.bySession(message.request.leaseId);
           this.send({
             type: "owner_tab_detached",
             lease_id: message.request.leaseId,
             session_id: message.request.proof.sessionId,
-            tab_id: 0,
+            tab_id: lease?.tabId ?? 0,
             error: ExtensionError.from(error).toWire(),
           });
         });
@@ -767,7 +771,9 @@ export class ExtensionController {
     const borrowed = this.borrowed.bySession(proof.sessionId);
     if (borrowed !== undefined) {
       // Never-close invariant: borrowed owner tabs strictly detach chrome.debugger ONLY.
-      await this.borrowed.detach(borrowed.leaseId, "normal", proof);
+      await this.borrowed.detach(borrowed.leaseId, "normal", proof, (lease) =>
+        this.isolateBorrowedStrict(lease.tabId),
+      );
       return this.groups.verify(proof);
     }
     if (await this.personal.close(proof)) {
@@ -824,8 +830,23 @@ export class ExtensionController {
     this.broadcast();
   }
 
+  private async isolateBorrowedStrict(tabId: number): Promise<void> {
+    try {
+      await this.supervisor.isolateStrict(tabId);
+    } catch (error) {
+      // Block further agent commands immediately even while detach confirmation is pending.
+      this.stopped.add(tabId);
+      throw error;
+    }
+  }
+
   private async detachOwnerTab(request: OwnerTabDetachRequest): Promise<void> {
-    const detached = await this.borrowed.detach(request.leaseId, request.reason, request.proof);
+    const detached = await this.borrowed.detach(
+      request.leaseId,
+      request.reason,
+      request.proof,
+      (lease) => this.isolateBorrowedStrict(lease.tabId),
+    );
     if (detached === undefined) {
       // Already detached (e.g. by owner or expiry): confirm detach-only without failing.
       this.send({
@@ -923,6 +944,19 @@ export class ExtensionController {
         )
       ) {
         throw new ExtensionError("unauthorized_caller", "navigation outside allowed origin");
+      }
+    }
+    if (borrowedLease !== undefined && method === "Network.loadNetworkResource") {
+      const destination = typeof params.url === "string" ? params.url : "";
+      if (
+        !matchesOwnerTabUrl(
+          destination,
+          borrowedLease.allowedOrigin,
+          undefined,
+          this.settings.protectedDomains,
+        )
+      ) {
+        throw new ExtensionError("unauthorized_caller", "request outside allowed origin");
       }
     }
     if (cdpSessionId !== undefined) {
@@ -1026,11 +1060,36 @@ export class ExtensionController {
     if (childId !== undefined && (child === undefined || child.blocked)) {
       return;
     }
+    const borrowedLease = this.borrowed.byTab(tabId);
+    // On borrowed owner tabs, let `passRequest` handle paused requests first so an off-origin
+    // Document redirect purges planted scripts BEFORE continuing the owner's request and detaching.
+    if (
+      borrowedLease !== undefined &&
+      method === "Fetch.requestPaused" &&
+      this.passRequest(source, method, params)
+    ) {
+      return;
+    }
     const navigation = frameNavigation(method, params);
     if (navigation !== undefined && this.navigationAnnounced(source, tabId, navigation)) {
       return;
     }
     if (this.passRequest(source, method, params)) {
+      return;
+    }
+    if (
+      borrowedLease !== undefined &&
+      method === "Runtime.executionContextCreated" &&
+      isObject(params.context) &&
+      typeof params.context.origin === "string" &&
+      params.context.origin !== "" &&
+      !matchesOwnerTabUrl(
+        params.context.origin,
+        borrowedLease.allowedOrigin,
+        undefined,
+        this.settings.protectedDomains,
+      )
+    ) {
       return;
     }
     if (method === "Target.attachedToTarget" && !this.childAttached(source, params)) {
@@ -1065,9 +1124,19 @@ export class ExtensionController {
       return false;
     }
     const url = String(targetInfo.url ?? "");
+    const borrowedLease = this.borrowed.byTab(parent.tabId);
+    const outsideBorrowed =
+      borrowedLease !== undefined &&
+      !matchesOwnerTabUrl(
+        url,
+        borrowedLease.allowedOrigin,
+        undefined,
+        this.settings.protectedDomains,
+      );
     // A frame can attach before its URL is known. Its target has the ID of the frame.
     const hidden =
       this.isHidden(url) ||
+      outsideBorrowed ||
       this.hiddenFrames.get(parent.tabId)?.has(String(targetInfo.targetId)) === true;
     this.children.set(sessionId, {
       tabId: parent.tabId,
@@ -1119,9 +1188,9 @@ export class ExtensionController {
 
   /** `webNavigation` reports the start of every navigation, before a document exists. */
   private frameNavigates(tabId: number, frameId: number, url: string): void {
-    if (frameId === 0) {
-      const lease = this.borrowed.byTab(tabId);
-      if (lease !== undefined) {
+    const lease = this.borrowed.byTab(tabId);
+    if (lease !== undefined) {
+      if (frameId === 0) {
         if (this.isHidden(url)) {
           this.detachBorrowedSync(lease, "protected_domain");
           return;
@@ -1132,6 +1201,15 @@ export class ExtensionController {
           this.detachBorrowedSync(lease, "origin_changed");
           return;
         }
+      } else if (this.isHidden(url)) {
+        this.hideSubframe(tabId, url, this.frameHosts.get(tabId)?.get(frameId) ?? "");
+        return;
+      } else if (
+        url !== "" &&
+        !matchesOwnerTabUrl(url, lease.allowedOrigin, undefined, this.settings.protectedDomains)
+      ) {
+        this.hideBorrowedSubframe(tabId, url, this.frameHosts.get(tabId)?.get(frameId) ?? "");
+        return;
       }
     }
     if (!this.isHidden(url)) {
@@ -1184,9 +1262,9 @@ export class ExtensionController {
         child.host = urlHost(url);
       }
     }
-    if (isRoot && child === undefined) {
-      const lease = this.borrowed.byTab(tabId);
-      if (lease !== undefined) {
+    const lease = this.borrowed.byTab(tabId);
+    if (lease !== undefined) {
+      if (isRoot && child === undefined) {
         if (this.isHidden(url)) {
           this.detachBorrowedSync(lease, "protected_domain");
           return true;
@@ -1198,6 +1276,38 @@ export class ExtensionController {
           this.detachBorrowedSync(lease, "origin_changed");
           return true;
         }
+      } else if (child !== undefined && sessionId !== undefined) {
+        if (
+          this.isHidden(url) ||
+          (url !== "" &&
+            !matchesOwnerTabUrl(
+              url,
+              lease.allowedOrigin,
+              undefined,
+              this.settings.protectedDomains,
+            ))
+        ) {
+          this.markHidden(tabId, String(frameId));
+          this.hideChild(sessionId, child);
+          return true;
+        }
+      } else if (
+        !isRoot &&
+        child === undefined &&
+        url !== "" &&
+        !matchesOwnerTabUrl(url, lease.allowedOrigin, undefined, this.settings.protectedDomains)
+      ) {
+        this.markHidden(tabId, String(frameId));
+        if (this.isHidden(url)) {
+          if (!committed) {
+            this.hideSubframe(tabId, url, "");
+          } else {
+            this.isolate(tabId);
+          }
+          return this.sessionOf(tabId) === undefined || this.isolated.has(tabId);
+        }
+        this.hideBorrowedSubframe(tabId, url, "");
+        return true;
       }
     }
     if (!this.isHidden(url)) {
@@ -1238,8 +1348,22 @@ export class ExtensionController {
   }
 
   /**
-   * Let requests go on that the agent must not answer or alter: those to a protected page, and
-   * those that only the guard for protected pages paused.
+   * Hide child targets matching an off-origin subframe on a borrowed tab without detaching or
+   * disrupting the main allowed-origin page.
+   */
+  private hideBorrowedSubframe(tabId: number, url: string, previousHost: string): void {
+    const host = urlHost(url);
+    for (const [sessionId, child] of this.children) {
+      const isFrame = previousHost !== "" && (child.host === previousHost || child.host === "");
+      if (child.tabId === tabId && (isFrame || isSameSite(host, child.host))) {
+        this.hideChild(sessionId, child);
+      }
+    }
+  }
+
+  /**
+   * Let requests go on that the agent must not answer or alter: those to a protected page, those
+   * leaving a borrowed owner tab's allowed origin, and those that only the guard paused.
    */
   private passRequest(source: Debuggee, method: string, params: JsonObject): boolean {
     const { request, requestId } = params;
@@ -1247,9 +1371,74 @@ export class ExtensionController {
     if ((!isAuth && method !== "Fetch.requestPaused") || !isObject(request)) {
       return false;
     }
-    const isAgents =
-      isAuth || this.supervisor.wantsRequest(source.tabId ?? -1, source.sessionId, params);
-    if (isAgents && !this.isHidden(String(request.url))) {
+    const tabId = source.tabId ?? -1;
+    const url = String(request.url);
+    const lease = this.borrowed.byTab(tabId);
+    if (lease !== undefined && method === "Fetch.requestPaused") {
+      const isDocument =
+        params.resourceType === "Document" ||
+        (params.resourceType === undefined && params.redirectedRequestId !== undefined);
+      if (
+        isDocument &&
+        (this.isHidden(url) ||
+          !matchesOwnerTabUrl(url, lease.allowedOrigin, undefined, this.settings.protectedDomains))
+      ) {
+        const child =
+          source.sessionId === undefined ? undefined : this.children.get(source.sessionId);
+        const frameId = params.frameId;
+        const mainFrameId = this.targetIds.get(tabId);
+        const isRoot =
+          child === undefined &&
+          (frameId === undefined || mainFrameId === undefined || frameId === mainFrameId);
+        if (isRoot) {
+          // 1. Purge planted scripts & bindings in the current tick BEFORE continuing the request.
+          this.supervisor.purgePlanted(tabId);
+          // 2. Continue the owner's paused request cleanly so the tab finishes navigating.
+          if (requestId !== undefined) {
+            this.api.debugger
+              .sendCommand(source, "Fetch.continueRequest", { requestId })
+              .catch(() => undefined);
+          }
+          // 3. Disable Fetch, detach debugger, and end the borrowed lease.
+          const reason = this.isHidden(url) ? "protected_domain" : "origin_changed";
+          this.detachBorrowedSync(lease, reason);
+          return true;
+        }
+        if (child !== undefined && source.sessionId !== undefined) {
+          this.supervisor.purgeChildPlanted(tabId, source.sessionId);
+          if (requestId !== undefined) {
+            this.api.debugger
+              .sendCommand(source, "Fetch.continueRequest", { requestId })
+              .catch(() => undefined);
+          }
+          this.hideChild(source.sessionId, child);
+          return true;
+        }
+        // Subframe Document request on the main target: mark frame hidden and continue cleanly
+        // for the owner; only detach the main tab if a protected subframe shares its site.
+        if (typeof frameId === "string") {
+          this.markHidden(tabId, frameId);
+        }
+        const sameSiteProtected =
+          this.isHidden(url) && isSameSite(urlHost(url), urlHost(this.pageUrls.get(tabId) ?? ""));
+        if (sameSiteProtected) {
+          this.supervisor.purgePlanted(tabId);
+        }
+        if (requestId !== undefined) {
+          this.api.debugger
+            .sendCommand(source, "Fetch.continueRequest", { requestId })
+            .catch(() => undefined);
+        }
+        if (sameSiteProtected) {
+          this.detachBorrowedSync(lease, "protected_domain");
+        } else {
+          this.hideBorrowedSubframe(tabId, url, "");
+        }
+        return true;
+      }
+    }
+    const isAgents = isAuth || this.supervisor.wantsRequest(tabId, source.sessionId, params);
+    if (isAgents && !this.isHidden(url)) {
       return false;
     }
     const answer = isAuth
