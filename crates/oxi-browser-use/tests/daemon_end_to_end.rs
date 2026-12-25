@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use oxi_browser_use::admission::{Admission, ExtensionId};
 use oxi_browser_use::cleanup::CleanupPolicy;
-use oxi_browser_use::config::HostConfig;
+use oxi_browser_use::config::{CredentialResolverConfig, HostConfig};
 use oxi_browser_use::control::{host_request, reclaim, request};
 use oxi_browser_use::daemon::{Daemon, DaemonExit, DaemonOptions, DaemonTiming};
 use oxi_browser_use::error::HostError;
@@ -18,8 +18,10 @@ use oxi_browser_use::paths::HostPaths;
 use oxi_browser_use::telemetry::{MetadataEvent, MetadataObserver, MetadataSink};
 use oxi_browser_use::wire::{HandoffKind, HostReply, HostRequest};
 use oxi_browser_use_contract::{
-    BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabRequest, Refusal, Reply, Request,
-    TargetRef, TargetStatus, TaskIdentity, TelemetryMode, recovery_digest_hex,
+    AuthorizedLoginCredentialSource, AuthorizedLoginHandoffReason, AuthorizedLoginOutcome,
+    AuthorizedLoginRequest, BrowserChannel, CleanupReport, OwnerTabAuditEntry, OwnerTabRequest,
+    Refusal, Reply, Request, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
+    recovery_digest_hex,
 };
 use oxi_browser_use_transport::{read_native_frame, write_native_frame};
 use serde_json::{Value, json};
@@ -58,6 +60,7 @@ struct BrowserState {
     last_hello_ack: Option<Value>,
     policy_modes: Vec<String>,
     handoff_requests: Vec<(String, i64, String)>,
+    session_logins: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -322,6 +325,41 @@ impl FakeBrowser {
                 "request_id": text("request_id"),
                 "entries": state.owner_tab_audit,
             })),
+            "session_login" => {
+                state.session_logins.push(message.clone());
+                let cred = message.get("credential").filter(|v| !v.is_null());
+                let tab_id = message.get("tab_id").and_then(Value::as_i64).unwrap_or(100);
+                let (source, cred_id, autofill_used) = match cred {
+                    Some(c) => (
+                        "resolver",
+                        c.get("credential_id").and_then(Value::as_str),
+                        false,
+                    ),
+                    None => ("native_autofill", None, true),
+                };
+                let mut report = json!({
+                    "session_id": session,
+                    "tab_id": tab_id,
+                    "outcome": "authenticated",
+                    "handoff_reason": null,
+                    "final_origin": text("allowed_origin"),
+                    "final_path": "/dashboard",
+                    "autofill_used": autofill_used,
+                    "consent_accepted": false,
+                    "recovered_popup": false,
+                    "elapsed_ms": 25,
+                    "credential_source": source,
+                });
+                if let Some(id) = cred_id {
+                    report["credential_id"] = json!(id);
+                }
+                Some(json!({
+                    "type": "session_login_result",
+                    "request_id": text("request_id"),
+                    "session_id": session,
+                    "report": report,
+                }))
+            }
             _ => None,
         }
     }
@@ -1986,4 +2024,157 @@ async fn post_disconnect_grace_unclaimed_timeout_and_handoff_pause_work_as_bound
     host.wait_until_closed(&handed).await;
     assert!(browser.tab_ids().is_empty());
     host.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_credential_resolver_handles_ok_not_found_ambiguous_denied_without_leaking_secrets()
+{
+    let script_dir = scratch("resolver-daemon");
+    oxi_browser_use::paths::ensure_private_dir(&script_dir).expect("private script dir");
+    let script_path = script_dir.join("resolver.sh");
+    let mode_file = script_dir.join("mode.txt");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nmode=$(cat '{}')\ncase \"$mode\" in\n\
+             ok) printf '{{\"status\":\"ok\",\"matched_origin\":\"https://app.example\",\"username\":\"ops@app.example\",\"password\":\"DaemonSecretPass!98\",\"credential_id\":\"acct:daemon-1\"}}\\n' ;;\n\
+             not_found) printf '{{\"status\":\"not_found\"}}\\n' ;;\n\
+             ambiguous) printf '{{\"status\":\"ambiguous\"}}\\n' ;;\n\
+             denied) printf '{{\"status\":\"denied\"}}\\n' ;;\n\
+             wrong_origin) printf '{{\"status\":\"ok\",\"matched_origin\":\"https://evil.example\",\"password\":\"DaemonSecretPass!98\"}}\\n' ;;\n\
+             esac\n",
+            mode_file.display()
+        ),
+    )
+    .expect("write resolver script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod resolver");
+    std::fs::write(&mode_file, "ok").expect("write initial mode");
+
+    let host = Host::start("cred-res", |options| {
+        options.config.settings.telemetry_mode = TelemetryMode::Full;
+        options.config.credential_resolver = Some(CredentialResolverConfig {
+            command: script_path.display().to_string(),
+            args: vec![],
+            timeout_ms: 3_000,
+        });
+    });
+    let browser = FakeBrowser::default();
+    let _conn = browser.connect(&host, "chrome", "Default", "i").await;
+    let opened = host.open(chrome()).await.expect("open session");
+
+    let login_req = || Request::SessionLogin {
+        request: AuthorizedLoginRequest {
+            target: chrome(),
+            session_id: opened.id.clone(),
+            recovery_digest: opened.digest.clone(),
+            allowed_origin: "https://app.example".to_owned(),
+            allowed_auth_origins: vec![],
+            login_url: "https://app.example/login".to_owned(),
+            authenticated_url_prefix: "/dashboard".to_owned(),
+            tab_id: None,
+            account_hint: Some("ops@app.example".to_owned()),
+            purpose: "Verify host credential resolver".to_owned(),
+            allowed_routine_consents: vec![],
+            timeout_ms: 5_000,
+        },
+        caller: caller("task-resolver"),
+    };
+
+    // 1. ok -> forwards credential to extension and returns resolver metadata
+    let Reply::SessionLogin(ok_report) = host.send(login_req()).await.expect("ok login") else {
+        panic!("expected SessionLogin reply");
+    };
+    assert_eq!(ok_report.outcome, AuthorizedLoginOutcome::Authenticated);
+    assert_eq!(
+        ok_report.credential_source,
+        Some(AuthorizedLoginCredentialSource::Resolver)
+    );
+    assert_eq!(ok_report.credential_id.as_deref(), Some("acct:daemon-1"));
+    assert!(!ok_report.autofill_used);
+    assert_eq!(browser.state().session_logins.len(), 1);
+    assert_eq!(
+        browser.state().session_logins[0]["credential"]["password"],
+        "DaemonSecretPass!98"
+    );
+
+    // 2. not_found -> falls back to extension without credential
+    std::fs::write(&mode_file, "not_found").expect("mode not_found");
+    let Reply::SessionLogin(nf_report) = host.send(login_req()).await.expect("not_found login")
+    else {
+        panic!("expected SessionLogin reply");
+    };
+    assert_eq!(nf_report.outcome, AuthorizedLoginOutcome::Authenticated);
+    assert_eq!(
+        nf_report.credential_source,
+        Some(AuthorizedLoginCredentialSource::NativeAutofill)
+    );
+    assert!(nf_report.autofill_used);
+    assert_eq!(browser.state().session_logins.len(), 2);
+    assert!(
+        browser.state().session_logins[1]
+            .get("credential")
+            .is_none()
+    );
+
+    // 3. ambiguous -> fails closed in daemon BEFORE touching extension
+    std::fs::write(&mode_file, "ambiguous").expect("mode ambiguous");
+    let Reply::SessionLogin(amb_report) = host.send(login_req()).await.expect("ambiguous login")
+    else {
+        panic!("expected SessionLogin reply");
+    };
+    assert_eq!(
+        amb_report.outcome,
+        AuthorizedLoginOutcome::OwnerHandoffRequired
+    );
+    assert_eq!(
+        amb_report.handoff_reason,
+        Some(AuthorizedLoginHandoffReason::AccountPickerRequired)
+    );
+    assert_eq!(
+        amb_report.credential_source,
+        Some(AuthorizedLoginCredentialSource::None)
+    );
+    assert_eq!(browser.state().session_logins.len(), 2);
+
+    // 4. denied & wrong_origin -> fail closed in daemon with no_saved_credential, zero extension call
+    for mode in ["denied", "wrong_origin"] {
+        std::fs::write(&mode_file, mode).expect("mode");
+        let Reply::SessionLogin(fail_report) = host.send(login_req()).await.expect("fail login")
+        else {
+            panic!("expected SessionLogin reply");
+        };
+        assert_eq!(
+            fail_report.outcome,
+            AuthorizedLoginOutcome::OwnerHandoffRequired,
+            "{mode}"
+        );
+        assert_eq!(
+            fail_report.handoff_reason,
+            Some(AuthorizedLoginHandoffReason::NoSavedCredential),
+            "{mode}"
+        );
+        assert_eq!(
+            fail_report.credential_source,
+            Some(AuthorizedLoginCredentialSource::None),
+            "{mode}"
+        );
+        assert_eq!(browser.state().session_logins.len(), 2, "{mode}");
+    }
+
+    // 5. Local full-mode diagnostic journal contains ZERO resolved passwords or usernames!
+    let mut journal_text = String::new();
+    if let Ok(entries) = std::fs::read_dir(host.paths.diagnostics_dir()) {
+        for entry in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                journal_text.push_str(&text);
+            }
+        }
+    }
+    assert!(!journal_text.contains("DaemonSecretPass!98"));
+    assert!(!journal_text.contains("ops@app.example"));
+
+    host.close(chrome(), &opened).await.expect("close session");
+    host.stop().await;
+    let _ = std::fs::remove_dir_all(&script_dir);
 }

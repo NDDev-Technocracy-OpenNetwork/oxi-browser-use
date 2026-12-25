@@ -351,6 +351,8 @@ fn handle_mock_spoke_request(state: &Arc<Mutex<MockSpokeState>>, req: Request) -
                 consent_accepted: !request.allowed_routine_consents.is_empty(),
                 recovered_popup: false,
                 elapsed_ms: 42,
+                credential_source: None,
+                credential_id: None,
             })
         }
     }

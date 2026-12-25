@@ -76,6 +76,16 @@ pub async fn run_doctor(paths: &HostPaths, home: &Path) -> DoctorReport {
     };
     let mut report = run_offline_doctor(config.settings.telemetry_mode);
     report.findings.push(config_finding);
+    if let Some(resolver) = &config.credential_resolver {
+        report.findings.push(match resolver.resolve_executable() {
+            Ok(canonical) => finding(
+                "credential_resolver_ready",
+                "ok",
+                format!("credential resolver ready ({})", canonical.display()),
+            ),
+            Err(err) => finding("credential_resolver_invalid", "error", err.to_string()),
+        });
+    }
     report.findings.push(admission_finding(paths));
     report.findings.extend(manifest_findings(home));
     report

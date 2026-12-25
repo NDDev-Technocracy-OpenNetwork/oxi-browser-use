@@ -3713,6 +3713,789 @@ document.addEventListener("keydown", (ev) => {
     }
   }, 180_000);
 
+  test("executes host-side [credential_resolver] 1-page, 2-step, same-URL SPA async login/OTP, fail-closed outcomes, and zero secret leaks on Chrome Beta", async () => {
+    const onePagePosts: { username: string; password: string }[] = [];
+    const twoStepUsers: string[] = [];
+    const twoStepPasswords: string[] = [];
+    const spaPosts: { username: string; password: string }[] = [];
+    let mfaHits = 0;
+    let ambigHits = 0;
+    let deniedHits = 0;
+    let spaAuthedMode = false;
+
+    const appServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const cookies = req.headers.get("cookie") ?? "";
+        if (url.pathname === "/login" && req.method === "GET") {
+          return new Response(
+            `<!doctype html><title>Resolver Login</title>
+             <form method="POST" action="/login">
+               <label>Email <input type="email" name="email" autocomplete="username"></label>
+               <label>Password <input type="password" name="password" autocomplete="current-password"></label>
+               <button type="submit">Sign in</button>
+             </form>`,
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        if (url.pathname === "/login" && req.method === "POST") {
+          const form = new URLSearchParams(await req.text());
+          const username = form.get("email") ?? "";
+          const password = form.get("password") ?? "";
+          onePagePosts.push({ username, password });
+          if (username === "resolver-ops@synth.example" && password === "SynthResOnePage!9801") {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                location: "/dashboard?secret=NeverExposeResQuery",
+                "set-cookie": "res_session=SynthResCookie9801; Path=/; HttpOnly",
+              },
+            });
+          }
+          return new Response(
+            `<!doctype html><title>Rejected</title><p role="alert">Invalid credentials</p>`,
+            { status: 401, headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        if (url.pathname === "/idp-callback") {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              location: "/dashboard?secret=NeverExposeIdpQuery",
+              "set-cookie": "res_session=SynthResCookie9802; Path=/; HttpOnly",
+            },
+          });
+        }
+        if (url.pathname === "/dashboard") {
+          if (
+            cookies.includes("res_session=SynthResCookie9801") ||
+            cookies.includes("res_session=SynthResCookie9802")
+          ) {
+            return new Response(
+              `<!doctype html><title>Resolver Dashboard</title><main><h1>Resolver Dashboard</h1><p>Signed in cleanly.</p></main>`,
+              { headers: { "content-type": "text/html; charset=utf-8" } },
+            );
+          }
+          return new Response(null, { status: 302, headers: { location: "/login" } });
+        }
+        if (url.pathname === "/mfa") {
+          if (req.method === "POST") {
+            mfaHits += 1;
+          }
+          return new Response(
+            `<!doctype html><title>MFA Gate</title>
+             <h1>Two-Factor Verification Code</h1>
+             <form method="POST" action="/mfa">
+               <input type="password" name="password">
+               <input type="text" name="otp" autocomplete="one-time-code" placeholder="6-digit code">
+               <button type="submit">Verify</button>
+             </form>`,
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        if (url.pathname === "/ambig-login") {
+          ambigHits += 1;
+          return new Response(`<!doctype html><form><input type="password"></form>`, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
+        if (url.pathname === "/denied-login") {
+          deniedHits += 1;
+          return new Response(`<!doctype html><form><input type="password"></form>`, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const appOrigin = `http://127.0.0.1:${appServer.port}`;
+
+    const idpServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/step1" && req.method === "GET") {
+          return new Response(
+            `<!doctype html><title>Step 1</title>
+             <form method="POST" action="/step1">
+               <label>Account <input type="email" name="email" autocomplete="username"></label>
+               <button type="submit">Next</button>
+             </form>`,
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        if (url.pathname === "/step1" && req.method === "POST") {
+          const form = new URLSearchParams(await req.text());
+          const email = form.get("email") ?? "";
+          twoStepUsers.push(email);
+          return new Response(null, {
+            status: 302,
+            headers: { location: `/step2?acct=${encodeURIComponent(email)}` },
+          });
+        }
+        if (url.pathname === "/step2" && req.method === "GET") {
+          const acct = url.searchParams.get("acct") ?? "twostep-ops@synth.example";
+          return new Response(
+            `<!doctype html><title>Step 2</title>
+             <div data-identifier="${acct}">${acct}</div>
+             <form method="POST" action="/step2">
+               <input type="password" name="password" autocomplete="current-password">
+               <button type="submit">Sign in</button>
+             </form>`,
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        if (url.pathname === "/step2" && req.method === "POST") {
+          const form = new URLSearchParams(await req.text());
+          const password = form.get("password") ?? "";
+          twoStepPasswords.push(password);
+          if (password === "SynthResTwoStep!9802") {
+            return new Response(null, {
+              status: 302,
+              headers: { location: `${appOrigin}/idp-callback` },
+            });
+          }
+          return new Response(`<!doctype html><p role="alert">Incorrect password</p>`, {
+            status: 401,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const idpOrigin = `http://127.0.0.1:${idpServer.port}`;
+
+    const notFoundServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return new Response(
+          `<!doctype html><title>No Saved Cred</title>
+           <form method="POST" action="/login">
+             <input type="email" name="email">
+             <input type="password" name="password">
+             <button type="submit">Sign in</button>
+           </form>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      },
+    });
+    const notFoundOrigin = `http://127.0.0.1:${notFoundServer.port}`;
+
+    // Synthetic same-URL SPA ('/' serves loading shell -> async auth check -> login form or dashboard,
+    // and async 202 login submission mounts autocomplete="one-time-code" at the exact same URL '/').
+    const spaServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/") {
+          return new Response(
+            `<!doctype html>
+             <title>Synthetic SPA</title>
+             <div id="root"><p>Loading workspace...</p></div>
+             <script>
+               const root = document.getElementById("root");
+               function renderDashboard() {
+                 root.textContent = "";
+                 const main = document.createElement("main");
+                 const h1 = document.createElement("h1");
+                 h1.textContent = "SPA Dashboard";
+                 const p = document.createElement("p");
+                 p.textContent = "Workspace active";
+                 main.append(h1, p);
+                 root.append(main);
+               }
+               function renderOtp() {
+                 root.textContent = "";
+                 const form = document.createElement("form");
+                 const h2 = document.createElement("h2");
+                 h2.textContent = "Enter verification code";
+                 const input = document.createElement("input");
+                 input.type = "text";
+                 input.name = "otp";
+                 input.setAttribute("autocomplete", "one-time-code");
+                 const btn = document.createElement("button");
+                 btn.type = "submit";
+                 btn.textContent = "Verify";
+                 form.append(h2, input, btn);
+                 root.append(form);
+               }
+               function renderLogin() {
+                 root.textContent = "";
+                 const form = document.createElement("form");
+                 const email = document.createElement("input");
+                 email.type = "email";
+                 email.name = "email";
+                 email.setAttribute("autocomplete", "username");
+                 const pw = document.createElement("input");
+                 pw.type = "password";
+                 pw.name = "password";
+                 pw.setAttribute("autocomplete", "current-password");
+                 const btn = document.createElement("button");
+                 btn.type = "submit";
+                 btn.textContent = "Sign in";
+                 form.addEventListener("submit", async (ev) => {
+                   ev.preventDefault();
+                   const payload = JSON.stringify({ username: email.value, password: pw.value });
+                   root.textContent = "Submitting...";
+                   const res = await fetch("/api/auth/login", {
+                     method: "POST",
+                     headers: { "content-type": "application/json" },
+                     body: payload,
+                   });
+                   if (res.status === 202) {
+                     renderOtp();
+                   } else if (res.ok) {
+                     renderDashboard();
+                   }
+                 });
+                 form.append(email, pw, btn);
+                 root.append(form);
+               }
+               (async () => {
+                 const res = await fetch("/api/auth/me");
+                 if (res.ok) {
+                   renderDashboard();
+                 } else {
+                   renderLogin();
+                 }
+               })();
+             </script>`,
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
+        if (url.pathname === "/api/auth/me") {
+          await Bun.sleep(250);
+          return spaAuthedMode
+            ? Response.json({ authenticated: true }, { status: 200 })
+            : Response.json({ authenticated: false }, { status: 401 });
+        }
+        if (url.pathname === "/api/auth/login" && req.method === "POST") {
+          const body = (await req.json()) as { username?: string; password?: string };
+          spaPosts.push({
+            username: String(body.username ?? ""),
+            password: String(body.password ?? ""),
+          });
+          await Bun.sleep(250);
+          return Response.json({ mfa_required: true }, { status: 202 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const spaOrigin = `http://127.0.0.1:${spaServer.port}`;
+
+    // Synthetic external resolver script executed directly by the daemon under env_clear().
+    const resolverImpl = stack.writeResolverScript(
+      "resolver.ts",
+      `const raw = await new Response(Bun.stdin.stream()).text();
+const req = JSON.parse(raw.trim());
+const loginUrl = String(req.login_url ?? "");
+const allowedOrigin = String(req.allowed_origin ?? "");
+const hops = Array.isArray(req.allowed_auth_origins) ? req.allowed_auth_origins : [];
+let out;
+if (loginUrl.includes("/ambig-login")) {
+  out = { status: "ambiguous" };
+} else if (loginUrl.includes("/denied-login")) {
+  out = { status: "denied" };
+} else if (loginUrl.includes("wrong_origin=1")) {
+  out = { status: "ok", matched_origin: "https://evil.example", username: "bad@synth.example", password: "SynthResWrongOrigin!9804", credential_id: "acct:wrong" };
+} else if (allowedOrigin === ${JSON.stringify(notFoundOrigin)}) {
+  out = { status: "not_found" };
+} else if (loginUrl.startsWith(${JSON.stringify(idpOrigin)}) && hops.includes(${JSON.stringify(idpOrigin)})) {
+  out = { status: "ok", matched_origin: ${JSON.stringify(idpOrigin)}, username: "twostep-ops@synth.example", password: "SynthResTwoStep!9802", credential_id: "acct:e2e-twostep" };
+} else if (allowedOrigin === ${JSON.stringify(spaOrigin)}) {
+  out = { status: "ok", matched_origin: ${JSON.stringify(spaOrigin)}, username: "spa-ops@synth.example", password: "SynthResSpa!9803", credential_id: "acct:e2e-spa" };
+} else if (loginUrl.includes("/mfa")) {
+  out = { status: "ok", matched_origin: ${JSON.stringify(appOrigin)}, username: "mfa-ops@synth.example", password: "SynthResMfa!9805", credential_id: "acct:e2e-mfa" };
+} else if (allowedOrigin === ${JSON.stringify(appOrigin)}) {
+  out = { status: "ok", matched_origin: ${JSON.stringify(appOrigin)}, username: "resolver-ops@synth.example", password: "SynthResOnePage!9801", credential_id: "acct:e2e-onepage" };
+} else {
+  out = { status: "not_found" };
+}
+process.stdout.write(JSON.stringify(out) + "\\n");
+`,
+    );
+    const resolverWrapper = stack.writeResolverScript(
+      "resolver.sh",
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolverImpl)}\n`,
+    );
+
+    const resolverLatencies: { scenario: string; ms: number }[] = [];
+    const recordResolverLatency = (scenario: string, startedMs: number): void => {
+      resolverLatencies.push({
+        scenario,
+        ms: Math.round((performance.now() - startedMs) * 10) / 10,
+      });
+    };
+    const recordedReports: JsonObject[] = [];
+    const spyFramesDump: string[] = [];
+
+    const closeResolverSession = async (session: OpenedSession): Promise<void> => {
+      const owned = await stack.ownedTabs(session);
+      await stack.closeSession(chrome, session).catch(() => undefined);
+      if (owned.length > 0) {
+        await expectGone(owned);
+      }
+    };
+
+    try {
+      stack.writeConfig(300_000, { command: resolverWrapper, timeoutMs: 5_000 });
+      await stack.stopDaemon("SIGTERM");
+      await stack.startDaemon();
+      await stack.waitReady(chrome);
+      await chrome.selectTelemetry("full");
+
+      // 1 & 2. 1-page resolver login + post-login dashboard verification + already_authenticated check
+      {
+        const session = await stack.open(chrome, "res-1page");
+        const spy = await connectRawCdpSpy(session.socketPath, session.token);
+        try {
+          await spy.send("Target.setAutoAttach", {
+            autoAttach: true,
+            waitForDebuggerOnStart: false,
+            flatten: true,
+          });
+          await waitFor("resolver 1page initial attach", () =>
+            spy.events.find((ev) => ev.method === "Target.attachedToTarget"),
+          );
+
+          const started = performance.now();
+          const report = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            appOrigin,
+            "--login-url",
+            `${appOrigin}/login`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "1-page host credential resolver login",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("1page_resolver_login", started);
+          recordedReports.push(report);
+          expect(report).toMatchObject({
+            type: "session_login",
+            session_id: session.sessionId,
+            outcome: "authenticated",
+            handoff_reason: null,
+            final_origin: appOrigin,
+            final_path: "/dashboard",
+            autofill_used: false,
+            credential_source: "resolver",
+            credential_id: "acct:e2e-onepage",
+          });
+          expect(onePagePosts).toContainEqual({
+            username: "resolver-ops@synth.example",
+            password: "SynthResOnePage!9801",
+          });
+          spyFramesDump.push(JSON.stringify(spy.frames));
+          await spy.close();
+
+          // Verify authenticated dashboard is accessible via stock Playwright executor with 0 password inputs!
+          const exec = await stack.connect(session);
+          try {
+            const pages = exec.context.pages();
+            const dashPage = pages.find((p) => p.url().startsWith(`${appOrigin}/dashboard`));
+            expect(dashPage).toBeDefined();
+            expect(await dashPage?.locator("h1").innerText()).toBe("Resolver Dashboard");
+            expect(await dashPage?.locator('input[type="password"]').count()).toBe(0);
+          } finally {
+            await exec.close();
+          }
+
+          // Already authenticated on settled tab -> already_authenticated, credential_source: "none", 0 extra POSTs!
+          const postsBefore = onePagePosts.length;
+          const alreadyStarted = performance.now();
+          const already = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--tab-id",
+            String(report.tab_id),
+            "--origin",
+            appOrigin,
+            "--login-url",
+            `${appOrigin}/login`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Verify already_authenticated skips resolver fill",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("already_authenticated_skip", alreadyStarted);
+          recordedReports.push(already);
+          expect(already).toMatchObject({
+            outcome: "already_authenticated",
+            autofill_used: false,
+            credential_source: "none",
+            final_origin: appOrigin,
+            final_path: "/dashboard",
+          });
+          expect(already.credential_id).toBeUndefined();
+          expect(onePagePosts.length).toBe(postsBefore);
+        } finally {
+          await spy.close().catch(() => undefined);
+          await closeResolverSession(session);
+        }
+      }
+
+      // 3. 2-step cross-origin login (username -> Next -> password -> Submit across allowed_auth_origins)
+      {
+        const session = await stack.open(chrome, "res-2step");
+        try {
+          const started = performance.now();
+          const report = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            appOrigin,
+            "--allowed-auth-origin",
+            idpOrigin,
+            "--login-url",
+            `${idpOrigin}/step1`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--account-hint",
+            "twostep-ops@synth.example",
+            "--purpose",
+            "2-step cross-origin resolver login",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("2step_cross_origin_resolver_login", started);
+          recordedReports.push(report);
+          expect(report).toMatchObject({
+            outcome: "authenticated",
+            autofill_used: false,
+            credential_source: "resolver",
+            credential_id: "acct:e2e-twostep",
+            final_origin: appOrigin,
+            final_path: "/dashboard",
+          });
+          expect(twoStepUsers).toContain("twostep-ops@synth.example");
+          expect(twoStepPasswords).toContain("SynthResTwoStep!9802");
+        } finally {
+          await closeResolverSession(session);
+        }
+      }
+
+      // 4. Resolver not_found -> falls back to passive Chrome autofill -> no_saved_credential
+      {
+        const session = await stack.open(chrome, "res-not-found");
+        try {
+          const started = performance.now();
+          const report = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            notFoundOrigin,
+            "--login-url",
+            `${notFoundOrigin}/login`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Resolver not_found fallback check",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("resolver_not_found_fallback", started);
+          recordedReports.push(report);
+          expect(report).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "no_saved_credential",
+            autofill_used: false,
+            credential_source: "none",
+          });
+        } finally {
+          await closeResolverSession(session);
+        }
+      }
+
+      // 5 & 6. Resolver ambiguous, denied, and wrong matched_origin fail closed in daemon with 0 form hits
+      {
+        const session = await stack.open(chrome, "res-fail-closed");
+        try {
+          const ambig = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            appOrigin,
+            "--login-url",
+            `${appOrigin}/ambig-login`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Resolver ambiguous check",
+            ...stack.targetArgs(chrome),
+          );
+          recordedReports.push(ambig);
+          expect(ambig).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "account_picker_required",
+            credential_source: "none",
+            autofill_used: false,
+          });
+          expect(ambigHits).toBe(0);
+
+          const denied = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            appOrigin,
+            "--login-url",
+            `${appOrigin}/denied-login`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Resolver denied check",
+            ...stack.targetArgs(chrome),
+          );
+          recordedReports.push(denied);
+          expect(denied).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "no_saved_credential",
+            credential_source: "none",
+            autofill_used: false,
+          });
+          expect(deniedHits).toBe(0);
+
+          const wrongOrigin = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            appOrigin,
+            "--login-url",
+            `${appOrigin}/login?wrong_origin=1`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Resolver wrong matched_origin check",
+            ...stack.targetArgs(chrome),
+          );
+          recordedReports.push(wrongOrigin);
+          expect(wrongOrigin).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "no_saved_credential",
+            credential_source: "none",
+            autofill_used: false,
+          });
+        } finally {
+          await closeResolverSession(session);
+        }
+      }
+
+      // 7. MFA/CAPTCHA gate with valid resolver credential -> fails closed, 0 submits, blind barrier armed!
+      {
+        const session = await stack.open(chrome, "res-mfa");
+        const spy = await connectRawCdpSpy(session.socketPath, session.token);
+        try {
+          const started = performance.now();
+          const mfa = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            appOrigin,
+            "--login-url",
+            `${appOrigin}/mfa`,
+            "--authenticated-prefix",
+            "/dashboard",
+            "--purpose",
+            "Resolver MFA fail-closed gate",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("mfa_gate_fail_closed", started);
+          recordedReports.push(mfa);
+          expect(mfa).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "user_presence_or_mfa_required",
+            credential_source: "none",
+            autofill_used: false,
+          });
+          expect(mfaHits).toBe(0);
+
+          // Blind barrier MUST remain armed after MFA owner handoff!
+          const blocked = await spy.send("Target.createTarget", { url: `${appOrigin}/dashboard` });
+          expect(isObject(blocked.error)).toBe(true);
+          expect(isObject(blocked.error) ? blocked.error.data : undefined).toBe(
+            "unauthorized_caller",
+          );
+          spyFramesDump.push(JSON.stringify(spy.frames));
+        } finally {
+          await spy.close().catch(() => undefined);
+          await closeResolverSession(session);
+        }
+      }
+
+      // 8a. Synthetic same-URL SPA ('/' matches both login_url and authenticated_url_prefix):
+      //     250ms loading shell -> async 401 mounts email+password -> resolver fills & submits ->
+      //     async 202 mounts autocomplete="one-time-code" -> fails closed user_presence_or_mfa_required
+      //     with blind barrier armed (NEVER premature already_authenticated, NEVER false authenticated)!
+      {
+        spaAuthedMode = false;
+        const session = await stack.open(chrome, "res-spa-otp");
+        const spy = await connectRawCdpSpy(session.socketPath, session.token);
+        try {
+          const started = performance.now();
+          const spaOtp = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            spaOrigin,
+            "--login-url",
+            `${spaOrigin}/`,
+            "--authenticated-prefix",
+            "/",
+            "--purpose",
+            "Same-URL SPA async login and OTP gate",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("same_url_spa_step1_to_otp", started);
+          recordedReports.push(spaOtp);
+          expect(spaOtp).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "user_presence_or_mfa_required",
+            credential_source: "none",
+            autofill_used: false,
+          });
+          expect(spaPosts).toContainEqual({
+            username: "spa-ops@synth.example",
+            password: "SynthResSpa!9803",
+          });
+
+          // Blind barrier MUST remain armed on the OTP screen!
+          const blocked = await spy.send("Target.createTarget", { url: `${spaOrigin}/` });
+          expect(isObject(blocked.error)).toBe(true);
+          expect(isObject(blocked.error) ? blocked.error.data : undefined).toBe(
+            "unauthorized_caller",
+          );
+          spyFramesDump.push(JSON.stringify(spy.frames));
+        } finally {
+          await spy.close().catch(() => undefined);
+          await closeResolverSession(session);
+        }
+      }
+
+      // 8b. Same synthetic SPA when already authenticated (250ms loading shell -> async 200 dashboard):
+      //     cleanly settles and returns already_authenticated (credential_source: "none") without touching creds!
+      {
+        spaAuthedMode = true;
+        const postsBefore = spaPosts.length;
+        const session = await stack.open(chrome, "res-spa-authed");
+        try {
+          const started = performance.now();
+          const spaAuthed = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            spaOrigin,
+            "--login-url",
+            `${spaOrigin}/`,
+            "--authenticated-prefix",
+            "/",
+            "--purpose",
+            "Same-URL SPA already authenticated check",
+            ...stack.targetArgs(chrome),
+          );
+          recordResolverLatency("same_url_spa_already_authenticated", started);
+          recordedReports.push(spaAuthed);
+          expect(spaAuthed).toMatchObject({
+            outcome: "already_authenticated",
+            credential_source: "none",
+            autofill_used: false,
+            final_origin: spaOrigin,
+            final_path: "/",
+          });
+          expect(spaAuthed.credential_id).toBeUndefined();
+          expect(spaPosts.length).toBe(postsBefore);
+        } finally {
+          await closeResolverSession(session);
+        }
+      }
+
+      // 9. Zero secret leakage proof across reports, diagnostics, chrome.storage.session/local, and CDP spy!
+      const storageSession = JSON.stringify(
+        await chrome.inExtension("chrome.storage.session.get(null)"),
+      );
+      const storageLocal = JSON.stringify(
+        await chrome.inExtension("chrome.storage.local.get(null)"),
+      );
+      const metadataEvidence =
+        JSON.stringify(recordedReports) + stack.journal() + storageSession + storageLocal;
+      for (const secret of [
+        "SynthResOnePage!9801",
+        "SynthResTwoStep!9802",
+        "SynthResSpa!9803",
+        "SynthResWrongOrigin!9804",
+        "SynthResMfa!9805",
+        "SynthResCookie9801",
+        "SynthResCookie9802",
+        "NeverExposeResQuery",
+        "NeverExposeIdpQuery",
+      ]) {
+        expect(metadataEvidence).not.toContain(secret);
+      }
+      const spyEvidence = spyFramesDump.join("");
+      for (const secret of [
+        "SynthResOnePage!9801",
+        "SynthResTwoStep!9802",
+        "SynthResSpa!9803",
+        "SynthResWrongOrigin!9804",
+        "SynthResMfa!9805",
+        "SynthResCookie9801",
+        "SynthResCookie9802",
+        "/login",
+      ]) {
+        expect(spyEvidence).not.toContain(secret);
+      }
+      console.info(`[oxi-e2e-resolver-latency] samples=${JSON.stringify(resolverLatencies)}`);
+    } finally {
+      await chrome.selectTelemetry("off").catch(() => undefined);
+      stack.writeConfig(300_000);
+      await stack.stopDaemon("SIGTERM").catch(() => undefined);
+      await stack.startDaemon().catch(() => undefined);
+      await stack.waitReady(chrome).catch(() => undefined);
+      await Promise.all([
+        appServer.stop(true),
+        idpServer.stop(true),
+        notFoundServer.stop(true),
+        spaServer.stop(true),
+      ]);
+    }
+  }, 180_000);
+
   test("real daemon-backed SessionBridge hands off and releases live tabs without closing them or leaking recovery_digest", async () => {
     const daemonSocket = join(stack.root, "run/daemon.sock");
     const artifacts = join(stack.root, "artifacts");

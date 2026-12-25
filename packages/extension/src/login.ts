@@ -17,6 +17,7 @@
 
 import type { ChromeApi, ChromeTab } from "./chrome.ts";
 import type {
+  AuthorizedLoginCredentialSource,
   AuthorizedLoginHandoffReason,
   AuthorizedLoginOutcome,
   AuthorizedLoginReport,
@@ -54,6 +55,7 @@ const ATTACH_TIMEOUT_MS = 5_000;
 const COMMAND_TIMEOUT_MS = 3_000;
 const DETACH_TIMEOUT_MS = 2_000;
 const AUTOFILL_POLL_MS = 2_500;
+const SPA_SETTLE_MS = 1_200;
 const POLL_STEP_MS = 100;
 const POST_ACTION_SETTLE_MS = 150;
 const NATIVE_ACTIVATE_SETTLE_MS = 120;
@@ -103,6 +105,12 @@ export interface ActivePasswordFocusProbe {
   readonly readyState: string;
 }
 
+export interface ActiveInputFocusProbe {
+  readonly present: boolean;
+  readonly focused: boolean;
+  readonly readyState: string;
+}
+
 export interface LoginPageProbe {
   readonly readyState: string;
   readonly anyPasswordInputCount: number;
@@ -137,6 +145,7 @@ export interface LoginRunnerDeps {
   readonly pollStepMs?: number;
   readonly autofillPollMs?: number;
   readonly focusRetryPollMs?: number;
+  readonly spaSettleMs?: number;
 }
 
 export interface LoginRunResult {
@@ -1143,6 +1152,242 @@ const SELECT_NON_PASSWORD_USERNAME_EXPRESSION = `(() => {
   return false;
 })()`;
 
+/**
+ * Strictly non-secret active-focus, occlusion hit-test, and selection probe for the visible
+ * username/email input during isolated resolver UI fill.
+ *
+ * SECURITY INVARIANT: NEVER reads password inputs, cookies, storage, or HTML, and refuses
+ * to select or confirm focus on any password/secret input or occluded element.
+ */
+export const NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION = `/* oxi-active-username-focus-probe */ (() => {
+  ${SAME_ORIGIN_IFRAME_HELPER}
+  ${DEEP_HIT_TEST_HELPER}
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    if (hasZeroOpacityInChain(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.left + rect.width > 0 &&
+      rect.top + rect.height > 0 &&
+      !(rect.width <= 2 && rect.height <= 2)
+    );
+  };
+  const isPasswordInput = (el) => {
+    if (!el || el.tagName !== "INPUT") return false;
+    const t = String(el.type || el.getAttribute("type") || "").toLowerCase();
+    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    return t === "password" || ac.includes("current-password") || ac.includes("new-password");
+  };
+  const SECRET_INPUT_RE = /\\b(pass(word|wd|code|phrase)?|pwd|secret|token|pin|cvv|cvc|ssn|otp|2fa|mfa|totp|security[-_ ]?code)\\b/i;
+  const isSecretInput = (el) => {
+    const attrs = [
+      String(el.getAttribute("autocomplete") || ""),
+      String(el.getAttribute("name") || ""),
+      String(el.getAttribute("id") || ""),
+      String(el.getAttribute("placeholder") || ""),
+      String(el.getAttribute("aria-label") || ""),
+    ].join(" ");
+    return (
+      attrs.toLowerCase().includes("password") ||
+      SECRET_INPUT_RE.test(attrs) ||
+      SECRET_INPUT_RE.test(attrs.replace(/[_-]+/g, " "))
+    );
+  };
+  const deepActiveWithOffset = () => {
+    let active = document.activeElement || null;
+    let ox = 0;
+    let oy = 0;
+    const visited = new Set();
+    for (let depth = 0; depth < 32 && active; depth += 1) {
+      if (visited.has(active)) break;
+      visited.add(active);
+      if (
+        active.shadowRoot &&
+        active.shadowRoot.activeElement &&
+        active.shadowRoot.activeElement !== active
+      ) {
+        active = active.shadowRoot.activeElement;
+        continue;
+      }
+      if (active.tagName === "IFRAME") {
+        let frameDoc = null;
+        try {
+          frameDoc = active.contentDocument;
+        } catch {
+          frameDoc = null;
+        }
+        if (isSameOriginFrameDoc(active, frameDoc) && frameDoc.activeElement) {
+          const rect = active.getBoundingClientRect();
+          ox += rect.left;
+          oy += rect.top;
+          active = frameDoc.activeElement;
+          continue;
+        }
+      }
+      break;
+    }
+    return { active, ox, oy };
+  };
+  const { active, ox, oy } = deepActiveWithOffset();
+  if (!active || active.tagName !== "INPUT" || isPasswordInput(active) || isSecretInput(active)) {
+    return { present: false, focused: false, readyState: String(document.readyState || "complete") };
+  }
+  const type = String(active.type || active.getAttribute("type") || "text").toLowerCase();
+  if (
+    type === "hidden" ||
+    type === "submit" ||
+    type === "button" ||
+    type === "checkbox" ||
+    type === "radio" ||
+    type === "file" ||
+    type === "reset" ||
+    !isVisible(active)
+  ) {
+    return { present: false, focused: false, readyState: String(document.readyState || "complete") };
+  }
+  let unoccluded = true;
+  if (typeof document.elementFromPoint === "function") {
+    const r = active.getBoundingClientRect();
+    const hitResult = deepHitTest(Math.round(ox + r.left + r.width / 2), Math.round(oy + r.top + r.height / 2));
+    unoccluded = !hitResult.blocked && hitResult.hit !== null && isSameOrContained(active, hitResult.hit);
+  }
+  if (unoccluded && typeof active.select === "function") {
+    active.select();
+  }
+  return {
+    present: true,
+    focused: unoccluded,
+    readyState: String(document.readyState || "complete"),
+  };
+})()`;
+
+/**
+ * Strictly zero-secret active-focus, hit-test occlusion check, and selection helper for the
+ * visible password input during isolated resolver UI fill.
+ *
+ * SECURITY INVARIANT: NEVER reads `.value`, `.value.length`, `getAttribute("value")`,
+ * `.defaultValue`, cookies, storage, or HTML, and NEVER contains any credential string.
+ */
+export const NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION = `/* oxi-select-active-password */ (() => {
+  ${SAME_ORIGIN_IFRAME_HELPER}
+  ${DEEP_HIT_TEST_HELPER}
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    if (hasZeroOpacityInChain(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.left + rect.width > 0 &&
+      rect.top + rect.height > 0 &&
+      !(rect.width <= 2 && rect.height <= 2)
+    );
+  };
+  const isPasswordInput = (el) => {
+    if (!el || el.tagName !== "INPUT") return false;
+    const t = String(el.type || el.getAttribute("type") || "").toLowerCase();
+    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    return t === "password" || ac.includes("current-password") || ac.includes("new-password");
+  };
+  const deepActiveElement = () => {
+    let active = document.activeElement || null;
+    const visited = new Set();
+    for (let depth = 0; depth < 32 && active; depth += 1) {
+      if (visited.has(active)) break;
+      visited.add(active);
+      if (
+        active.shadowRoot &&
+        active.shadowRoot.activeElement &&
+        active.shadowRoot.activeElement !== active
+      ) {
+        active = active.shadowRoot.activeElement;
+        continue;
+      }
+      if (active.tagName === "IFRAME") {
+        let frameDoc = null;
+        try {
+          frameDoc = active.contentDocument;
+        } catch {
+          frameDoc = null;
+        }
+        if (isSameOriginFrameDoc(active, frameDoc) && frameDoc.activeElement) {
+          active = frameDoc.activeElement;
+          continue;
+        }
+      }
+      break;
+    }
+    return active;
+  };
+  const roots = [{ root: document, ox: 0, oy: 0 }];
+  const seenRoots = new Set([document]);
+  let visiblePasswordEl = null;
+  let pwOx = 0;
+  let pwOy = 0;
+  for (let i = 0; i < roots.length && visiblePasswordEl === null; i += 1) {
+    const { root, ox, oy } = roots[i];
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot && !seenRoots.has(el.shadowRoot)) {
+        seenRoots.add(el.shadowRoot);
+        roots.push({ root: el.shadowRoot, ox, oy });
+      }
+      if (el.tagName === "IFRAME") {
+        let doc = null;
+        try {
+          doc = el.contentDocument;
+        } catch {
+          doc = null;
+        }
+        if (isSameOriginFrameDoc(el, doc) && doc && !seenRoots.has(doc)) {
+          const rect = el.getBoundingClientRect();
+          seenRoots.add(doc);
+          roots.push({ root: doc, ox: ox + rect.left, oy: oy + rect.top });
+        }
+      }
+    }
+    for (const input of root.querySelectorAll("input")) {
+      if (isPasswordInput(input) && isVisible(input)) {
+        visiblePasswordEl = input;
+        pwOx = ox;
+        pwOy = oy;
+        break;
+      }
+    }
+  }
+  const activeEl = deepActiveElement();
+  const present = visiblePasswordEl !== null;
+  let focused = present && activeEl !== null && activeEl === visiblePasswordEl;
+  if (focused && typeof document.elementFromPoint === "function") {
+    const r = visiblePasswordEl.getBoundingClientRect();
+    const hitResult = deepHitTest(
+      Math.round(pwOx + r.left + r.width / 2),
+      Math.round(pwOy + r.top + r.height / 2),
+    );
+    focused =
+      !hitResult.blocked &&
+      hitResult.hit !== null &&
+      isSameOrContained(visiblePasswordEl, hitResult.hit);
+  }
+  if (focused && typeof visiblePasswordEl.select === "function") {
+    visiblePasswordEl.select();
+  }
+  return {
+    present,
+    focused,
+    readyState: String(document.readyState || "complete"),
+  };
+})()`;
+
 function parsePoint(value: unknown): Point | null {
   return isObject(value) && typeof value.x === "number" && typeof value.y === "number"
     ? { x: value.x, y: value.y }
@@ -1188,12 +1433,35 @@ function parseActivePasswordFocusProbe(raw: unknown): ActivePasswordFocusProbe |
   };
 }
 
+function parseActiveInputFocusProbe(raw: unknown): ActiveInputFocusProbe | null {
+  if (!isObject(raw)) {
+    return null;
+  }
+  if (typeof raw.present !== "boolean" || typeof raw.focused !== "boolean") {
+    return null;
+  }
+  return {
+    present: raw.present,
+    focused: raw.focused,
+    readyState: typeof raw.readyState === "string" ? raw.readyState : "loading",
+  };
+}
+
 function formAttemptKey(rawUrl: string): string {
   if (!URL.canParse(rawUrl)) {
     return rawUrl;
   }
   const parsed = new URL(rawUrl);
   return `${parsed.origin}${parsed.pathname}`;
+}
+
+function isSameLoginPageUrl(currentUrl: string, targetLoginUrl: string): boolean {
+  if (!URL.canParse(currentUrl) || !URL.canParse(targetLoginUrl)) {
+    return false;
+  }
+  const current = new URL(currentUrl);
+  const target = new URL(targetLoginUrl);
+  return current.origin === target.origin && current.pathname === target.pathname;
 }
 
 function parseProbe(raw: unknown): LoginPageProbe {
@@ -1361,108 +1629,14 @@ export async function runAuthorizedLogin(
     deps.sleep === undefined ? defaultSleep(ms, deps.signal) : deps.sleep(ms);
   const pollStepMs = deps.pollStepMs ?? POLL_STEP_MS;
   const autofillPollMs = deps.autofillPollMs ?? AUTOFILL_POLL_MS;
+  const spaSettleMs = deps.spaSettleMs ?? SPA_SETTLE_MS;
   const startedAt = now();
 
-  // 1. Validate origin, bounded auth hops, login_url, authenticated_url_prefix, account_hint, purpose, grants, timeout.
-  const canonicalOrigin = parseAllowedOrigin(request.allowedOrigin, deps.protectedDomains);
-  const allowedAuthOrigins = parseAllowedAuthOrigins(
-    request.allowedAuthOrigins,
-    canonicalOrigin,
-    deps.protectedDomains,
-  );
-  const loginUrl = validateLoginUrl(
-    request.loginUrl,
-    canonicalOrigin,
-    deps.protectedDomains,
-    allowedAuthOrigins,
-  );
-  const normalizedAuthPrefix = normalizeAuthenticatedUrlPrefix(
-    request.authenticatedUrlPrefix,
-    canonicalOrigin,
-    deps.protectedDomains,
-  );
-  const accountHint =
-    request.accountHint === undefined ? undefined : validateAccountHint(request.accountHint);
-  validateOwnerTabPurpose(request.purpose);
-  const grants = validateRoutineConsentGrants(
-    request.allowedRoutineConsents,
-    canonicalOrigin,
-    deps.protectedDomains,
-    allowedAuthOrigins,
-  );
-  const timeoutMs = clampLoginTimeoutMs(request.timeoutMs);
-  const deadline = startedAt + timeoutMs;
-
-  const attachedTabs = new Set<number>();
-  let autofillUsed = false;
-  let consentAccepted = false;
-  let recoveredPopup = false;
-  let twoStepSubmitted = false;
-  let passwordSubmitted = false;
-  const handledConsentKeys = new Set<string>();
-  const nativePopupAttempted = new Set<string>();
+  // Keep any host-resolved credential strictly ephemeral and wipe unconditionally in finally.
+  let credential = request.credential;
+  const resolverCredentialId = credential?.credentialId;
   let restoreActiveTabId: number | undefined;
-
-  const isAllowedIntermediateUrl = (candidateUrl: string): boolean =>
-    matchesAnyAllowedOrigin(
-      candidateUrl,
-      canonicalOrigin,
-      allowedAuthOrigins,
-      deps.protectedDomains,
-    );
-
-  const accountHintMismatch = (p: LoginPageProbe): boolean => {
-    if (accountHint === undefined) {
-      return false;
-    }
-    const expected = accountHint.trim().toLowerCase();
-    if (p.lockedAccountConflict === true) {
-      return true;
-    }
-    if (p.visibleUsername !== null) {
-      const filled = p.visibleUsername.value.trim();
-      if (filled.length > 0 && filled.toLowerCase() !== expected) {
-        return true;
-      }
-    }
-    if (p.lockedAccountIdentifier !== null) {
-      const locked = p.lockedAccountIdentifier.trim();
-      if (locked.length > 0 && locked.toLowerCase() !== expected) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const checkAbort = (): void => {
-    if (deps.signal.aborted) {
-      throw new ExtensionError("browser_unavailable", "authorized login aborted");
-    }
-  };
-
-  const remainingMs = (): number => Math.max(0, deadline - now());
-
-  const ensureAttached = async (tabId: number): Promise<void> => {
-    checkAbort();
-    if (attachedTabs.has(tabId)) {
-      return;
-    }
-    try {
-      await withTimeout(
-        deps.api.debugger.attach({ tabId }, DEBUGGER_VERSION),
-        Math.min(ATTACH_TIMEOUT_MS, Math.max(500, remainingMs())),
-        "login debugger attach",
-      );
-      attachedTabs.add(tabId);
-    } catch (error) {
-      const msg = describeError(error).toLowerCase();
-      if (msg.includes("already attached")) {
-        attachedTabs.add(tabId);
-        return;
-      }
-      throw error;
-    }
-  };
+  const attachedTabs = new Set<number>();
 
   const detachOne = async (tabId: number): Promise<void> => {
     attachedTabs.delete(tabId);
@@ -1484,319 +1658,632 @@ export async function runAuthorizedLogin(
     await Promise.allSettled([...ids].map((id) => detachOne(id)));
   };
 
-  const getTab = async (tabId: number): Promise<ChromeTab> => {
-    checkAbort();
-    return withTimeout(
-      deps.api.tabs.get(tabId),
-      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
-      "login tab get",
-    );
-  };
-
-  const assertNotProtected = (url: string): void => {
-    if (url !== "" && (isRestrictedUrl(url) || isUrlProtected(url, deps.protectedDomains))) {
-      throw new ExtensionError("protected_domain", "blocked on a protected domain or browser page");
-    }
-  };
-
-  const probeTab = async (tabId: number): Promise<LoginPageProbe> => {
-    await ensureAttached(tabId);
-    const response = await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-        expression: NON_SECRET_LOGIN_PROBE_EXPRESSION,
-        returnByValue: true,
-      }),
-      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
-      "login DOM probe",
-    );
-    const value =
-      isObject(response) && isObject(response.result) ? response.result.value : undefined;
-    return parseProbe(value);
-  };
-
-  const probeActivePasswordFocus = async (
-    tabId: number,
-  ): Promise<ActivePasswordFocusProbe | null> => {
-    await ensureAttached(tabId);
-    const response = await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-        expression: NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
-        returnByValue: true,
-      }),
-      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
-      "login active password focus probe",
-    ).catch(() => undefined);
-    const value =
-      isObject(response) && isObject(response.result) ? response.result.value : undefined;
-    return parseActivePasswordFocusProbe(value);
-  };
-
-  const dispatchKey = async (
-    tabId: number,
-    key: string,
-    code: string,
-    virtualKeyCode: number,
-  ): Promise<void> => {
-    await ensureAttached(tabId);
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key,
-        code,
-        windowsVirtualKeyCode: virtualKeyCode,
-        nativeVirtualKeyCode: virtualKeyCode,
-      }),
-      COMMAND_TIMEOUT_MS,
-      `login ${key} keydown`,
-    );
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key,
-        code,
-        windowsVirtualKeyCode: virtualKeyCode,
-        nativeVirtualKeyCode: virtualKeyCode,
-      }),
-      COMMAND_TIMEOUT_MS,
-      `login ${key} keyup`,
-    );
-  };
-
-  const dispatchClick = async (tabId: number, point: Point): Promise<void> => {
-    await ensureAttached(tabId);
-    const base = { x: point.x, y: point.y, button: "left", clickCount: 1 };
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
-        ...base,
-        type: "mousePressed",
-        buttons: 1,
-      }),
-      COMMAND_TIMEOUT_MS,
-      "login mousePressed",
-    );
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
-        ...base,
-        type: "mouseReleased",
-        buttons: 0,
-      }),
-      COMMAND_TIMEOUT_MS,
-      "login mouseReleased",
-    );
-  };
-
-  const enterUsernameStep1 = async (
-    tabId: number,
-    field: UsernameFieldProbe,
-    hint: string,
-  ): Promise<void> => {
-    await dispatchClick(tabId, { x: field.x, y: field.y });
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-        expression: SELECT_NON_PASSWORD_USERNAME_EXPRESSION,
-        returnByValue: true,
-      }),
-      COMMAND_TIMEOUT_MS,
-      "select username field",
-    );
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key: "Backspace",
-        code: "Backspace",
-        windowsVirtualKeyCode: 8,
-        nativeVirtualKeyCode: 8,
-      }),
-      COMMAND_TIMEOUT_MS,
-      "clear username keydown",
-    );
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "Backspace",
-        code: "Backspace",
-        windowsVirtualKeyCode: 8,
-        nativeVirtualKeyCode: 8,
-      }),
-      COMMAND_TIMEOUT_MS,
-      "clear username keyup",
-    );
-    await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Input.insertText", { text: hint }),
-      COMMAND_TIMEOUT_MS,
-      "insert account hint",
-    );
-  };
-
-  const waitForTabLoad = async (tabId: number, maxWaitMs: number): Promise<ChromeTab> => {
-    const end = Math.min(deadline, now() + maxWaitMs);
-    for (;;) {
-      checkAbort();
-      const tab = await getTab(tabId);
-      const url = currentTabUrl(tab);
-      assertNotProtected(url);
-      if (tab.status !== "loading" && url !== "" && url !== "about:blank") {
-        return tab;
-      }
-      if (now() >= end) {
-        return tab;
-      }
-      await sleep(Math.min(pollStepMs, Math.max(10, end - now())));
-    }
-  };
-
-  const buildReport = (
-    tabId: number,
-    outcome: AuthorizedLoginOutcome,
-    handoffReason: AuthorizedLoginHandoffReason | null,
-    settledUrl: string,
-  ): LoginRunResult => {
-    const { finalOrigin, finalPath } = sanitizeFinalUrlMetadata(settledUrl, deps.protectedDomains);
-    const report: AuthorizedLoginReport = {
-      session_id: request.proof.sessionId,
-      tab_id: tabId,
-      outcome,
-      handoff_reason: handoffReason,
-      final_origin: finalOrigin,
-      final_path: finalPath,
-      autofill_used: autofillUsed,
-      consent_accepted: consentAccepted,
-      recovered_popup: recoveredPopup,
-      elapsed_ms: Math.max(0, now() - startedAt),
-    };
-    return handoffReason === null
-      ? { report }
-      : { report, handoffMessage: safeHandoffMessage(handoffReason) };
-  };
-
-  const finishSuccess = async (
-    settledTabId: number,
-    outcome: "already_authenticated" | "authenticated",
-    settledUrl: string,
-  ): Promise<LoginRunResult> => {
-    // Verified Post-Auth Release Gate step 4 & 5:
-    // Close lingering temporary login popups (and unused primary tab if popup became the auth tab)
-    // and strictly detach ALL internal debuggers BEFORE returning to release blindLoginTabs.
-    const popups = deps.getSpawnedPopupTabs();
-    const tabsToClose = new Set<number>();
-    for (const popupId of popups) {
-      if (popupId !== settledTabId) {
-        tabsToClose.add(popupId);
-      }
-    }
-    if (settledTabId !== primaryTabId && createdForLogin) {
-      tabsToClose.add(primaryTabId);
-    }
-    await detachAll();
-    for (const closeId of tabsToClose) {
-      await deps.closeTab(closeId).catch(() => undefined);
-    }
-    return buildReport(settledTabId, outcome, null, settledUrl);
-  };
-
-  const finishHandoff = async (
-    tabId: number,
-    reason: AuthorizedLoginHandoffReason,
-    settledUrl: string,
-  ): Promise<LoginRunResult> => {
-    await detachAll();
-    return buildReport(tabId, "owner_handoff_required", reason, settledUrl);
-  };
-
-  const verifyConsentClickTarget = async (
-    tabId: number,
-    x: number,
-    y: number,
-    expectedButtonLabel: string,
-  ): Promise<boolean> => {
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      return false;
-    }
-    await ensureAttached(tabId);
-    const response = await withTimeout(
-      deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-        expression: buildConsentHitTestExpression(x, y, expectedButtonLabel),
-        returnByValue: true,
-      }),
-      Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
-      "consent click hit-test",
-    );
-    const val = isObject(response) && isObject(response.result) ? response.result.value : undefined;
-    if (!isObject(val) || val.ok !== true || typeof val.label !== "string") {
-      return false;
-    }
-    if (normalizeVisibleText(val.label) !== normalizeVisibleText(expectedButtonLabel)) {
-      return false;
-    }
-    if (containsMaterialConsentTerm(val.label)) {
-      return false;
-    }
-    return true;
-  };
-
-  const isVerifiedSafeAuthenticated = (url: string, probe: LoginPageProbe): boolean =>
-    matchesOwnerTabUrl(url, canonicalOrigin, normalizedAuthPrefix, deps.protectedDomains) &&
-    probe.readyState === "complete" &&
-    probe.anyPasswordInputCount === 0 &&
-    probe.opaqueIframeCount === 0 &&
-    !probe.mfaDetected &&
-    probe.consentGate === null;
-
-  const inspectConsentAndMaybeClick = async (
-    tabId: number,
-    url: string,
-    probe: LoginPageProbe,
-  ): Promise<
-    | { readonly status: "none" }
-    | { readonly status: "clicked" }
-    | { readonly status: "handoff"; readonly result: LoginRunResult }
-  > => {
-    const gate = probe.consentGate;
-    if (gate === null) {
-      return { status: "none" };
-    }
-    const origin = URL.canParse(url) ? new URL(url).origin : "";
-    const evalResult = evaluateConsentGate(
-      gate,
-      origin,
+  try {
+    // 1. Validate origin, bounded auth hops, login_url, authenticated_url_prefix, account_hint, purpose, grants, timeout.
+    const canonicalOrigin = parseAllowedOrigin(request.allowedOrigin, deps.protectedDomains);
+    const allowedAuthOrigins = parseAllowedAuthOrigins(
+      request.allowedAuthOrigins,
       canonicalOrigin,
-      grants,
+      deps.protectedDomains,
+    );
+    const loginUrl = validateLoginUrl(
+      request.loginUrl,
+      canonicalOrigin,
+      deps.protectedDomains,
       allowedAuthOrigins,
     );
-    if (evalResult.action === "handoff_material") {
-      return {
-        status: "handoff",
-        result: await finishHandoff(tabId, "material_consent_required", url),
-      };
-    }
-    const key = `${tabId}:${evalResult.grant.scope}:${evalResult.grant.button_label.toLowerCase()}`;
-    if (handledConsentKeys.has(key)) {
-      return {
-        status: "handoff",
-        result: await finishHandoff(tabId, "material_consent_required", url),
-      };
-    }
-    const hitVerified = await verifyConsentClickTarget(
-      tabId,
-      evalResult.button.x,
-      evalResult.button.y,
-      evalResult.grant.button_label,
-    ).catch(() => false);
-    if (!hitVerified) {
-      return {
-        status: "handoff",
-        result: await finishHandoff(tabId, "material_consent_required", url),
-      };
-    }
-    handledConsentKeys.add(key);
-    await dispatchClick(tabId, { x: evalResult.button.x, y: evalResult.button.y });
-    consentAccepted = true;
-    await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
-    return { status: "clicked" };
-  };
+    const normalizedAuthPrefix = normalizeAuthenticatedUrlPrefix(
+      request.authenticatedUrlPrefix,
+      canonicalOrigin,
+      deps.protectedDomains,
+    );
+    const accountHint =
+      request.accountHint === undefined ? undefined : validateAccountHint(request.accountHint);
+    validateOwnerTabPurpose(request.purpose);
+    const grants = validateRoutineConsentGrants(
+      request.allowedRoutineConsents,
+      canonicalOrigin,
+      deps.protectedDomains,
+      allowedAuthOrigins,
+    );
+    const timeoutMs = clampLoginTimeoutMs(request.timeoutMs);
+    const deadline = startedAt + timeoutMs;
 
-  try {
-    // 2. Already-Authenticated Fast Path (zero navigation, zero extra POST)
+    let resolvedMatchedOrigin: string | undefined;
+    if (credential !== undefined) {
+      resolvedMatchedOrigin = parseAllowedOrigin(credential.matchedOrigin, deps.protectedDomains);
+      if (
+        resolvedMatchedOrigin !== canonicalOrigin &&
+        !allowedAuthOrigins.includes(resolvedMatchedOrigin)
+      ) {
+        throw new ExtensionError(
+          "invalid_configuration",
+          "credential matched_origin must match allowed_origin or allowed_auth_origins",
+        );
+      }
+    }
+
+    let autofillUsed = false;
+    let credentialSource: AuthorizedLoginCredentialSource = "none";
+    let consentAccepted = false;
+    let recoveredPopup = false;
+    let twoStepSubmitted = false;
+    let passwordSubmitted = false;
+    let passwordSubmittedAt = 0;
+    let resolverFillAttempted = false;
+    let lastSubmittedUrlKey: string | undefined;
+    const handledConsentKeys = new Set<string>();
+    const nativePopupAttempted = new Set<string>();
+
+    const isAllowedIntermediateUrl = (candidateUrl: string): boolean =>
+      matchesAnyAllowedOrigin(
+        candidateUrl,
+        canonicalOrigin,
+        allowedAuthOrigins,
+        deps.protectedDomains,
+      );
+
+    const liveCanonicalOrigin = (candidateUrl: string): string | undefined => {
+      if (
+        candidateUrl === "" ||
+        isRestrictedUrl(candidateUrl) ||
+        isUrlProtected(candidateUrl, deps.protectedDomains) ||
+        !URL.canParse(candidateUrl)
+      ) {
+        return undefined;
+      }
+      const parsed = new URL(candidateUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return undefined;
+      }
+      try {
+        return parseAllowedOrigin(parsed.origin, deps.protectedDomains);
+      } catch {
+        return undefined;
+      }
+    };
+
+    const accountHintMismatch = (p: LoginPageProbe): boolean => {
+      if (accountHint === undefined) {
+        return false;
+      }
+      const expected = accountHint.trim().toLowerCase();
+      if (p.lockedAccountConflict === true) {
+        return true;
+      }
+      if (p.visibleUsername !== null) {
+        const filled = p.visibleUsername.value.trim();
+        if (filled.length > 0 && filled.toLowerCase() !== expected) {
+          return true;
+        }
+      }
+      if (p.lockedAccountIdentifier !== null) {
+        const locked = p.lockedAccountIdentifier.trim();
+        if (locked.length > 0 && locked.toLowerCase() !== expected) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const checkAbort = (): void => {
+      if (deps.signal.aborted) {
+        throw new ExtensionError("browser_unavailable", "authorized login aborted");
+      }
+    };
+
+    const remainingMs = (): number => Math.max(0, deadline - now());
+
+    const ensureAttached = async (tabId: number): Promise<void> => {
+      checkAbort();
+      if (attachedTabs.has(tabId)) {
+        return;
+      }
+      try {
+        await withTimeout(
+          deps.api.debugger.attach({ tabId }, DEBUGGER_VERSION),
+          Math.min(ATTACH_TIMEOUT_MS, Math.max(500, remainingMs())),
+          "login debugger attach",
+        );
+        attachedTabs.add(tabId);
+      } catch (error) {
+        const msg = describeError(error).toLowerCase();
+        if (msg.includes("already attached")) {
+          attachedTabs.add(tabId);
+          return;
+        }
+        throw error;
+      }
+    };
+
+    const getTab = async (tabId: number): Promise<ChromeTab> => {
+      checkAbort();
+      return withTimeout(
+        deps.api.tabs.get(tabId),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "login tab get",
+      );
+    };
+
+    const assertNotProtected = (url: string): void => {
+      if (url !== "" && (isRestrictedUrl(url) || isUrlProtected(url, deps.protectedDomains))) {
+        throw new ExtensionError(
+          "protected_domain",
+          "blocked on a protected domain or browser page",
+        );
+      }
+    };
+
+    const probeTab = async (tabId: number): Promise<LoginPageProbe> => {
+      await ensureAttached(tabId);
+      const response = await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: NON_SECRET_LOGIN_PROBE_EXPRESSION,
+          returnByValue: true,
+        }),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "login DOM probe",
+      );
+      const value =
+        isObject(response) && isObject(response.result) ? response.result.value : undefined;
+      return parseProbe(value);
+    };
+
+    const probeActivePasswordFocus = async (
+      tabId: number,
+    ): Promise<ActivePasswordFocusProbe | null> => {
+      await ensureAttached(tabId);
+      const response = await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: NON_SECRET_ACTIVE_PASSWORD_FOCUS_EXPRESSION,
+          returnByValue: true,
+        }),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "login active password focus probe",
+      ).catch(() => undefined);
+      const value =
+        isObject(response) && isObject(response.result) ? response.result.value : undefined;
+      return parseActivePasswordFocusProbe(value);
+    };
+
+    const probeAndSelectActiveUsername = async (
+      tabId: number,
+    ): Promise<ActiveInputFocusProbe | null> => {
+      await ensureAttached(tabId);
+      const response = await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: NON_SECRET_ACTIVE_USERNAME_FOCUS_EXPRESSION,
+          returnByValue: true,
+        }),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "login active username focus probe",
+      ).catch(() => undefined);
+      const value =
+        isObject(response) && isObject(response.result) ? response.result.value : undefined;
+      return parseActiveInputFocusProbe(value);
+    };
+
+    const probeAndSelectActivePassword = async (
+      tabId: number,
+    ): Promise<ActiveInputFocusProbe | null> => {
+      await ensureAttached(tabId);
+      const response = await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: NON_SECRET_SELECT_ACTIVE_PASSWORD_EXPRESSION,
+          returnByValue: true,
+        }),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "login select active password probe",
+      ).catch(() => undefined);
+      const value =
+        isObject(response) && isObject(response.result) ? response.result.value : undefined;
+      return parseActiveInputFocusProbe(value);
+    };
+
+    const bringTabToFrontForFocus = async (tabId: number, currentTab: ChromeTab): Promise<void> => {
+      if (!currentTab.active) {
+        const activeTabs = await deps.api.tabs.query({ active: true }).catch(() => []);
+        const prevActive = activeTabs.find(
+          (candidate) => candidate.windowId === currentTab.windowId && candidate.id !== tabId,
+        );
+        if (restoreActiveTabId === undefined && prevActive?.id !== undefined) {
+          restoreActiveTabId = prevActive.id;
+        }
+        await withTimeout(
+          deps.api.tabs.update(tabId, { active: true }),
+          COMMAND_TIMEOUT_MS,
+          "activate login tab",
+        ).catch(() => undefined);
+      }
+      await withTimeout(
+        deps.api.windows.update(currentTab.windowId, { focused: true }),
+        COMMAND_TIMEOUT_MS,
+        "focus login window",
+      ).catch(() => undefined);
+      await ensureAttached(tabId);
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Page.bringToFront", {}),
+        COMMAND_TIMEOUT_MS,
+        "bring login tab to front",
+      ).catch(() => undefined);
+      await sleep(Math.min(NATIVE_ACTIVATE_SETTLE_MS, remainingMs()));
+    };
+
+    const dispatchKey = async (
+      tabId: number,
+      key: string,
+      code: string,
+      virtualKeyCode: number,
+    ): Promise<void> => {
+      await ensureAttached(tabId);
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key,
+          code,
+          windowsVirtualKeyCode: virtualKeyCode,
+          nativeVirtualKeyCode: virtualKeyCode,
+        }),
+        COMMAND_TIMEOUT_MS,
+        `login ${key} keydown`,
+      );
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key,
+          code,
+          windowsVirtualKeyCode: virtualKeyCode,
+          nativeVirtualKeyCode: virtualKeyCode,
+        }),
+        COMMAND_TIMEOUT_MS,
+        `login ${key} keyup`,
+      );
+    };
+
+    const dispatchClick = async (tabId: number, point: Point): Promise<void> => {
+      await ensureAttached(tabId);
+      const base = { x: point.x, y: point.y, button: "left", clickCount: 1 };
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+          ...base,
+          type: "mousePressed",
+          buttons: 1,
+        }),
+        COMMAND_TIMEOUT_MS,
+        "login mousePressed",
+      );
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+          ...base,
+          type: "mouseReleased",
+          buttons: 0,
+        }),
+        COMMAND_TIMEOUT_MS,
+        "login mouseReleased",
+      );
+    };
+
+    const enterUsernameStep1 = async (
+      tabId: number,
+      field: UsernameFieldProbe,
+      hint: string,
+    ): Promise<void> => {
+      await dispatchClick(tabId, { x: field.x, y: field.y });
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: SELECT_NON_PASSWORD_USERNAME_EXPRESSION,
+          returnByValue: true,
+        }),
+        COMMAND_TIMEOUT_MS,
+        "select username field",
+      );
+      await dispatchKey(tabId, "Backspace", "Backspace", 8);
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Input.insertText", { text: hint }),
+        COMMAND_TIMEOUT_MS,
+        "insert account hint",
+      );
+    };
+
+    const fillResolverUsername = async (
+      tabId: number,
+      currentTab: ChromeTab,
+      field: UsernameFieldProbe,
+      username: string,
+    ): Promise<boolean> => {
+      await dispatchClick(tabId, { x: field.x, y: field.y });
+      let focus = await probeAndSelectActiveUsername(tabId);
+      if (focus === null || !focus.focused) {
+        if (!currentTab.active) {
+          await bringTabToFrontForFocus(tabId, currentTab);
+          checkAbort();
+          await dispatchClick(tabId, { x: field.x, y: field.y });
+          focus = await probeAndSelectActiveUsername(tabId);
+        }
+      }
+      if (focus === null || !focus.present || !focus.focused) {
+        return false;
+      }
+      await dispatchKey(tabId, "Backspace", "Backspace", 8);
+      await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Input.insertText", { text: username }),
+        COMMAND_TIMEOUT_MS,
+        "insert resolver username",
+      );
+      return true;
+    };
+
+    const waitForTabLoad = async (tabId: number, maxWaitMs: number): Promise<ChromeTab> => {
+      const end = Math.min(deadline, now() + maxWaitMs);
+      for (;;) {
+        checkAbort();
+        const tab = await getTab(tabId);
+        const url = currentTabUrl(tab);
+        assertNotProtected(url);
+        if (tab.status !== "loading" && url !== "" && url !== "about:blank") {
+          return tab;
+        }
+        if (now() >= end) {
+          return tab;
+        }
+        await sleep(Math.min(pollStepMs, Math.max(10, end - now())));
+      }
+    };
+
+    const buildReport = (
+      tabId: number,
+      outcome: AuthorizedLoginOutcome,
+      handoffReason: AuthorizedLoginHandoffReason | null,
+      settledUrl: string,
+    ): LoginRunResult => {
+      const { finalOrigin, finalPath } = sanitizeFinalUrlMetadata(
+        settledUrl,
+        deps.protectedDomains,
+      );
+      const reportSource: AuthorizedLoginCredentialSource =
+        outcome === "authenticated"
+          ? credentialSource === "resolver"
+            ? "resolver"
+            : autofillUsed
+              ? "native_autofill"
+              : "none"
+          : "none";
+      const reportCredentialId =
+        outcome === "authenticated" && reportSource === "resolver"
+          ? resolverCredentialId
+          : undefined;
+      const report: AuthorizedLoginReport = {
+        session_id: request.proof.sessionId,
+        tab_id: tabId,
+        outcome,
+        handoff_reason: handoffReason,
+        final_origin: finalOrigin,
+        final_path: finalPath,
+        autofill_used: autofillUsed,
+        consent_accepted: consentAccepted,
+        recovered_popup: recoveredPopup,
+        elapsed_ms: Math.max(0, now() - startedAt),
+        credential_source: reportSource,
+        ...(reportCredentialId === undefined ? {} : { credential_id: reportCredentialId }),
+      };
+      return handoffReason === null
+        ? { report }
+        : { report, handoffMessage: safeHandoffMessage(handoffReason) };
+    };
+
+    const finishSuccess = async (
+      settledTabId: number,
+      outcome: "already_authenticated" | "authenticated",
+      settledUrl: string,
+    ): Promise<LoginRunResult> => {
+      // Verified Post-Auth Release Gate step 4 & 5:
+      // Close lingering temporary login popups (and unused primary tab if popup became the auth tab)
+      // and strictly detach ALL internal debuggers BEFORE returning to release blindLoginTabs.
+      const popups = deps.getSpawnedPopupTabs();
+      const tabsToClose = new Set<number>();
+      for (const popupId of popups) {
+        if (popupId !== settledTabId) {
+          tabsToClose.add(popupId);
+        }
+      }
+      if (settledTabId !== primaryTabId && createdForLogin) {
+        tabsToClose.add(primaryTabId);
+      }
+      await detachAll();
+      for (const closeId of tabsToClose) {
+        await deps.closeTab(closeId).catch(() => undefined);
+      }
+      return buildReport(settledTabId, outcome, null, settledUrl);
+    };
+
+    const finishHandoff = async (
+      tabId: number,
+      reason: AuthorizedLoginHandoffReason,
+      settledUrl: string,
+    ): Promise<LoginRunResult> => {
+      await detachAll();
+      return buildReport(tabId, "owner_handoff_required", reason, settledUrl);
+    };
+
+    const verifyConsentClickTarget = async (
+      tabId: number,
+      x: number,
+      y: number,
+      expectedButtonLabel: string,
+    ): Promise<boolean> => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return false;
+      }
+      await ensureAttached(tabId);
+      const response = await withTimeout(
+        deps.api.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: buildConsentHitTestExpression(x, y, expectedButtonLabel),
+          returnByValue: true,
+        }),
+        Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
+        "consent click hit-test",
+      );
+      const val =
+        isObject(response) && isObject(response.result) ? response.result.value : undefined;
+      if (!isObject(val) || val.ok !== true || typeof val.label !== "string") {
+        return false;
+      }
+      if (normalizeVisibleText(val.label) !== normalizeVisibleText(expectedButtonLabel)) {
+        return false;
+      }
+      if (containsMaterialConsentTerm(val.label)) {
+        return false;
+      }
+      return true;
+    };
+
+    const isVerifiedSafeAuthenticated = (url: string, probe: LoginPageProbe): boolean =>
+      matchesOwnerTabUrl(url, canonicalOrigin, normalizedAuthPrefix, deps.protectedDomains) &&
+      probe.readyState === "complete" &&
+      probe.anyPasswordInputCount === 0 &&
+      probe.opaqueIframeCount === 0 &&
+      !probe.mfaDetected &&
+      !probe.loginRejected &&
+      probe.consentGate === null &&
+      !(isSameLoginPageUrl(url, loginUrl) && !passwordSubmitted && probe.visibleUsername !== null);
+
+    const settleSameUrlSpa = async (
+      tabId: number,
+      initialUrl: string,
+      initialProbe: LoginPageProbe,
+      mode: "initial" | "post_submit",
+    ): Promise<{
+      readonly url: string;
+      readonly probe: LoginPageProbe;
+      readonly settled: boolean;
+      readonly wrongOrigin: boolean;
+    }> => {
+      const settleEnd = Math.min(deadline, now() + spaSettleMs);
+      const initialKey = formAttemptKey(initialUrl);
+      let latestUrl = initialUrl;
+      let latestProbe = initialProbe;
+      while (now() < settleEnd) {
+        await sleep(Math.min(pollStepMs, Math.max(10, settleEnd - now())));
+        checkAbort();
+        const liveTab = await getTab(tabId);
+        latestUrl = currentTabUrl(liveTab);
+        assertNotProtected(latestUrl);
+        if (!isAllowedIntermediateUrl(latestUrl)) {
+          return { url: latestUrl, probe: latestProbe, settled: false, wrongOrigin: true };
+        }
+        if (liveTab.status === "loading") {
+          continue;
+        }
+        latestProbe = await probeTab(tabId).catch(() => latestProbe);
+        if (formAttemptKey(latestUrl) !== initialKey) {
+          return { url: latestUrl, probe: latestProbe, settled: false, wrongOrigin: false };
+        }
+        if (
+          latestProbe.mfaDetected ||
+          latestProbe.loginRejected ||
+          latestProbe.consentGate !== null ||
+          latestProbe.anyPasswordInputCount > 0 ||
+          latestProbe.visiblePassword !== null ||
+          latestProbe.opaqueIframeCount > 0 ||
+          (mode === "initial" && latestProbe.visibleUsername !== null)
+        ) {
+          return { url: latestUrl, probe: latestProbe, settled: false, wrongOrigin: false };
+        }
+      }
+      return {
+        url: latestUrl,
+        probe: latestProbe,
+        settled: isVerifiedSafeAuthenticated(latestUrl, latestProbe),
+        wrongOrigin: false,
+      };
+    };
+
+    const verifyResolverPrefillGuards = async (
+      tabId: number,
+      probe: LoginPageProbe,
+    ): Promise<
+      | { readonly ok: true; readonly tab: ChromeTab; readonly url: string }
+      | {
+          readonly ok: false;
+          readonly reason: AuthorizedLoginHandoffReason;
+          readonly url: string;
+        }
+    > => {
+      const liveTab = await getTab(tabId);
+      const liveUrl = currentTabUrl(liveTab);
+      assertNotProtected(liveUrl);
+      if (!isAllowedIntermediateUrl(liveUrl)) {
+        return { ok: false, reason: "wrong_origin", url: liveUrl };
+      }
+      if (liveCanonicalOrigin(liveUrl) !== resolvedMatchedOrigin) {
+        return { ok: false, reason: "wrong_origin", url: liveUrl };
+      }
+      if (probe.opaqueIframeCount > 0) {
+        return { ok: false, reason: "no_saved_credential", url: liveUrl };
+      }
+      if (probe.mfaDetected) {
+        return { ok: false, reason: "user_presence_or_mfa_required", url: liveUrl };
+      }
+      if (probe.consentGate !== null) {
+        return { ok: false, reason: "material_consent_required", url: liveUrl };
+      }
+      return { ok: true, tab: liveTab, url: liveUrl };
+    };
+
+    const inspectConsentAndMaybeClick = async (
+      tabId: number,
+      url: string,
+      probe: LoginPageProbe,
+    ): Promise<
+      | { readonly status: "none" }
+      | { readonly status: "clicked" }
+      | { readonly status: "handoff"; readonly result: LoginRunResult }
+    > => {
+      const gate = probe.consentGate;
+      if (gate === null) {
+        return { status: "none" };
+      }
+      const origin = URL.canParse(url) ? new URL(url).origin : "";
+      const evalResult = evaluateConsentGate(
+        gate,
+        origin,
+        canonicalOrigin,
+        grants,
+        allowedAuthOrigins,
+      );
+      if (evalResult.action === "handoff_material") {
+        return {
+          status: "handoff",
+          result: await finishHandoff(tabId, "material_consent_required", url),
+        };
+      }
+      const key = `${tabId}:${evalResult.grant.scope}:${evalResult.grant.button_label.toLowerCase()}`;
+      if (handledConsentKeys.has(key)) {
+        return {
+          status: "handoff",
+          result: await finishHandoff(tabId, "material_consent_required", url),
+        };
+      }
+      const hitVerified = await verifyConsentClickTarget(
+        tabId,
+        evalResult.button.x,
+        evalResult.button.y,
+        evalResult.grant.button_label,
+      ).catch(() => false);
+      if (!hitVerified) {
+        return {
+          status: "handoff",
+          result: await finishHandoff(tabId, "material_consent_required", url),
+        };
+      }
+      handledConsentKeys.add(key);
+      await dispatchClick(tabId, { x: evalResult.button.x, y: evalResult.button.y });
+      consentAccepted = true;
+      await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
+      return { status: "clicked" };
+    };
+
+    // 2. Already-Authenticated Fast Path (zero navigation, zero extra POST, never touches credentials)
     let skipInitialLoginNavigation = false;
     const initialTab = await getTab(primaryTabId);
     const initialUrl = currentTabUrl(initialTab);
@@ -1835,7 +2322,19 @@ export async function runAuthorizedLogin(
           await waitForTabLoad(primaryTabId, Math.min(3_000, remainingMs()));
           skipInitialLoginNavigation = true;
         } else if (isVerifiedSafeAuthenticated(settledInitialUrl, probe)) {
-          return await finishSuccess(primaryTabId, "already_authenticated", settledInitialUrl);
+          if (isSameLoginPageUrl(settledInitialUrl, loginUrl)) {
+            const spa = await settleSameUrlSpa(primaryTabId, settledInitialUrl, probe, "initial");
+            if (spa.wrongOrigin) {
+              return await finishHandoff(primaryTabId, "wrong_origin", spa.url);
+            }
+            if (spa.settled) {
+              return await finishSuccess(primaryTabId, "already_authenticated", spa.url);
+            }
+            // Same-URL SPA mounted login/MFA/consent controls during the settle window.
+            skipInitialLoginNavigation = true;
+          } else {
+            return await finishSuccess(primaryTabId, "already_authenticated", settledInitialUrl);
+          }
         }
       }
     }
@@ -1949,10 +2448,44 @@ export async function runAuthorizedLogin(
         continue;
       }
 
-      // 4c. Verified Post-Auth Safe Release Gate
+      // 4c. Verified Post-Auth Safe Release Gate (with Same-URL SPA settle guards)
       if (isVerifiedSafeAuthenticated(url, probe)) {
+        const isUnchangedPreSubmitSpa =
+          !passwordSubmitted &&
+          !twoStepSubmitted &&
+          !consentAccepted &&
+          isSameLoginPageUrl(url, loginUrl);
+        if (isUnchangedPreSubmitSpa) {
+          const spa = await settleSameUrlSpa(primaryTabId, url, probe, "initial");
+          if (spa.wrongOrigin) {
+            return await finishHandoff(primaryTabId, "wrong_origin", spa.url);
+          }
+          if (spa.settled) {
+            return await finishSuccess(primaryTabId, "already_authenticated", spa.url);
+          }
+          continue;
+        }
+
+        const isUnchangedPostSubmitSpa =
+          passwordSubmitted &&
+          (isSameLoginPageUrl(url, loginUrl) || formAttemptKey(url) === lastSubmittedUrlKey);
+        if (isUnchangedPostSubmitSpa) {
+          const spa = await settleSameUrlSpa(primaryTabId, url, probe, "post_submit");
+          if (spa.wrongOrigin) {
+            return await finishHandoff(primaryTabId, "wrong_origin", spa.url);
+          }
+          if (spa.settled) {
+            return await finishSuccess(primaryTabId, "authenticated", spa.url);
+          }
+          continue;
+        }
+
         const outcome: "already_authenticated" | "authenticated" =
-          !autofillUsed && !consentAccepted && !twoStepSubmitted
+          !passwordSubmitted &&
+          !autofillUsed &&
+          credentialSource !== "resolver" &&
+          !consentAccepted &&
+          !twoStepSubmitted
             ? "already_authenticated"
             : "authenticated";
         return await finishSuccess(primaryTabId, outcome, url);
@@ -1965,7 +2498,15 @@ export async function runAuthorizedLogin(
         (probe.anyPasswordInputCount > 0 || probe.opaqueIframeCount > 0) &&
         passwordSubmitted
       ) {
-        return await finishHandoff(primaryTabId, "login_rejected", url);
+        const sameUrlPendingAsync =
+          !probe.loginRejected &&
+          (isSameLoginPageUrl(url, loginUrl) || formAttemptKey(url) === lastSubmittedUrlKey) &&
+          now() - passwordSubmittedAt < spaSettleMs;
+        if (!sameUrlPendingAsync) {
+          return await finishHandoff(primaryTabId, "login_rejected", url);
+        }
+        await sleep(Math.min(pollStepMs, remainingMs()));
+        continue;
       }
 
       // If we already submitted the password form, check rejection or wait for redirect/popup
@@ -1979,6 +2520,49 @@ export async function runAuthorizedLogin(
 
       // 5a. 2-step username-then-password flow (visible username, NO visible password)
       if (probe.visiblePassword === null && probe.visibleUsername !== null && !twoStepSubmitted) {
+        if (credential !== undefined) {
+          const guard = await verifyResolverPrefillGuards(primaryTabId, probe);
+          if (!guard.ok) {
+            return await finishHandoff(primaryTabId, guard.reason, guard.url);
+          }
+          if (probe.lockedAccountConflict === true) {
+            return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+          }
+          const resolverUsername = credential.username?.trim();
+          if (resolverUsername === undefined || resolverUsername.length === 0) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", guard.url);
+          }
+          if (
+            accountHint !== undefined &&
+            resolverUsername.toLowerCase() !== accountHint.trim().toLowerCase()
+          ) {
+            return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+          }
+          if (
+            probe.lockedAccountIdentifier !== null &&
+            probe.lockedAccountIdentifier.trim().toLowerCase() !== resolverUsername.toLowerCase()
+          ) {
+            return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+          }
+          if (probe.submitButton === null) {
+            return await finishHandoff(primaryTabId, "login_rejected", guard.url);
+          }
+          const focusedUser = await fillResolverUsername(
+            primaryTabId,
+            guard.tab,
+            probe.visibleUsername,
+            resolverUsername,
+          );
+          if (!focusedUser) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", guard.url);
+          }
+          await dispatchClick(primaryTabId, probe.submitButton);
+          twoStepSubmitted = true;
+          await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
+          await waitForTabLoad(primaryTabId, Math.min(3_000, remainingMs()));
+          continue;
+        }
+
         if (accountHintMismatch(probe)) {
           return await finishHandoff(primaryTabId, "account_picker_required", url);
         }
@@ -1998,9 +2582,145 @@ export async function runAuthorizedLogin(
 
       // 5b. 1-page or Step-2 password form (visible password input)
       if (probe.visiblePassword !== null) {
+        const initialPasswordField = probe.visiblePassword;
         let currentProbe = probe;
         if (accountHintMismatch(currentProbe)) {
           return await finishHandoff(primaryTabId, "account_picker_required", url);
+        }
+
+        // If Chrome already natively autofilled a matching credential, submit it directly.
+        const nativeAutofillMatches =
+          initialPasswordField.autofilled &&
+          (credential === undefined ||
+            credential.username === undefined ||
+            currentProbe.visibleUsername === null ||
+            currentProbe.visibleUsername.value.trim() === "" ||
+            currentProbe.visibleUsername.value.trim().toLowerCase() ===
+              credential.username.trim().toLowerCase());
+
+        if (credential !== undefined && !nativeAutofillMatches) {
+          if (resolverFillAttempted) {
+            return await finishHandoff(primaryTabId, "login_rejected", url);
+          }
+          const guard = await verifyResolverPrefillGuards(primaryTabId, currentProbe);
+          if (!guard.ok) {
+            return await finishHandoff(primaryTabId, guard.reason, guard.url);
+          }
+          if (currentProbe.lockedAccountConflict === true) {
+            return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+          }
+          const resolverUsername = credential.username?.trim();
+          if (
+            accountHint !== undefined &&
+            resolverUsername !== undefined &&
+            resolverUsername.length > 0 &&
+            resolverUsername.toLowerCase() !== accountHint.trim().toLowerCase()
+          ) {
+            return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+          }
+          if (currentProbe.lockedAccountIdentifier !== null) {
+            const lockedLower = currentProbe.lockedAccountIdentifier.trim().toLowerCase();
+            if (accountHint !== undefined && lockedLower !== accountHint.trim().toLowerCase()) {
+              return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+            }
+            if (
+              resolverUsername !== undefined &&
+              resolverUsername.length > 0 &&
+              lockedLower !== resolverUsername.toLowerCase()
+            ) {
+              return await finishHandoff(primaryTabId, "account_picker_required", guard.url);
+            }
+          }
+          if (currentProbe.submitButton === null) {
+            return await finishHandoff(primaryTabId, "login_rejected", guard.url);
+          }
+          if (currentProbe.visibleUsername !== null) {
+            if (resolverUsername === undefined || resolverUsername.length === 0) {
+              return await finishHandoff(primaryTabId, "no_saved_credential", guard.url);
+            }
+            const focusedUser = await fillResolverUsername(
+              primaryTabId,
+              guard.tab,
+              currentProbe.visibleUsername,
+              resolverUsername,
+            );
+            if (!focusedUser) {
+              return await finishHandoff(primaryTabId, "no_saved_credential", guard.url);
+            }
+          }
+
+          resolverFillAttempted = true;
+          await dispatchClick(primaryTabId, {
+            x: initialPasswordField.x,
+            y: initialPasswordField.y,
+          });
+          let pwSelect = await probeAndSelectActivePassword(primaryTabId);
+          if (pwSelect === null || !pwSelect.focused) {
+            if (!guard.tab.active) {
+              await bringTabToFrontForFocus(primaryTabId, guard.tab);
+              checkAbort();
+              await dispatchClick(primaryTabId, {
+                x: initialPasswordField.x,
+                y: initialPasswordField.y,
+              });
+              pwSelect = await probeAndSelectActivePassword(primaryTabId);
+            }
+          }
+
+          const preTypeTab = await getTab(primaryTabId);
+          const preTypeUrl = currentTabUrl(preTypeTab);
+          assertNotProtected(preTypeUrl);
+          if (liveCanonicalOrigin(preTypeUrl) !== resolvedMatchedOrigin) {
+            return await finishHandoff(primaryTabId, "wrong_origin", preTypeUrl);
+          }
+          if (pwSelect === null || !pwSelect.present || !pwSelect.focused) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", preTypeUrl);
+          }
+
+          // Clear any stale characters and insert the password strictly via CDP Input.insertText
+          // (never in Runtime.evaluate JS source, never reading .value or .value.length).
+          await dispatchKey(primaryTabId, "Backspace", "Backspace", 8);
+          await withTimeout(
+            deps.api.debugger.sendCommand({ tabId: primaryTabId }, "Input.insertText", {
+              text: credential.password,
+            }),
+            COMMAND_TIMEOUT_MS,
+            "insert resolver password",
+          );
+
+          const preSubmitTab = await getTab(primaryTabId);
+          const preSubmitUrl = currentTabUrl(preSubmitTab);
+          assertNotProtected(preSubmitUrl);
+          if (liveCanonicalOrigin(preSubmitUrl) !== resolvedMatchedOrigin) {
+            return await finishHandoff(primaryTabId, "wrong_origin", preSubmitUrl);
+          }
+          const postTypeFocus = await probeActivePasswordFocus(primaryTabId);
+          if (postTypeFocus === null || !postTypeFocus.present || !postTypeFocus.focused) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", preSubmitUrl);
+          }
+          const postFillProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+          if (postFillProbe.mfaDetected) {
+            return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", preSubmitUrl);
+          }
+          if (postFillProbe.opaqueIframeCount > 0) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", preSubmitUrl);
+          }
+          if (postFillProbe.consentGate !== null) {
+            return await finishHandoff(primaryTabId, "material_consent_required", preSubmitUrl);
+          }
+          if (postFillProbe.submitButton === null) {
+            return await finishHandoff(primaryTabId, "login_rejected", preSubmitUrl);
+          }
+
+          await dispatchClick(primaryTabId, postFillProbe.submitButton);
+          passwordSubmitted = true;
+          passwordSubmittedAt = now();
+          lastSubmittedUrlKey = formAttemptKey(preSubmitUrl);
+          credentialSource = "resolver";
+          autofillUsed = false;
+          await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
+          await waitForTabLoad(primaryTabId, Math.min(4_000, remainingMs()));
+          continue;
         }
 
         // Poll boundedly for Chrome passive native autofill (:-webkit-autofill === true)
@@ -2057,32 +2777,7 @@ export async function runAuthorizedLogin(
           // Native Chromium Views AutofillPopupViewViews only opens on an active, focused tab.
           // Temporarily activate primaryTabId if it is backgrounded and restore the previous active
           // tab in finally once the login workflow settles.
-          if (!tab.active) {
-            const activeTabs = await deps.api.tabs.query({ active: true }).catch(() => []);
-            const prevActive = activeTabs.find(
-              (candidate) => candidate.windowId === tab.windowId && candidate.id !== primaryTabId,
-            );
-            if (restoreActiveTabId === undefined && prevActive?.id !== undefined) {
-              restoreActiveTabId = prevActive.id;
-            }
-            await withTimeout(
-              deps.api.tabs.update(primaryTabId, { active: true }),
-              COMMAND_TIMEOUT_MS,
-              "activate login tab",
-            ).catch(() => undefined);
-          }
-          await withTimeout(
-            deps.api.windows.update(tab.windowId, { focused: true }),
-            COMMAND_TIMEOUT_MS,
-            "focus login window",
-          ).catch(() => undefined);
-          await ensureAttached(primaryTabId);
-          await withTimeout(
-            deps.api.debugger.sendCommand({ tabId: primaryTabId }, "Page.bringToFront", {}),
-            COMMAND_TIMEOUT_MS,
-            "bring login tab to front",
-          ).catch(() => undefined);
-          await sleep(Math.min(NATIVE_ACTIVATE_SETTLE_MS, remainingMs()));
+          await bringTabToFrontForFocus(primaryTabId, tab);
           checkAbort();
 
           currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
@@ -2120,7 +2815,10 @@ export async function runAuthorizedLogin(
               const persistA = await probeActivePasswordFocus(primaryTabId);
               if (persistA === null || !persistA.present) {
                 autofillUsed = true;
+                credentialSource = "native_autofill";
                 passwordSubmitted = true;
+                passwordSubmittedAt = now();
+                lastSubmittedUrlKey = formAttemptKey(afterClickUrl);
                 continue;
               }
               if (!persistA.autofilled) {
@@ -2140,7 +2838,10 @@ export async function runAuthorizedLogin(
               }
               if (currentProbe.visiblePassword === null) {
                 autofillUsed = true;
+                credentialSource = "native_autofill";
                 passwordSubmitted = true;
+                passwordSubmittedAt = now();
+                lastSubmittedUrlKey = formAttemptKey(afterClickUrl);
                 continue;
               }
             } else if (focusA === null || !focusA.present || !focusA.focused) {
@@ -2204,7 +2905,10 @@ export async function runAuthorizedLogin(
               }
               if (afterEnterTab.status === "loading" || afterEnterUrl !== url) {
                 autofillUsed = true;
+                credentialSource = "native_autofill";
                 passwordSubmitted = true;
+                passwordSubmittedAt = now();
+                lastSubmittedUrlKey = formAttemptKey(url);
                 await waitForTabLoad(primaryTabId, Math.min(4_000, remainingMs()));
                 continue;
               }
@@ -2221,7 +2925,10 @@ export async function runAuthorizedLogin(
               }
               if (afterEscTab.status === "loading" || afterEscUrl !== url) {
                 autofillUsed = true;
+                credentialSource = "native_autofill";
                 passwordSubmitted = true;
+                passwordSubmittedAt = now();
+                lastSubmittedUrlKey = formAttemptKey(url);
                 await waitForTabLoad(primaryTabId, Math.min(4_000, remainingMs()));
                 continue;
               }
@@ -2229,7 +2936,10 @@ export async function runAuthorizedLogin(
               const focusE = await probeActivePasswordFocus(primaryTabId);
               if (focusE === null || !focusE.present) {
                 autofillUsed = true;
+                credentialSource = "native_autofill";
                 passwordSubmitted = true;
+                passwordSubmittedAt = now();
+                lastSubmittedUrlKey = formAttemptKey(afterEscUrl);
                 continue;
               }
               if (!focusE.autofilled) {
@@ -2251,7 +2961,10 @@ export async function runAuthorizedLogin(
               }
               if (currentProbe.visiblePassword === null) {
                 autofillUsed = true;
+                credentialSource = "native_autofill";
                 passwordSubmitted = true;
+                passwordSubmittedAt = now();
+                lastSubmittedUrlKey = formAttemptKey(afterEscUrl);
                 continue;
               }
               if (!currentProbe.visiblePassword.autofilled) {
@@ -2297,7 +3010,10 @@ export async function runAuthorizedLogin(
 
         await dispatchClick(primaryTabId, currentProbe.submitButton);
         passwordSubmitted = true;
+        passwordSubmittedAt = now();
+        lastSubmittedUrlKey = formAttemptKey(url);
         autofillUsed = true;
+        credentialSource = "native_autofill";
         await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
         await waitForTabLoad(primaryTabId, Math.min(4_000, remainingMs()));
         continue;
@@ -2314,6 +3030,8 @@ export async function runAuthorizedLogin(
     const finalUrl = finalTab === undefined ? "" : currentTabUrl(finalTab);
     return await finishHandoff(primaryTabId, "login_timeout", finalUrl);
   } finally {
+    credential = undefined;
+    request.credential = undefined;
     await detachAll();
     if (restoreActiveTabId !== undefined) {
       await deps.api.tabs.update(restoreActiveTabId, { active: true }).catch(() => undefined);

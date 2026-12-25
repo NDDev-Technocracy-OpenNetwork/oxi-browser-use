@@ -238,6 +238,8 @@ impl FakeSpoke {
                 consent_accepted: false,
                 recovered_popup: false,
                 elapsed_ms: 10,
+                credential_source: None,
+                credential_id: None,
             }),
         }
     }
