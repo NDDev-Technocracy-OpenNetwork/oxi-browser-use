@@ -1,0 +1,24 @@
+[package]
+name = "oxi-browser-use-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Memory-safe local AF_UNIX, Native Messaging framing, and remote SSH tunnel transport for oxi-browser-use."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+oxi-browser-use-contract = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+async-io = { workspace = true }
+socket2 = { workspace = true }

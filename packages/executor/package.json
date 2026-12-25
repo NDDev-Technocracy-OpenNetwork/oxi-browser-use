@@ -1,0 +1,14 @@
+{
+  "name": "@oxi-browser-use/executor",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target bun",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

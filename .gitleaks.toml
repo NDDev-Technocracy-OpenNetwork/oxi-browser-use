@@ -1,0 +1,3 @@
+# Keep allowlists scoped with targetRules + paths so unrelated secrets are never masked.
+[extend]
+useDefault = true

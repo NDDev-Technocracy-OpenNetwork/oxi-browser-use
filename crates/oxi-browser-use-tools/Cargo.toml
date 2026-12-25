@@ -1,0 +1,17 @@
+[package]
+name = "oxi-browser-use-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust CRX3 signing, Omaha v2 update.xml generation, and release packaging tools for oxi-browser-use."
+
+[lints]
+workspace = true
+
+[dependencies]
+quick-xml = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }

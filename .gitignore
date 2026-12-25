@@ -1,0 +1,10 @@
+/target/
+node_modules/
+packages/*/dist/
+benchmarks/results/
+*.crx
+*.pem
+*.key
+.DS_Store
+.env
+.env.*

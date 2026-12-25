@@ -1,0 +1,26 @@
+{
+  "name": "oxi-browser-use-workspace",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "bun@1.5.0",
+  "engines": {
+    "bun": ">=1.5.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "benchmarks"
+  ],
+  "scripts": {
+    "format": "biome check --write .",
+    "check": "tsc --noEmit && biome ci . && oxlint -c oxlint.json --deny-warnings packages benchmarks",
+    "build": "bun run --filter @oxi-browser-use/extension build && bun run --filter @oxi-browser-use/executor build",
+    "test": "bun test packages/extension packages/executor benchmarks",
+    "bench": "bun run --filter @oxi-browser-use/benchmarks bench"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/bun": "1.5.0",
+    "oxlint": "1.99.0",
+    "typescript": "7.1.2"
+  }
+}

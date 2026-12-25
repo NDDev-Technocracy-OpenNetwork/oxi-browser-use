@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/oxi-browser-use-contract",
+    "crates/oxi-browser-use-transport",
+    "crates/oxi-browser-use-client",
+    "crates/oxi-browser-use",
+    "crates/oxi-browser-use-tools",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+repository = "https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+oxi-browser-use-contract = { version = "0.1.0", path = "crates/oxi-browser-use-contract" }
+oxi-browser-use-transport = { version = "0.1.0", path = "crates/oxi-browser-use-transport" }
+
+async-io = "2.7.0"
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+quick-xml = "0.43.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+socket2 = "0.6.7"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
+url = "2.5.9"

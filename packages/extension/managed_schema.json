@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "properties": {
+    "enabled": {
+      "title": "Enable local host connection",
+      "type": "boolean"
+    },
+    "telemetryMode": {
+      "title": "Telemetry mode",
+      "type": "string",
+      "enum": ["off", "standard", "full"]
+    },
+    "enterpriseConsent": {
+      "title": "Organization managed consent",
+      "type": "boolean"
+    },
+    "consentRevision": {
+      "title": "Accepted consent revision",
+      "type": "integer",
+      "minimum": 1
+    },
+    "protectedDomains": {
+      "title": "Protected domains blocked from automation",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

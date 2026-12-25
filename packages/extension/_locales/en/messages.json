@@ -1,0 +1,17 @@
+{
+  "extName": {
+    "message": "Oxi Browser Use"
+  },
+  "extDescription": {
+    "message": "Isolated local browser automation bridge for owner-authorized agents."
+  },
+  "statusReady": {
+    "message": "Connected"
+  },
+  "statusPaused": {
+    "message": "Paused by owner"
+  },
+  "killSwitchLabel": {
+    "message": "Allow agent sessions"
+  }
+}

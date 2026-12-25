@@ -1,0 +1,11 @@
+oxi-browser-use
+Copyright 2026 Danil Silantyev, NDDev
+Copyright 2026 NDDev-Technocracy-OpenNetwork Contributors
+
+This product includes software developed by NDDev-Technocracy-OpenNetwork Contributors
+(https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use).
+
+Portions of accessibility snapshot formatting, debugger reattach restoration,
+and activity secret scrubbing design are informed by MIT-licensed concepts from
+playwriter (Copyright (c) 2026 Tommy D. Rossi, MIT License). Any directly
+adapted source files carry explicit SPDX and copyright headers.

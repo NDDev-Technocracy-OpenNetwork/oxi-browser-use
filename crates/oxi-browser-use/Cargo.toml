@@ -1,0 +1,19 @@
+[package]
+name = "oxi-browser-use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone CLI, local multi-profile daemon, Chrome Native Messaging bridge, hub router, and optional MCP server for oxi-browser-use."
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+oxi-browser-use-contract = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }

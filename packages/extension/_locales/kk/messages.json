@@ -1,0 +1,17 @@
+{
+  "extName": {
+    "message": "Oxi Browser Use"
+  },
+  "extDescription": {
+    "message": "Иесі рұқсат еткен агенттерге арналған оқшауланған жергілікті браузер көпірі."
+  },
+  "statusReady": {
+    "message": "Қосылған"
+  },
+  "statusPaused": {
+    "message": "Иесі тоқтатты"
+  },
+  "killSwitchLabel": {
+    "message": "Агент сессияларына рұқсат беру"
+  }
+}

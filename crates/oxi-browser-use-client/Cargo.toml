@@ -1,0 +1,17 @@
+[package]
+name = "oxi-browser-use-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure async Rust client SDK for oxi-browser-use (zero global telemetry side effects)."
+
+[lints]
+workspace = true
+
+[dependencies]
+oxi-browser-use-contract = { workspace = true }
+oxi-browser-use-transport = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

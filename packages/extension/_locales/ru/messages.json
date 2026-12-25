@@ -1,0 +1,17 @@
+{
+  "extName": {
+    "message": "Oxi Browser Use"
+  },
+  "extDescription": {
+    "message": "Изолированный локальный мост автоматизации браузера для авторизованных агентов владельца."
+  },
+  "statusReady": {
+    "message": "Подключено"
+  },
+  "statusPaused": {
+    "message": "Остановлено владельцем"
+  },
+  "killSwitchLabel": {
+    "message": "Разрешить сессии агентов"
+  }
+}
