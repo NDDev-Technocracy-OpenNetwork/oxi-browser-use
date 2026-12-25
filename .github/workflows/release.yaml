@@ -218,7 +218,11 @@ jobs:
             rm -f "${key_dir}/signing.pem"
 
             signed_id="$(jq -r '.extension_id' "${key_dir}/crx-report.json")"
-            expected_id="${CRX_EXPECTED_EXTENSION_ID:-$signed_id}"
+            expected_id="${CRX_EXPECTED_EXTENSION_ID:-ncglmljpkcjkpdcbhnhdajcbagigoble}"
+            if [[ "$signed_id" != "$expected_id" ]]; then
+              echo "FAIL: signed CRX3 extension ID (${signed_id}) does not match expected ID (${expected_id})" >&2
+              exit 1
+            fi
 
             target/release/oxi-browser-use-tools verify-crx \
               "release-extension/${crx_file}" \

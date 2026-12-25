@@ -1150,21 +1150,15 @@ function resolveSandboxedChromeExecutable(channelHint: string | null): string | 
   return null;
 }
 
-async function launchIsolatedDirectCdpChrome(
-  executablePath: string,
+/**
+ * Build and validate sandboxed Chrome launch arguments for isolated loopback-only direct CDP.
+ */
+export function buildDirectCdpChromeBaseArgs(
   opts: {
     readonly viewport?: { readonly width: number; readonly height: number };
     readonly deviceScaleFactor?: number;
   } = {},
-): Promise<IsolatedDirectCdpBrowser> {
-  const tempRootDir = mkdtempSync(join(tmpdir(), "oxi-pw-direct-"));
-  const realTmp = realpathSync(tmpdir());
-  const realRoot = realpathSync(tempRootDir);
-  if (!realRoot.startsWith(realTmp)) {
-    rmSync(tempRootDir, { recursive: true, force: true });
-    throw new Error("isolated profile root must reside inside system tmpdir");
-  }
-  const profileDir = join(realRoot, "profile");
+): readonly string[] {
   const baseArgs: string[] = [
     "--headless=new",
     "--remote-debugging-port=0",
@@ -1183,7 +1177,30 @@ async function launchIsolatedDirectCdpChrome(
   }
 
   // Enforce sandbox & forbidden-flag invariants before adding the isolated temp profile arg.
-  assertSandboxedChromiumLaunch({ chromiumSandbox: true, args: baseArgs });
+  assertSandboxedChromiumLaunch({
+    chromiumSandbox: true,
+    args: baseArgs,
+    allowLoopbackRemoteDebugging: true,
+  });
+  return baseArgs;
+}
+
+async function launchIsolatedDirectCdpChrome(
+  executablePath: string,
+  opts: {
+    readonly viewport?: { readonly width: number; readonly height: number };
+    readonly deviceScaleFactor?: number;
+  } = {},
+): Promise<IsolatedDirectCdpBrowser> {
+  const tempRootDir = mkdtempSync(join(tmpdir(), "oxi-pw-direct-"));
+  const realTmp = realpathSync(tmpdir());
+  const realRoot = realpathSync(tempRootDir);
+  if (!realRoot.startsWith(realTmp)) {
+    rmSync(tempRootDir, { recursive: true, force: true });
+    throw new Error("isolated profile root must reside inside system tmpdir");
+  }
+  const profileDir = join(realRoot, "profile");
+  const baseArgs = buildDirectCdpChromeBaseArgs(opts);
   const args: string[] = [...baseArgs, `--user-data-dir=${profileDir}`, "about:blank"];
 
   const proc = Bun.spawn([executablePath, ...args], {
