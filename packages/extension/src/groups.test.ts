@@ -565,6 +565,341 @@ describe("tab ownership", () => {
     expect(registry.reviewCount).toBe(1);
     expect(chrome.liveTabIds()).toEqual(reviewTabs);
   });
+
+  test("never adopts browser-internal/new-tab URLs or unrelated same-window tabs from ungrouped agent popups while adopting real blank and cross-window popups", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [agentTab = -1] = registry.tabIds("s1");
+
+    // Simulate an ungrouped agent popup window (`grouped: false`, `windowId: 2`, `groupId: -1`).
+    const popupOpener = chrome.openUserTab("https://example.com/agent-popup", -1, agentTab);
+    const popupOpenerTab = chrome.tabs.get(popupOpener);
+    if (popupOpenerTab !== undefined) {
+      popupOpenerTab.windowId = 2;
+    }
+    const realGroup = chrome.api.tabs.group;
+    chrome.api.tabs.group = async (options) => {
+      if (options.tabIds.includes(popupOpener)) {
+        throw new Error("Popup windows cannot hold tab groups");
+      }
+      return realGroup(options);
+    };
+    if (popupOpenerTab !== undefined) {
+      await registry.adoptFromCreated(agentTab, { ...popupOpenerTab });
+    }
+    chrome.api.tabs.group = realGroup;
+    expect(registry.owns("s1", popupOpener)).toBe(true);
+    expect(chrome.tabs.get(popupOpener)?.groupId).toBe(-1);
+
+    // Unrelated owner group in window 2.
+    const ownerBaseTab = chrome.openUserTab("https://owner.example/");
+    const ownerGroupId = await chrome.api.tabs.group({ tabIds: [ownerBaseTab] });
+
+    // 1. Browser-internal/new-tab URLs (both `pendingUrl` and `url`, mixed case/whitespace,
+    //    same window and cross window) must NEVER be adopted from an ungrouped opener.
+    const internalCases: { url: string; pendingUrl?: string; windowId: number }[] = [
+      { url: "", pendingUrl: "chrome://newtab/", windowId: 2 },
+      { url: "", pendingUrl: "  CHROME://settings/ ", windowId: 2 },
+      { url: "chrome-extension://other/popup.html", windowId: 2 },
+      { url: "", pendingUrl: "chrome-search://local-ntp/local-ntp.html", windowId: 2 },
+      { url: "", pendingUrl: "chrome-untrusted://new-tab-page/", windowId: 2 },
+      { url: "devtools://devtools/bundled/inspector.html", windowId: 3 },
+      { url: "", pendingUrl: "edge://newtab/", windowId: 2 },
+      { url: "", pendingUrl: "brave://newtab/", windowId: 2 },
+      { url: "", pendingUrl: "  About:NewTab ", windowId: 2 },
+      { url: "about:newtab", windowId: 3 },
+    ];
+    const ignoredTabIds: number[] = [ownerBaseTab];
+    for (const entry of internalCases) {
+      const id = chrome.openUserTab(entry.url, -1, popupOpener);
+      const tab = chrome.tabs.get(id);
+      if (tab !== undefined) {
+        tab.windowId = entry.windowId;
+        if (entry.pendingUrl !== undefined) {
+          tab.pendingUrl = entry.pendingUrl;
+        }
+        await registry.adoptFromCreated(popupOpener, { ...tab });
+      }
+      expect(registry.owns("s1", id)).toBe(false);
+      ignoredTabIds.push(id);
+    }
+
+    // 2. Unrelated ungrouped same-window navigated browser tabs & tabs in an owner group must
+    //    NOT be adopted via `tabs.onCreated` when the opener is ungrouped.
+    const sameWindowNav = chrome.openUserTab("https://mail.example/", -1, popupOpener);
+    const sameWindowPending = chrome.openUserTab("", -1, popupOpener);
+    const inOwnerGroup = chrome.openUserTab("", ownerGroupId, popupOpener);
+    for (const [id, pendingUrl] of [
+      [sameWindowNav, undefined],
+      [sameWindowPending, "https://mail.example/inbox"],
+      [inOwnerGroup, "about:blank"],
+    ] as const) {
+      const tab = chrome.tabs.get(id);
+      if (tab !== undefined) {
+        tab.windowId = 2;
+        if (pendingUrl !== undefined) {
+          tab.pendingUrl = pendingUrl;
+        }
+        await registry.adoptFromCreated(popupOpener, { ...tab });
+      }
+      expect(registry.owns("s1", id)).toBe(false);
+      ignoredTabIds.push(id);
+    }
+
+    // 3. Genuine blank popup (`""` / `about:blank`), cross-window popup window, and
+    //    `webNavigation`-reported page popups from the ungrouped opener ARE adopted and closed.
+    const blankSameWin = chrome.openUserTab("", -1, popupOpener);
+    const blankSameWinTab = chrome.tabs.get(blankSameWin);
+    if (blankSameWinTab !== undefined) {
+      blankSameWinTab.windowId = 2;
+      blankSameWinTab.pendingUrl = "about:blank";
+      await registry.adoptFromCreated(popupOpener, { ...blankSameWinTab });
+    }
+    expect(registry.owns("s1", blankSameWin)).toBe(true);
+
+    const crossWindowPopup = chrome.openUserTab("", -1, popupOpener);
+    const crossWindowTab = chrome.tabs.get(crossWindowPopup);
+    if (crossWindowTab !== undefined) {
+      crossWindowTab.windowId = 3;
+      crossWindowTab.pendingUrl = "https://example.com/sub-popup";
+      await registry.adoptFromCreated(popupOpener, { ...crossWindowTab });
+    }
+    expect(registry.owns("s1", crossWindowPopup)).toBe(true);
+
+    const navPopup = chrome.openUserTab("https://example.com/target-blank", -1, popupOpener);
+    const navPopupTab = chrome.tabs.get(navPopup);
+    if (navPopupTab !== undefined) {
+      navPopupTab.windowId = 2;
+    }
+    await registry.adopt(popupOpener, navPopup);
+    expect(registry.owns("s1", navPopup)).toBe(true);
+
+    const report = await registry.close(proof, false, noDetach);
+    expect(report.surviving_tabs).toEqual([]);
+    expect(report.closed_tabs.toSorted()).toEqual(
+      [agentTab, popupOpener, blankSameWin, crossWindowPopup, navPopup].toSorted(),
+    );
+    expect(chrome.liveTabIds().toSorted()).toEqual(ignoredTabIds.toSorted());
+
+    // 4. Tombstone path also refuses browser-internal/new-tab URLs and owner-group tabs, while
+    //    still discarding genuine late blank popups.
+    const lateChromeNewTab = chrome.openUserTab("", -1, agentTab);
+    const lateAboutNewTab = chrome.openUserTab("about:newtab", -1, agentTab);
+    const lateOwnerGrouped = chrome.openUserTab("", ownerGroupId, agentTab);
+    const lateBlankPopup = chrome.openUserTab("", -1, agentTab);
+    const lateChromeTab = chrome.tabs.get(lateChromeNewTab);
+    if (lateChromeTab !== undefined) {
+      lateChromeTab.pendingUrl = "chrome://newtab/";
+      await registry.adoptFromCreated(agentTab, { ...lateChromeTab });
+    }
+    const lateAboutTab = chrome.tabs.get(lateAboutNewTab);
+    if (lateAboutTab !== undefined) {
+      await registry.adoptFromCreated(agentTab, { ...lateAboutTab });
+    }
+    const lateOwnerTab = chrome.tabs.get(lateOwnerGrouped);
+    if (lateOwnerTab !== undefined) {
+      await registry.adoptFromCreated(agentTab, { ...lateOwnerTab });
+    }
+    const lateBlankTab = chrome.tabs.get(lateBlankPopup);
+    if (lateBlankTab !== undefined) {
+      await registry.adoptFromCreated(agentTab, { ...lateBlankTab });
+    }
+    expect(chrome.liveTabIds().toSorted()).toEqual(
+      [...ignoredTabIds, lateChromeNewTab, lateAboutNewTab, lateOwnerGrouped].toSorted(),
+    );
+    expect(chrome.liveTabIds()).not.toContain(lateBlankPopup);
+  });
+
+  test("never ungroups or closes a grouped tab the owner dragged out to NO_GROUP or another group during cleanup", async () => {
+    const proof = await proofFor("s1");
+    await registry.open(proof, "t", "blue");
+    const [first = -1] = registry.tabIds("s1");
+    const { id: draggedToNone = -1 } = await registry.createTab("s1", "https://example.com/2");
+    const { id: draggedToOther = -1 } = await registry.createTab("s1", "https://example.com/3");
+    const { id: draggedOnThrow = -1 } = await registry.createTab("s1", "https://example.com/4");
+
+    const ownerAnchor = chrome.openUserTab("https://owner.example/");
+    const ownerGroupId = await chrome.api.tabs.group({ tabIds: [ownerAnchor] });
+    chrome.log.length = 0;
+
+    // Simulate owner drag-outs occurring AFTER `liveTabs(session)` already snapshotted all 4 tabs:
+    // - While `first` is ungrouped, the owner drags `draggedToNone` to NO_GROUP and
+    //   `draggedToOther` into `ownerGroupId`.
+    // - Right as `tabs.ungroup([draggedOnThrow])` executes, the owner drags `draggedOnThrow`
+    //   into `ownerGroupId` and Chrome rejects the ungroup call.
+    const realUngroup = chrome.api.tabs.ungroup;
+    chrome.api.tabs.ungroup = async (tabIds) => {
+      const [id] = tabIds;
+      if (id === first) {
+        await realUngroup(tabIds);
+        const tabNone = chrome.tabs.get(draggedToNone);
+        if (tabNone !== undefined) {
+          tabNone.groupId = -1;
+        }
+        const tabOther = chrome.tabs.get(draggedToOther);
+        if (tabOther !== undefined) {
+          tabOther.groupId = ownerGroupId;
+        }
+        return;
+      }
+      if (id === draggedOnThrow) {
+        const tabThrow = chrome.tabs.get(draggedOnThrow);
+        if (tabThrow !== undefined) {
+          tabThrow.groupId = ownerGroupId;
+        }
+        throw new Error("Tabs cannot be edited right now");
+      }
+      await realUngroup(tabIds);
+    };
+
+    const report = await registry.close(proof, false, noDetach);
+    chrome.api.tabs.ungroup = realUngroup;
+
+    expect(report.closed_tabs).toEqual([first]);
+    expect(report.surviving_tabs).toEqual([]);
+    expect(registry.activeCount).toBe(0);
+    expect(chrome.ghosts).toEqual([]);
+    expect(chrome.liveTabIds().toSorted()).toEqual(
+      [ownerAnchor, draggedToNone, draggedToOther, draggedOnThrow].toSorted(),
+    );
+    expect(chrome.tabs.get(draggedToNone)?.groupId).toBe(-1);
+    expect(chrome.tabs.get(draggedToOther)?.groupId).toBe(ownerGroupId);
+    expect(chrome.tabs.get(draggedOnThrow)?.groupId).toBe(ownerGroupId);
+    expect(chrome.log).toEqual([`ungroup:${first}`, `remove:${first}`]);
+    expect(released.toSorted()).toEqual([draggedToNone, draggedToOther, draggedOnThrow].toSorted());
+
+    // Tombstone `discard` also refuses to ungroup or close a popup that belongs to an owner group.
+    const ownerGroupedPopup = chrome.openUserTab("https://example.com/in-owner", ownerGroupId);
+    await registry.adopt(first, ownerGroupedPopup);
+    expect(chrome.liveTabIds()).toContain(ownerGroupedPopup);
+    expect(chrome.tabs.get(ownerGroupedPopup)?.groupId).toBe(ownerGroupId);
+
+    // Single-tab `closeTab` also refuses to ungroup or close a tab the owner dragged out during close.
+    const proof2 = await proofFor("s2");
+    await registry.open(proof2, "t2", "green");
+    const [tabToDrag = -1] = registry.tabIds("s2");
+    const realGet = chrome.api.tabs.get;
+    let moved = false;
+    chrome.api.tabs.get = async (id) => {
+      if (id === tabToDrag && !moved) {
+        moved = true;
+        const entry = chrome.tabs.get(tabToDrag);
+        if (entry !== undefined) {
+          entry.groupId = ownerGroupId;
+        }
+      }
+      return realGet(id);
+    };
+    await expect(registry.closeTab("s2", tabToDrag)).rejects.toThrow(
+      "tab does not belong to this session",
+    );
+    chrome.api.tabs.get = realGet;
+    expect(chrome.liveTabIds()).toContain(tabToDrag);
+    expect(chrome.tabs.get(tabToDrag)?.groupId).toBe(ownerGroupId);
+    expect(registry.owns("s2", tabToDrag)).toBe(false);
+  });
+
+  test("persists tombstone-discard survivors strictly in storage.session, retries with closing sessions, and clears on browser restart", async () => {
+    const proof1 = await proofFor("s1");
+    const { groupId: s1GroupId } = await registry.open(proof1, "one", "blue");
+    const [s1Tab = -1] = registry.tabIds("s1");
+    const proof2 = await proofFor("s2");
+    await registry.open(proof2, "two", "green");
+    const [s2Tab = -1] = registry.tabIds("s2");
+
+    await registry.close(proof1, false, noDetach);
+    expect(registry.hasCleanupBacklog()).toBe(false);
+
+    // 1. Late ungrouped popup fails `removeTabs` and late grouped popup (inheriting closed s1's
+    //    group) fails `ungroup`: both persist in `storage.session` and NEVER in `storage.local`.
+    let backlogNotifications = 0;
+    const realCreate = (): GroupRegistry =>
+      new GroupRegistry(
+        chrome.api,
+        {
+          onAdopted: (_session, tab) => adopted.push(tab.id ?? -1),
+          onReleased: (_session, tabId) => released.push(tabId),
+          onReplaced: () => undefined,
+          onCleanupBacklog: () => {
+            backlogNotifications += 1;
+          },
+        },
+        () => now,
+      );
+    registry = realCreate();
+    await registry.load();
+
+    const stuckLate = chrome.openUserTab("https://example.com/late-stuck");
+    chrome.stuckTabs.add(stuckLate);
+    await registry.adopt(s1Tab, stuckLate);
+
+    chrome.groups.set(s1GroupId, { id: s1GroupId, windowId: 1, title: "", color: "blue" });
+    const groupedLate = chrome.openUserTab("https://example.com/late-grouped", s1GroupId);
+    chrome.ungroupFailures = 5;
+    await registry.adopt(s1Tab, groupedLate);
+
+    expect(backlogNotifications).toBe(2);
+    expect(registry.hasCleanupBacklog()).toBe(true);
+    expect(chrome.ghosts).toEqual([]);
+    expect(chrome.session.data.pendingDiscardTabs).toEqual([
+      { tabId: stuckLate, groupId: -1 },
+      { tabId: groupedLate, groupId: s1GroupId },
+    ]);
+    expect("pendingDiscardTabs" in chrome.local.data).toBe(false);
+    expect(JSON.stringify(chrome.local.data)).not.toContain(String(stuckLate));
+    expect(JSON.stringify(chrome.local.data)).not.toContain(String(groupedLate));
+
+    // 2. Survives MV3 service worker restart (storage.session preserved).
+    registry = realCreate();
+    await registry.load();
+    expect(registry.hasCleanupBacklog()).toBe(true);
+
+    // 3. First retry closes `groupedLate` (ungroup now works), keeps `stuckLate`, leaves open `s2` alone.
+    const firstRetry = await registry.retryPendingCleanup(noDetach);
+    expect(firstRetry).toEqual({ closedTabs: [groupedLate], survivingTabs: [stuckLate] });
+    expect(registry.hasCleanupBacklog()).toBe(true);
+    expect(registry.owns("s2", s2Tab)).toBe(true);
+    expect(chrome.liveTabIds().toSorted()).toEqual([s2Tab, stuckLate].toSorted());
+
+    // 4. Second retry after unsticking clears `stuckLate` and empties the cleanup backlog.
+    chrome.stuckTabs.clear();
+    const secondRetry = await registry.retryPendingCleanup(noDetach);
+    expect(secondRetry).toEqual({ closedTabs: [stuckLate], survivingTabs: [] });
+    expect(registry.hasCleanupBacklog()).toBe(false);
+    expect(chrome.session.data.pendingDiscardTabs).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([s2Tab]);
+    expect(chrome.ghosts).toEqual([]);
+
+    // 5. Moving a pending-discard tab into an owner group releases it on retry instead of closing it.
+    const claimedLate = chrome.openUserTab("https://example.com/late-claimed");
+    chrome.stuckTabs.add(claimedLate);
+    await registry.adopt(s1Tab, claimedLate);
+    expect(registry.hasCleanupBacklog()).toBe(true);
+    chrome.stuckTabs.clear();
+    const ownerGroupId = await chrome.api.tabs.group({ tabIds: [claimedLate] });
+    const afterClaim = await registry.retryPendingCleanup(noDetach);
+    expect(afterClaim).toEqual({ closedTabs: [], survivingTabs: [] });
+    expect(registry.hasCleanupBacklog()).toBe(false);
+    expect(chrome.liveTabIds().toSorted()).toEqual([s2Tab, claimedLate].toSorted());
+    expect(chrome.tabs.get(claimedLate)?.groupId).toBe(ownerGroupId);
+
+    // 6. Full browser restart clears `storage.session`, so pending discards never touch restored tabs.
+    const preRestartLate = chrome.openUserTab("https://example.com/pre-restart");
+    chrome.stuckTabs.add(preRestartLate);
+    await registry.adopt(s1Tab, preRestartLate);
+    expect(registry.hasCleanupBacklog()).toBe(true);
+    chrome.stuckTabs.clear();
+    chrome.restart();
+    const restoredTabs = chrome.liveTabIds();
+    registry = realCreate();
+    await registry.load();
+    expect(registry.hasCleanupBacklog()).toBe(false);
+    expect(await registry.retryPendingCleanup(noDetach)).toEqual({
+      closedTabs: [],
+      survivingTabs: [],
+    });
+    expect(chrome.liveTabIds()).toEqual(restoredTabs);
+  });
 });
 
 describe("task-scoped owner-borrowed tabs", () => {
