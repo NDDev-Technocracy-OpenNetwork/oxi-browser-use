@@ -548,13 +548,16 @@ async fn run_router(paths: &HostPaths, route: &RouteArgs) -> Result<(), HostErro
 
 async fn run_mcp(paths: &HostPaths, route: &RouteArgs) -> Result<(), HostError> {
     let route = route.open(paths, None)?;
+    let allow_owner_tabs = matches!(route, Route::Fleet { .. });
     let caller = TaskIdentity {
         caller_device: caller_device(paths, &route)?,
         agent_id: "mcp".to_owned(),
         task_id: "interactive".to_owned(),
         scoped_ci_task: false,
     };
-    let server = McpServer::new(route.client()?).with_default_caller(caller);
+    let server = McpServer::new(route.client()?)
+        .with_enforced_caller(caller)
+        .with_allow_owner_tabs(allow_owner_tabs);
     Ok(server.serve_stdio().await?)
 }
 

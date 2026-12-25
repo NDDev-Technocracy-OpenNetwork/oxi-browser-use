@@ -31,6 +31,23 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): 
   });
 }
 
+/**
+ * Distinguish Chrome errors proving the debugger is already detached (or the tab is gone)
+ * from timeouts or unexpected detach failures where debugger state remains unconfirmed.
+ */
+export function isAlreadyDetachedError(error: unknown): boolean {
+  if (error instanceof ExtensionError && error.code === "timeout") {
+    return false;
+  }
+  const message = describeError(error).toLowerCase();
+  return (
+    message.includes("not attached") ||
+    message.includes("no tab with") ||
+    message.includes("no target with") ||
+    message.includes("target closed")
+  );
+}
+
 interface SetupCommand {
   readonly method: string;
   readonly params: JsonObject;
@@ -113,13 +130,18 @@ export class Interception {
   /** Parameters of the agent's own `Fetch.enable`. */
   agent: JsonObject | undefined;
   guarded = false;
+  /** When true (borrowed owner tabs), pause every `Document` request regardless of `domains`. */
+  guardAllDocuments = false;
 
   /** The command that puts the current state into effect. */
   command(domains: readonly string[]): { method: string; params: JsonObject } {
-    // Broader than the hosts, which covers ports and subdomains. Other matches just continue.
-    const guard = this.guarded
-      ? domains.map((domain) => ({ urlPattern: `*${domain}*`, resourceType: "Document" }))
-      : [];
+    // Borrowed owner tabs guard every Document request so redirects leaving `allowed_origin`
+    // pause before commit even when `protectedDomains` is empty.
+    const guard = this.guardAllDocuments
+      ? [{ urlPattern: "*", resourceType: "Document" }]
+      : this.guarded
+        ? domains.map((domain) => ({ urlPattern: `*${domain}*`, resourceType: "Document" }))
+        : [];
     const own = this.agentPatterns;
     if (this.agent === undefined && guard.length === 0) {
       return { method: "Fetch.disable", params: {} };
@@ -179,10 +201,10 @@ export class SetupJournal {
   }
 
   /**
-   * Forget everything, so nothing can be replayed, and return the commands that take back what
-   * would act on the next document.
+   * Forget recorded setup commands and return undo commands for planted scripts and bindings
+   * without disabling Fetch yet, so a paused navigation can continue before detaching.
    */
-  purge(domains: readonly string[]): { method: string; params: JsonObject }[] {
+  purgePlanted(): { method: string; params: JsonObject }[] {
     const undo: { method: string; params: JsonObject }[] = [];
     for (const { method, params, identifier } of this.commands) {
       if (identifier !== undefined) {
@@ -193,11 +215,21 @@ export class SetupJournal {
     }
     this.commands = [];
     this.bytes = 0;
+    return undo;
+  }
+
+  /**
+   * Forget everything, so nothing can be replayed, and return the commands that take back what
+   * would act on the next document.
+   */
+  purge(domains: readonly string[]): { method: string; params: JsonObject }[] {
+    const undo = this.purgePlanted();
     // Last, because it lets paused requests go on.
     if (this.interception.isActive(domains)) {
       undo.push({ method: "Fetch.disable", params: {} });
     }
     this.interception.guarded = false;
+    this.interception.guardAllDocuments = false;
     this.interception.agent = undefined;
     return undo;
   }
@@ -301,6 +333,8 @@ interface Attachment {
   /** Settles when the tab is attached, including while a reattach is running. */
   ready: Promise<void>;
   attached: boolean;
+  /** True once a strict detach started until Chrome confirms detachment. */
+  detaching: boolean;
 }
 
 function childJournal(children: Map<string, SetupJournal>, sessionId: string): SetupJournal {
@@ -312,6 +346,8 @@ function childJournal(children: Map<string, SetupJournal>, sessionId: string): S
 export interface SupervisorListener {
   /** True only for tabs this extension created. Personal tabs are never modified. */
   isAgentTab(tabId: number): boolean;
+  /** True for task-scoped borrowed owner tabs, whose Document requests are always guarded. */
+  isBorrowedTab(tabId: number): boolean;
   /** Access to the tab still exists, so a dropped attachment may be restored. */
   mayReattach(tabId: number): boolean;
   /** The attachment is gone for good. */
@@ -322,13 +358,20 @@ export class DebuggerSupervisor {
   private readonly api: ChromeApi;
   private readonly listener: SupervisorListener;
   private readonly now: () => number;
+  private readonly detachTimeoutMs: number;
   private readonly attachments = new Map<number, Attachment>();
   private protectedDomains: readonly string[] = [];
 
-  constructor(api: ChromeApi, listener: SupervisorListener, now: () => number = Date.now) {
+  constructor(
+    api: ChromeApi,
+    listener: SupervisorListener,
+    now: () => number = Date.now,
+    detachTimeoutMs = DETACH_TIMEOUT_MS,
+  ) {
     this.api = api;
     this.listener = listener;
     this.now = now;
+    this.detachTimeoutMs = detachTimeoutMs;
   }
 
   isAttached(tabId: number): boolean {
@@ -338,6 +381,11 @@ export class DebuggerSupervisor {
   attach(tabId: number): Promise<void> {
     const existing = this.attachments.get(tabId);
     if (existing !== undefined) {
+      if (existing.detaching) {
+        return Promise.reject(
+          new ExtensionError("cleanup_unconfirmed", "debugger detach is pending confirmation"),
+        );
+      }
       return existing.ready;
     }
     const attachment: Attachment = {
@@ -347,7 +395,12 @@ export class DebuggerSupervisor {
       scriptIds: new Map(),
       ready: Promise.resolve(),
       attached: false,
+      detaching: false,
     };
+    if (this.listener.isBorrowedTab(tabId)) {
+      attachment.journal.interception.guardAllDocuments = true;
+      attachment.journal.interception.guarded = true;
+    }
     this.attachments.set(tabId, attachment);
     attachment.ready = this.connect(tabId, attachment).catch((error: unknown) => {
       if (this.attachments.get(tabId) === attachment) {
@@ -369,12 +422,12 @@ export class DebuggerSupervisor {
     params: JsonObject,
   ): Promise<JsonObject> {
     const attachment = this.attachments.get(tabId);
-    if (attachment?.attached === true) {
+    if (attachment?.attached === true && !attachment.detaching) {
       return this.dispatch(tabId, attachment, cdpSessionId, method, params);
     }
     return this.attach(tabId).then(() => {
       const current = this.attachments.get(tabId);
-      if (current === undefined) {
+      if (current === undefined || !current.attached || current.detaching) {
         throw new ExtensionError("browser_unavailable", "debugger is not attached");
       }
       return this.dispatch(tabId, current, cdpSessionId, method, params);
@@ -388,7 +441,39 @@ export class DebuggerSupervisor {
     }
     this.attachments.delete(tabId);
     attachment.attached = false;
+    attachment.detaching = true;
     await this.detachQuietly(tabId);
+  }
+
+  /**
+   * Detach `chrome.debugger` and require Chrome confirmation (or an error proving the debugger
+   * is already detached / the tab no longer exists). Throws `cleanup_unconfirmed` on timeout or
+   * unexpected detach errors, leaving the attachment pending so retries call `detach` again.
+   */
+  async detachStrict(tabId: number): Promise<void> {
+    const attachment = this.attachments.get(tabId);
+    if (attachment === undefined) {
+      return;
+    }
+    attachment.attached = false;
+    attachment.detaching = true;
+    try {
+      await withTimeout(
+        this.api.debugger.detach({ tabId }),
+        this.detachTimeoutMs,
+        "debugger detach",
+      );
+    } catch (error) {
+      if (!isAlreadyDetachedError(error)) {
+        throw new ExtensionError(
+          "cleanup_unconfirmed",
+          `debugger detach unconfirmed: ${describeError(error)}`,
+        );
+      }
+    }
+    if (this.attachments.get(tabId) === attachment) {
+      this.attachments.delete(tabId);
+    }
   }
 
   /** Replace the hosts whose documents wait for the extension. */
@@ -416,9 +501,32 @@ export class DebuggerSupervisor {
   }
 
   private intercept(target: Debuggee, journal: SetupJournal): void {
-    if (journal.interception.guarded) {
+    if (journal.interception.guarded || journal.interception.guardAllDocuments) {
       const { method, params } = journal.interception.command(this.protectedDomains);
       this.post(target, method, params);
+    }
+  }
+
+  /**
+   * Remove planted scripts and bindings synchronously while keeping Fetch enabled so a paused
+   * owner navigation can be continued cleanly before detaching the debugger.
+   */
+  purgePlanted(tabId: number): void {
+    const attachment = this.attachments.get(tabId);
+    if (attachment === undefined) {
+      return;
+    }
+    for (const [sessionId, journal] of attachment.children) {
+      this.sendUndo({ tabId, sessionId }, journal.purgePlanted());
+    }
+    this.sendUndo({ tabId }, attachment.journal.purgePlanted(), attachment.scriptIds);
+  }
+
+  /** The same for one child session before continuing its paused request and hiding it. */
+  purgeChildPlanted(tabId: number, sessionId: string): void {
+    const journal = this.attachments.get(tabId)?.children.get(sessionId);
+    if (journal !== undefined) {
+      this.sendUndo({ tabId, sessionId }, journal.purgePlanted());
     }
   }
 
@@ -438,6 +546,23 @@ export class DebuggerSupervisor {
     attachment.children.clear();
     this.purge({ tabId }, attachment.journal, attachment.scriptIds);
     await this.detach(tabId);
+  }
+
+  /**
+   * Synchronously purge all planted state and require Chrome to confirm `chrome.debugger.detach`.
+   * Throws `cleanup_unconfirmed` if detachment cannot be confirmed.
+   */
+  async isolateStrict(tabId: number): Promise<void> {
+    const attachment = this.attachments.get(tabId);
+    if (attachment === undefined) {
+      return;
+    }
+    for (const [sessionId, journal] of attachment.children) {
+      this.purge({ tabId, sessionId }, journal);
+    }
+    attachment.children.clear();
+    this.purge({ tabId }, attachment.journal, attachment.scriptIds);
+    await this.detachStrict(tabId);
   }
 
   /** The same for one child target, whose tab stays under control. */
@@ -463,7 +588,15 @@ export class DebuggerSupervisor {
     journal: SetupJournal,
     scriptIds: ReadonlyMap<string, string> = new Map(),
   ): void {
-    for (const { method, params } of journal.purge(this.protectedDomains)) {
+    this.sendUndo(target, journal.purge(this.protectedDomains), scriptIds);
+  }
+
+  private sendUndo(
+    target: Debuggee,
+    commands: readonly { method: string; params: JsonObject }[],
+    scriptIds: ReadonlyMap<string, string> = new Map(),
+  ): void {
+    for (const { method, params } of commands) {
       const replayed = scriptIds.get(String(params.identifier));
       this.post(target, method, replayed === undefined ? params : { identifier: replayed });
     }
@@ -481,7 +614,14 @@ export class DebuggerSupervisor {
   /** Handle `chrome.debugger.onDetach`. */
   handleDetach(tabId: number, reason: string): void {
     const attachment = this.attachments.get(tabId);
-    if (attachment === undefined || !attachment.attached) {
+    if (attachment === undefined) {
+      return;
+    }
+    if (attachment.detaching) {
+      this.attachments.delete(tabId);
+      return;
+    }
+    if (!attachment.attached) {
       return;
     }
     attachment.attached = false;
@@ -540,7 +680,7 @@ export class DebuggerSupervisor {
       throw error;
     }
     // Access may have been revoked while Chrome was attaching.
-    if (this.attachments.get(tabId) !== attachment) {
+    if (this.attachments.get(tabId) !== attachment || attachment.detaching) {
       await this.detachQuietly(tabId);
       throw new ExtensionError("browser_unavailable", "access to the tab ended");
     }
@@ -548,13 +688,18 @@ export class DebuggerSupervisor {
   }
 
   private async replay(tabId: number, attachment: Attachment): Promise<void> {
-    // First, so no replayed script can meet a protected page.
+    if (this.listener.isBorrowedTab(tabId)) {
+      attachment.journal.interception.guardAllDocuments = true;
+      attachment.journal.interception.guarded = true;
+    }
+    // First, so no replayed script or navigation can meet a disallowed page.
     if (attachment.journal.interception.isActive(this.protectedDomains)) {
-      this.intercept({ tabId }, attachment.journal);
+      const { method, params } = attachment.journal.interception.command(this.protectedDomains);
+      await this.api.debugger.sendCommand({ tabId }, method, params);
     }
     for (const { method, params, identifier } of attachment.journal.entries) {
       // The tab may be isolated or released while a previous command is running.
-      if (this.attachments.get(tabId) !== attachment) {
+      if (this.attachments.get(tabId) !== attachment || attachment.detaching) {
         throw new ExtensionError("browser_unavailable", "access to the tab ended");
       }
       const result = await this.api.debugger.sendCommand({ tabId }, method, params);
@@ -579,9 +724,19 @@ export class DebuggerSupervisor {
         ? attachment.journal
         : childJournal(attachment.children, cdpSessionId);
     const { interception } = journal;
-    if (GUARDED.has(method) && !interception.guarded) {
+    const borrowed = this.listener.isBorrowedTab(tabId);
+    if (borrowed && !interception.guardAllDocuments) {
+      interception.guardAllDocuments = true;
       interception.guarded = true;
-      if (method !== "Fetch.enable" && this.protectedDomains.length > 0) {
+      if (method !== "Fetch.enable" && method !== "Fetch.disable") {
+        this.intercept(target, journal);
+      }
+    } else if (GUARDED.has(method) && !interception.guarded) {
+      interception.guarded = true;
+      if (
+        method !== "Fetch.enable" &&
+        (this.protectedDomains.length > 0 || interception.guardAllDocuments)
+      ) {
         this.intercept(target, journal);
       }
     }
@@ -643,7 +798,11 @@ export class DebuggerSupervisor {
 
   private async detachQuietly(tabId: number): Promise<void> {
     try {
-      await withTimeout(this.api.debugger.detach({ tabId }), DETACH_TIMEOUT_MS, "debugger detach");
+      await withTimeout(
+        this.api.debugger.detach({ tabId }),
+        this.detachTimeoutMs,
+        "debugger detach",
+      );
     } catch {
       // Already detached, or Chrome does not answer. Either way no further command is sent.
     }
