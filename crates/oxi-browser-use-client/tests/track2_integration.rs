@@ -13,6 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oxi_browser_use_client::mcp::McpServer;
+use oxi_browser_use_client::page_driver::{
+    PageCleanHtmlRequest, PageClickRequest, PageDriver, PageDriverError, PageDriverFuture,
+    PageEndpoint, PageFillRequest, PageInspectRequest, PageLogsRequest, PageMarkdownRequest,
+    PageNavigateRequest, PagePressRequest, PageScreenshotFormat, PageScreenshotOutput,
+    PageScreenshotRequest, PageSelectRequest, PageSnapshotRequest,
+};
 use oxi_browser_use_client::router::{CallerPolicy, HubRouter, HubRouterServer, ScopedCiGrant};
 use oxi_browser_use_client::{
     ClientError, LocalClient, OxiBrowserUse, RemoteClient, TelemetryEvent, TelemetryObserver,
@@ -2108,5 +2114,399 @@ async fn router_session_login_enforces_caller_policy_strips_token_and_emits_tele
             && ev.outcome == TelemetryOutcome::Ok
     }));
 
+    spoke.shutdown().await;
+}
+
+#[derive(Default)]
+struct IntegrationPageDriverState {
+    events: Vec<String>,
+    disconnected: Vec<PageEndpoint>,
+}
+
+#[derive(Clone, Default)]
+struct IntegrationPageDriver {
+    state: Arc<Mutex<IntegrationPageDriverState>>,
+}
+
+impl PageDriver for IntegrationPageDriver {
+    fn page_navigate<'a>(
+        &'a self,
+        request: PageNavigateRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push(format!("navigate:{}", request.url));
+            Ok(json!({
+                "loaded": true,
+                "url": request.url,
+                "ready_state": "complete",
+                "elapsed_ms": 15,
+                "pending_requests": 0
+            }))
+        })
+    }
+
+    fn page_snapshot<'a>(
+        &'a self,
+        request: PageSnapshotRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push(format!("snapshot:diff={}", request.diff_previous));
+            Ok(json!({
+                "text": "- button \"Submit\" [ref=e1]",
+                "full_text": "- button \"Submit\" [ref=e1]",
+                "refs": {},
+                "ref_count": 1,
+                "approx_tokens": 8,
+                "frame_count": 1,
+                "shadow_element_count": 0
+            }))
+        })
+    }
+
+    fn page_markdown<'a>(
+        &'a self,
+        _request: PageMarkdownRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push("markdown".to_owned());
+            Ok(
+                json!({ "markdown": "# Demo", "title": "Demo", "url": "https://app.example/", "char_count": 6, "approx_tokens": 2, "word_count": 2, "stats": {} }),
+            )
+        })
+    }
+
+    fn page_clean_html<'a>(
+        &'a self,
+        _request: PageCleanHtmlRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push("clean_html".to_owned());
+            Ok(
+                json!({ "html": "<main><h1>Demo</h1></main>", "title": "Demo", "url": "https://app.example/", "char_count": 26, "approx_tokens": 7 }),
+            )
+        })
+    }
+
+    fn page_screenshot<'a>(
+        &'a self,
+        request: PageScreenshotRequest,
+    ) -> PageDriverFuture<'a, Result<PageScreenshotOutput, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push("screenshot".to_owned());
+            let format = request.format.unwrap_or(PageScreenshotFormat::Png);
+            Ok(PageScreenshotOutput {
+                format,
+                mime_type: format.mime_type().to_owned(),
+                width: 800,
+                height: 600,
+                dpr: 2.0,
+                byte_len: 16,
+                base64: request
+                    .output_path
+                    .is_none()
+                    .then(|| "iVBORw0KGgo=".to_owned()),
+                output_path: request.output_path,
+                badge_count: 1,
+                clipped_skipped: 0,
+                clipped_badge_count: 0,
+                labels: Vec::new(),
+                snapshot: None,
+            })
+        })
+    }
+
+    fn page_click<'a>(
+        &'a self,
+        request: PageClickRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push(format!("click:{:?}", request.ref_id));
+            Ok(json!({ "x": 12.0, "y": 34.0, "tag_name": "button" }))
+        })
+    }
+
+    fn page_fill<'a>(
+        &'a self,
+        request: PageFillRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push("fill".to_owned());
+            Ok(json!({ "tag_name": "input", "char_count": request.value.chars().count() }))
+        })
+    }
+
+    fn page_select<'a>(
+        &'a self,
+        request: PageSelectRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push(format!("select:{}", request.value));
+            Ok(json!({ "selected_value": request.value, "selected_label": request.value }))
+        })
+    }
+
+    fn page_press<'a>(
+        &'a self,
+        request: PagePressRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push(format!("press:{}", request.key));
+            Ok(json!({ "ok": true, "key": request.key }))
+        })
+    }
+
+    fn page_inspect<'a>(
+        &'a self,
+        _request: PageInspectRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push("inspect".to_owned());
+            Ok(json!({ "tag_name": "input", "viewport_visible": true }))
+        })
+    }
+
+    fn page_logs<'a>(
+        &'a self,
+        _request: PageLogsRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock page driver")
+                .events
+                .push("logs".to_owned());
+            Ok(json!({ "entries": [], "count": 0 }))
+        })
+    }
+
+    fn page_disconnect<'a>(
+        &'a self,
+        endpoint: PageEndpoint,
+    ) -> PageDriverFuture<'a, Result<(), PageDriverError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().expect("lock page driver");
+            st.events
+                .push(format!("disconnect:{}", endpoint.cdp_socket));
+            st.disconnected.push(endpoint);
+            Ok(())
+        })
+    }
+
+    fn resolve_session_endpoint<'a>(
+        &'a self,
+        session_id: &'a str,
+        _recovery_digest: &'a str,
+    ) -> PageDriverFuture<'a, Result<PageEndpoint, PageDriverError>> {
+        let sid = session_id.to_owned();
+        Box::pin(async move {
+            Ok(PageEndpoint {
+                cdp_socket: format!("/tmp/integ-{sid}.sock"),
+                session_token: format!("test-integ-{sid}-aaaaaaaaaaaa"),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn mcp_router_with_page_driver_roundtrips_sessions_owner_tabs_and_clean_disconnect() {
+    let dir = TempSocketDir::new("mcp-page");
+    let spoke_sock = dir.sock("spoke.sock");
+    let spoke = spawn_mock_spoke(
+        spoke_sock.clone(),
+        "spoke-a",
+        vec![(BrowserChannel::ChromeBeta, "Default".to_owned())],
+    );
+    let fleet = FleetConfig {
+        local_device: Some("hub".to_owned()),
+        default_allowed_callers: vec!["hub".to_owned()],
+        devices: vec![FleetDeviceConfig {
+            device_id: "spoke-a".to_owned(),
+            sleeping: false,
+            intermittent: false,
+            allowed_callers: vec![],
+            transport: DeviceTransportConfig::LocalUnix {
+                socket_path: spoke_sock,
+            },
+            timeout_ms: 5_000,
+            declared_targets: Vec::new(),
+        }],
+    };
+    let policy = CallerPolicy::new()
+        .with_owned_hosts(vec!["hub".to_owned()])
+        .with_allow_task_scoped_owner_tabs(true);
+    let router = HubRouter::from_fleet(fleet, policy).expect("build router");
+    let driver = Arc::new(IntegrationPageDriver::default());
+    let caller = TaskIdentity {
+        caller_device: "hub".to_owned(),
+        agent_id: "mcp-page-agent".to_owned(),
+        task_id: "track2b".to_owned(),
+        scoped_ci_task: false,
+    };
+
+    let server = McpServer::new(router)
+        .with_enforced_caller(caller)
+        .with_allow_owner_tabs(true)
+        .with_page_driver(driver.clone());
+
+    let (mut client_w, server_r) = duplex(64 * 1024);
+    let (server_w, client_r) = duplex(64 * 1024);
+    let serve_task =
+        tokio::spawn(async move { server.serve_io(BufReader::new(server_r), server_w).await });
+    let mut resp_reader = BufReader::new(client_r);
+
+    async fn rpc(
+        w: &mut tokio::io::DuplexStream,
+        r: &mut BufReader<tokio::io::DuplexStream>,
+        payload: Value,
+    ) -> Value {
+        let line = format!("{payload}\n");
+        w.write_all(line.as_bytes()).await.expect("write rpc");
+        w.flush().await.expect("flush rpc");
+        read_json_line::<_, Value>(r, CONTROL_PAYLOAD_LIMIT)
+            .await
+            .expect("read rpc")
+            .expect("some rpc")
+    }
+
+    let list = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    // 9 session lifecycle tools + 11 declarative page_* tools = 20 total.
+    assert_eq!(tools.len(), 20);
+
+    let target = json!({"device": "spoke-a", "browser": "chrome-beta", "profile": "Default"});
+    let opened = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "session_new", "arguments": {"target": target, "session_label": "track2b"}}}),
+    )
+    .await;
+    assert_eq!(opened["result"]["isError"], false);
+    let session_id = opened["result"]["structuredContent"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let digest = opened["result"]["structuredContent"]["recovery_digest"]
+        .as_str()
+        .expect("digest")
+        .to_owned();
+
+    let nav = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "page_navigate", "arguments": {"session_id": session_id, "url": "https://app.example/form"}}}),
+    )
+    .await;
+    assert_eq!(nav["result"]["isError"], false);
+    assert!(!nav.to_string().contains("test-integ-"));
+
+    let snap = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "page_snapshot", "arguments": {"session_id": session_id}}}),
+    )
+    .await;
+    assert_eq!(snap["result"]["isError"], false);
+
+    let filled = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "page_fill", "arguments": {"session_id": session_id, "ref_id": "e1", "value": "non-echoed-field-value"}}}),
+    )
+    .await;
+    assert_eq!(filled["result"]["isError"], false);
+    assert!(!filled.to_string().contains("non-echoed-field-value"));
+
+    let closed = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "session_close", "arguments": {"target": target, "session_id": session_id, "recovery_digest": digest}}}),
+    )
+    .await;
+    assert_eq!(closed["result"]["isError"], false);
+
+    // Owner-tab borrow -> page_inspect via lease_id -> owner_tab_detach disconnects page driver cleanly.
+    let lease = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "owner_tab_attach", "arguments": {"target": target, "allowed_origin": "https://app.example", "purpose": "inspect"}}}),
+    )
+    .await;
+    assert_eq!(lease["result"]["isError"], false);
+    let lease_id = lease["result"]["structuredContent"]["lease_id"]
+        .as_str()
+        .expect("lease_id")
+        .to_owned();
+    let lease_digest = lease["result"]["structuredContent"]["recovery_digest"]
+        .as_str()
+        .expect("lease_digest")
+        .to_owned();
+    let inspect = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "page_inspect", "arguments": {"session_id": lease_id, "selector": "#email"}}}),
+    )
+    .await;
+    assert_eq!(inspect["result"]["isError"], false);
+    let detached = rpc(
+        &mut client_w,
+        &mut resp_reader,
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "owner_tab_detach", "arguments": {"target": target, "lease_id": lease_id, "recovery_digest": lease_digest}}}),
+    )
+    .await;
+    assert_eq!(detached["result"]["isError"], false);
+
+    drop(client_w);
+    serve_task.await.expect("serve join").expect("serve ok");
+
+    {
+        let st = driver.state.lock().expect("lock page driver");
+        assert_eq!(st.disconnected.len(), 2);
+    }
+    assert_eq!(spoke.active_session_count(), 0);
     spoke.shutdown().await;
 }

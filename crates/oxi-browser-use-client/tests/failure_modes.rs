@@ -9,6 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use oxi_browser_use_client::mcp::McpServer;
+use oxi_browser_use_client::page_driver::{
+    PageCleanHtmlRequest, PageClickRequest, PageDriver, PageDriverError, PageDriverFuture,
+    PageEndpoint, PageFillRequest, PageInspectRequest, PageLogsRequest, PageMarkdownRequest,
+    PageNavigateRequest, PagePressRequest, PageScreenshotOutput, PageScreenshotRequest,
+    PageSelectRequest, PageSnapshotRequest,
+};
 use oxi_browser_use_client::router::{
     CallerPolicy, CircuitBreakerConfig, CircuitState, HubRouter, HubRouterServer, ScopedCiGrant,
 };
@@ -1199,4 +1206,210 @@ fn hostile_labels_never_reach_an_export() {
             }
         }
     }
+}
+
+// --- 6. MCP page driver failure modes & bounded disconnect cleanup ----------------------
+
+#[derive(Default)]
+struct FailingPageDriver {
+    disconnected: Mutex<Vec<PageEndpoint>>,
+    hang_disconnect: bool,
+}
+
+impl PageDriver for FailingPageDriver {
+    fn page_navigate<'a>(
+        &'a self,
+        request: PageNavigateRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async move {
+            if request.url.contains("protected.example") || request.url.starts_with("chrome://") {
+                return Err(PageDriverError::Refused(Refusal::ProtectedDomain));
+            }
+            Ok(serde_json::json!({ "loaded": true, "url": request.url }))
+        })
+    }
+
+    fn page_snapshot<'a>(
+        &'a self,
+        _request: PageSnapshotRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("snapshot unavailable".to_owned())) })
+    }
+
+    fn page_markdown<'a>(
+        &'a self,
+        _request: PageMarkdownRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("markdown unavailable".to_owned())) })
+    }
+
+    fn page_clean_html<'a>(
+        &'a self,
+        _request: PageCleanHtmlRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("clean_html unavailable".to_owned())) })
+    }
+
+    fn page_screenshot<'a>(
+        &'a self,
+        _request: PageScreenshotRequest,
+    ) -> PageDriverFuture<'a, Result<PageScreenshotOutput, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("screenshot unavailable".to_owned())) })
+    }
+
+    fn page_click<'a>(
+        &'a self,
+        _request: PageClickRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async {
+            Err(PageDriverError::TargetNotFound(
+                "ref e99 missing".to_owned(),
+            ))
+        })
+    }
+
+    fn page_fill<'a>(
+        &'a self,
+        _request: PageFillRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::PasswordFillRefused) })
+    }
+
+    fn page_select<'a>(
+        &'a self,
+        _request: PageSelectRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("select failed".to_owned())) })
+    }
+
+    fn page_press<'a>(
+        &'a self,
+        _request: PagePressRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("press failed".to_owned())) })
+    }
+
+    fn page_inspect<'a>(
+        &'a self,
+        _request: PageInspectRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("inspect failed".to_owned())) })
+    }
+
+    fn page_logs<'a>(
+        &'a self,
+        _request: PageLogsRequest,
+    ) -> PageDriverFuture<'a, Result<Value, PageDriverError>> {
+        Box::pin(async { Err(PageDriverError::Driver("logs failed".to_owned())) })
+    }
+
+    fn page_disconnect<'a>(
+        &'a self,
+        endpoint: PageEndpoint,
+    ) -> PageDriverFuture<'a, Result<(), PageDriverError>> {
+        Box::pin(async move {
+            if self.hang_disconnect {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            self.disconnected.lock().expect("lock").push(endpoint);
+            Ok(())
+        })
+    }
+
+    fn resolve_session_endpoint<'a>(
+        &'a self,
+        session_id: &'a str,
+        _recovery_digest: &'a str,
+    ) -> PageDriverFuture<'a, Result<PageEndpoint, PageDriverError>> {
+        let sid = session_id.to_owned();
+        Box::pin(async move {
+            Ok(PageEndpoint {
+                cdp_socket: format!("/tmp/fm-{sid}.sock"),
+                session_token: format!("test-fm-{sid}-aaaaaaaaaaaa"),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn mcp_page_driver_enforces_refusals_and_bounded_eof_disconnect_cleanup() {
+    let spoke = Arc::new(FakeSpoke::default());
+    let router = fake_router(&[("spoke-a", &spoke)], owner_policy());
+    let driver = Arc::new(FailingPageDriver::default());
+    let server = McpServer::new(router)
+        .with_enforced_caller(owner())
+        .with_page_driver(driver.clone())
+        .with_cleanup_timeout(Duration::from_millis(80));
+
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"spoke-a","browser":"chrome-beta","profile":"Default"},"session_label":"fm"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"page_navigate","arguments":{"session_id":"sess-1","url":"https://protected.example/vault"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"page_fill","arguments":{"session_id":"sess-1","selector":"input[type=password]","value":"synthetic-never-echo-pw"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"page_navigate","arguments":{"cdp_socket":"/tmp/explicit-cdp.sock","session_token":"test-explicit-aaaaaaaaaaaaaaaa","url":"https://ok.example/"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut out = Vec::new();
+    server
+        .serve_io(requests.as_bytes(), &mut out)
+        .await
+        .expect("serve_io EOF completes");
+    let raw = String::from_utf8(out).expect("utf-8");
+    assert!(!raw.contains("synthetic-never-echo-pw"));
+    assert!(!raw.contains("test-fm-"));
+    assert!(!raw.contains("test-explicit-"));
+
+    let replies: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["refusal_code"],
+        "protected_domain"
+    );
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["error_code"],
+        "password_fill_refused"
+    );
+    assert_eq!(replies[3]["result"]["isError"], false);
+
+    // Both tracked session endpoint AND explicit endpoint were cleanly disconnected on EOF,
+    // and the leaked daemon session was closed.
+    {
+        let disconnected = driver.disconnected.lock().expect("lock");
+        assert_eq!(disconnected.len(), 2);
+        assert_eq!(spoke.live_sessions(), 0);
+    }
+
+    // A hung page_disconnect during EOF cleanup is bounded by cleanup_timeout and still closes
+    // the leaked session.
+    let spoke_hang = Arc::new(FakeSpoke::default());
+    let router_hang = fake_router(&[("spoke-a", &spoke_hang)], owner_policy());
+    let hung_driver = Arc::new(FailingPageDriver {
+        disconnected: Mutex::new(Vec::new()),
+        hang_disconnect: true,
+    });
+    let bounded = McpServer::new(router_hang)
+        .with_enforced_caller(owner())
+        .with_page_driver(hung_driver)
+        .with_cleanup_timeout(Duration::from_millis(60));
+    let started = std::time::Instant::now();
+    let mut out2 = Vec::new();
+    bounded
+        .serve_io(
+            [
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"target":{"device":"spoke-a","browser":"chrome-beta","profile":"Default"},"session_label":"hang"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"page_navigate","arguments":{"session_id":"sess-1","url":"https://ok.example/"}}}"#,
+            ]
+            .join("\n")
+            .as_bytes(),
+            &mut out2,
+        )
+        .await
+        .expect("bounded EOF completes promptly");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(spoke_hang.live_sessions(), 0);
 }

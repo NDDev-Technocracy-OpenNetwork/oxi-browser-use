@@ -1,8 +1,10 @@
 //! Standalone `oxi-browser-use` CLI entrypoint.
 
+use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::error::ErrorKind;
@@ -15,9 +17,18 @@ use oxi_browser_use::doctor::run_doctor;
 use oxi_browser_use::error::{HostError, refusal_code};
 use oxi_browser_use::install::{Platform, install, manifest_path, replace_binary, rollback_binary};
 use oxi_browser_use::native_bridge::{self, DaemonStart, is_browser_invocation};
+use oxi_browser_use::page::{
+    CdpClientConfig, CleanHtmlOptions, GetLatestLogsOptions, MarkdownExtractionOptions, PageEngine,
+    PageError, RustCdpPageDriver, ScreenshotFormat, ScreenshotOptions, SnapshotOptions,
+    SnapshotRefTarget, ViewportOverride, WaitForPageLoadOptions, click_ref, fill_ref, inspect_ref,
+    map_page_error, normalize_snapshot_ref, parse_log_level, parse_log_source,
+    read_safe_input_file, select_option_ref, validate_private_output_path,
+    write_private_output_file,
+};
 use oxi_browser_use::paths::{HostPaths, ensure_private_dir, home_dir};
 use oxi_browser_use::route::{Route, answer_stdio, load_fleet, serve_router};
 use oxi_browser_use::wire::{HandoffKind, HostReply, HostRequest};
+use oxi_browser_use_client::PageDriverError;
 use oxi_browser_use_client::mcp::McpServer;
 use oxi_browser_use_contract::{
     AuthorizedLoginRequest, BrowserChannel, DEFAULT_LOGIN_TIMEOUT_MS,
@@ -26,7 +37,7 @@ use oxi_browser_use_contract::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Shown instead of the reply itself, which may carry an ownership proof.
@@ -133,6 +144,25 @@ enum Command {
     Session {
         #[command(subcommand)]
         command: Box<SessionCommand>,
+    },
+    /// Run pure-Rust declarative CDP page automation directly against a session's `cdp.sock`.
+    Page {
+        /// Private (`0600`) Unix socket path of the session's CDP relay (defaults to `OXI_BROWSER_USE_CDP_SOCKET`).
+        #[arg(long = "cdp-socket", global = true, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Ephemeral CDP session bearer token (prefer `--token-env` / `OXI_BROWSER_USE_SESSION_TOKEN` to avoid argv exposure).
+        #[arg(long = "session-token", global = true, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Environment variable containing the ephemeral CDP session bearer token.
+        #[arg(
+            long = "token-env",
+            global = true,
+            default_value = "OXI_BROWSER_USE_SESSION_TOKEN",
+            value_name = "VAR"
+        )]
+        token_env: String,
+        #[command(subcommand)]
+        command: Box<PageCommand>,
     },
     /// Close every agent session of a profile.
     Revoke {
@@ -335,6 +365,189 @@ enum SessionCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PageCommand {
+    /// Navigate to an HTTP(S) URL and wait for load and bounded network-idle settle.
+    Navigate {
+        /// Destination URL.
+        url: String,
+        /// Overall load timeout in milliseconds.
+        #[arg(long = "timeout-ms")]
+        timeout_ms: Option<u64>,
+        /// Network-idle quiet window in milliseconds.
+        #[arg(long = "network-idle-ms")]
+        network_idle_ms: Option<u64>,
+        /// Settle on `DOMContentLoaded` instead of waiting for `load`.
+        #[arg(long = "no-wait-load")]
+        no_wait_load: bool,
+    },
+    /// Capture a compact accessibility tree snapshot (or smart diff) with deterministic `e1..eN` refs.
+    Snapshot {
+        /// Emit only landmarks, headings, live regions, structural containers, and interactive controls.
+        #[arg(long)]
+        outline: bool,
+        /// Emit only interactive controls (`[ref=eN]`).
+        #[arg(long = "interactive-only")]
+        interactive_only: bool,
+        /// Optional case-insensitive substring or `/regex/` filter.
+        #[arg(long)]
+        search: Option<String>,
+        /// Lines of context retained above and below each `--search` match.
+        #[arg(long = "context-lines")]
+        context_lines: Option<usize>,
+        /// Maximum accessibility tree traversal depth.
+        #[arg(long = "max-depth")]
+        max_depth: Option<usize>,
+        /// Previous snapshot file (plain text or `--json` output) for line-level smart diffing.
+        #[arg(long = "previous-file", value_name = "PATH")]
+        previous_file: Option<PathBuf>,
+        /// Write deterministic ref map JSON (`0600`) for subsequent `--ref-id` commands.
+        #[arg(long = "refs-out", value_name = "PATH")]
+        refs_out: Option<PathBuf>,
+    },
+    /// Extract clean GitHub-Flavored Markdown from the active page.
+    Markdown {
+        /// Include navigation/header/footer/aside chrome.
+        #[arg(long = "include-chrome")]
+        include_chrome: bool,
+        /// Extract from the entire document body instead of preferring `<main>`/`<article>`.
+        #[arg(long = "full-page")]
+        full_page: bool,
+        /// Optional CSS selector restricting extraction scope.
+        #[arg(long)]
+        selector: Option<String>,
+        /// Optional maximum character cap.
+        #[arg(long = "max-chars")]
+        max_chars: Option<usize>,
+    },
+    /// Extract bloat-stripped semantic HTML from the active page.
+    #[command(name = "clean-html")]
+    CleanHtml {
+        /// Optional CSS selector restricting extraction scope.
+        #[arg(long)]
+        selector: Option<String>,
+        /// Disable open Shadow DOM piercing.
+        #[arg(long = "no-shadow")]
+        no_shadow: bool,
+        /// Optional maximum character cap.
+        #[arg(long = "max-chars")]
+        max_chars: Option<usize>,
+    },
+    /// Capture a clean or accessibility-labeled screenshot.
+    Screenshot {
+        /// Write the captured image to a private (`0600`) file path instead of inline base64.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Image encoding format (`png`, `jpeg`, or `webp`).
+        #[arg(long, default_value = "png")]
+        format: String,
+        /// Compression quality `0..=100` (JPEG/WebP).
+        #[arg(long)]
+        quality: Option<u8>,
+        /// Capture the full scrollable document height and width.
+        #[arg(long = "full-page")]
+        full_page: bool,
+        /// Overlay CSP-safe accessibility ref badges (`e1..eN`) before capturing.
+        #[arg(long)]
+        labels: bool,
+        /// Maximum number of accessibility badges rendered.
+        #[arg(long = "max-labels")]
+        max_labels: Option<usize>,
+        /// Temporary viewport width override in CSS pixels (restored after capture).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Temporary viewport height override in CSS pixels (restored after capture).
+        #[arg(long)]
+        height: Option<u32>,
+        /// Temporary device pixel ratio override (restored after capture).
+        #[arg(long)]
+        dpr: Option<f64>,
+    },
+    /// Click an element identified by a snapshot ref or CSS selector.
+    Click {
+        /// Snapshot ref token (e.g. `e3`), paired with `--refs-file`.
+        #[arg(long = "ref-id")]
+        ref_id: Option<String>,
+        /// Ref map JSON produced by `page snapshot --refs-out`.
+        #[arg(long = "refs-file", value_name = "PATH")]
+        refs_file: Option<PathBuf>,
+        /// CSS selector targeting the element.
+        #[arg(long)]
+        selector: Option<String>,
+    },
+    /// Fill a non-secret input identified by a snapshot ref or CSS selector (refuses password inputs).
+    Fill {
+        /// Snapshot ref token (e.g. `e3`), paired with `--refs-file`.
+        #[arg(long = "ref-id")]
+        ref_id: Option<String>,
+        /// Ref map JSON produced by `page snapshot --refs-out`.
+        #[arg(long = "refs-file", value_name = "PATH")]
+        refs_file: Option<PathBuf>,
+        /// CSS selector targeting the element.
+        #[arg(long)]
+        selector: Option<String>,
+        /// Text value to insert (never logged or echoed; prefer `--stdin` for sensitive non-password values).
+        #[arg(long, conflicts_with = "stdin")]
+        value: Option<String>,
+        /// Read the text value to insert from stdin.
+        #[arg(long, conflicts_with = "value")]
+        stdin: bool,
+    },
+    /// Select an `<option>` on a `<select>` identified by a snapshot ref or CSS selector.
+    Select {
+        /// Snapshot ref token (e.g. `e3`), paired with `--refs-file`.
+        #[arg(long = "ref-id")]
+        ref_id: Option<String>,
+        /// Ref map JSON produced by `page snapshot --refs-out`.
+        #[arg(long = "refs-file", value_name = "PATH")]
+        refs_file: Option<PathBuf>,
+        /// CSS selector targeting the `<select>` element.
+        #[arg(long)]
+        selector: Option<String>,
+        /// Option value or visible label text to select.
+        #[arg(long)]
+        value: String,
+    },
+    /// Dispatch a keyboard key press or modifier chord (e.g. `Enter`, `Tab`, `Control+a`).
+    Press {
+        /// Key name or modifier chord.
+        key: String,
+    },
+    /// Inspect layout bounds, clipping, scroll overflow, computed styles, ARIA, and safe form state.
+    Inspect {
+        /// Snapshot ref token (e.g. `e3`), paired with `--refs-file`.
+        #[arg(long = "ref-id")]
+        ref_id: Option<String>,
+        /// Ref map JSON produced by `page snapshot --refs-out`.
+        #[arg(long = "refs-file", value_name = "PATH")]
+        refs_file: Option<PathBuf>,
+        /// CSS selector targeting the element.
+        #[arg(long)]
+        selector: Option<String>,
+    },
+    /// Query filtered, secret-scrubbed console, uncaught pageerror, and failed network logs.
+    Logs {
+        /// Maximum number of log entries to return from the tail.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Severity filter (`debug`, `log`, `info`, `warn`, `error`); may be repeated.
+        #[arg(long)]
+        level: Vec<String>,
+        /// Source filter (`console`, `pageerror`, `network`); may be repeated.
+        #[arg(long)]
+        source: Vec<String>,
+        /// Case-insensitive substring filter.
+        #[arg(long)]
+        search: Option<String>,
+        /// Retain only entries recorded at or after this Unix epoch millisecond timestamp.
+        #[arg(long = "since-ms")]
+        since_ms: Option<u64>,
+        /// Emit consecutive identical log lines separately instead of folding them.
+        #[arg(long = "no-fold")]
+        no_fold: bool,
+    },
+}
+
 #[derive(Debug, clap::Args)]
 struct TargetArgs {
     /// Browser channel, for example `chrome-beta`.
@@ -471,10 +684,25 @@ async fn execute(
         }))?;
         return Ok(Outcome::Done);
     }
+    if let Command::Page {
+        socket,
+        token,
+        token_env,
+        command,
+    } = command
+    {
+        let protected_domains = HostPaths::from_env()
+            .ok()
+            .and_then(|paths| HostConfig::load(&paths.config_file()).ok())
+            .map(|cfg| cfg.settings.protected_domains)
+            .unwrap_or_default();
+        run_page(socket, token, &token_env, *command, protected_domains, json).await?;
+        return Ok(Outcome::Done);
+    }
     let paths = HostPaths::from_env()?;
     let socket = paths.daemon_socket();
     match command {
-        Command::Version => {}
+        Command::Version | Command::Page { .. } => {}
         Command::Daemon => return run_daemon(paths).await,
         Command::NativeBridge { origin } => {
             native_bridge::run(
@@ -599,10 +827,21 @@ async fn run_mcp(paths: &HostPaths, route: &RouteArgs) -> Result<(), HostError> 
         task_id: "interactive".to_owned(),
         scoped_ci_task: false,
     };
+    let protected_domains = HostConfig::load(&paths.config_file())
+        .map(|cfg| cfg.settings.protected_domains)
+        .unwrap_or_default();
+    let mut driver = RustCdpPageDriver::new().with_protected_domains(protected_domains);
+    if let Route::Socket(ref daemon_socket) = route {
+        driver = driver.with_daemon_socket(daemon_socket.clone());
+    }
+    let driver = Arc::new(driver);
     let server = McpServer::new(route.client()?)
         .with_enforced_caller(caller)
-        .with_allow_owner_tabs(allow_owner_tabs);
-    Ok(server.serve_stdio().await?)
+        .with_allow_owner_tabs(allow_owner_tabs)
+        .with_page_driver(driver.clone());
+    let outcome = server.serve_stdio().await;
+    driver.disconnect_all().await;
+    Ok(outcome?)
 }
 
 async fn serve_remote_caller(route: &RouteArgs) -> Result<Outcome, HostError> {
@@ -1055,4 +1294,595 @@ fn show<T: Serialize>(
 fn print_json<T: Serialize>(value: &T) -> Result<(), HostError> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+const MAX_STDIN_FILL_BYTES: usize = 1024 * 1024;
+const MAX_STDIN_READ_LIMIT: u64 = 1024 * 1024 + 1;
+
+fn driver_error_to_host(err: PageDriverError) -> HostError {
+    match err {
+        PageDriverError::Refused(refusal) => HostError::Refused(refusal),
+        other => HostError::Invalid(other.to_string()),
+    }
+}
+
+fn page_error_to_host(err: PageError, token: &str, secret: Option<&str>) -> HostError {
+    driver_error_to_host(map_page_error(err, token, secret))
+}
+
+fn resolve_cli_cdp_socket(socket: Option<PathBuf>) -> Result<PathBuf, HostError> {
+    socket
+        .or_else(|| {
+            std::env::var_os("OXI_BROWSER_USE_CDP_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| {
+            HostError::Invalid(
+                "missing CDP socket: pass --cdp-socket <path> or set OXI_BROWSER_USE_CDP_SOCKET"
+                    .to_owned(),
+            )
+        })
+}
+
+fn resolve_cli_session_token(token: Option<String>, token_env: &str) -> Result<String, HostError> {
+    if let Some(explicit) = token.filter(|t| !t.is_empty()) {
+        return Ok(explicit);
+    }
+    if token_env.trim().is_empty() {
+        return Err(HostError::Invalid(
+            "--token-env must name a non-empty environment variable".to_owned(),
+        ));
+    }
+    std::env::var(token_env)
+        .ok()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            HostError::Invalid(format!(
+                "missing CDP session token: pass --session-token or set {token_env}"
+            ))
+        })
+}
+
+fn load_snapshot_refs_file(path: &Path) -> Result<BTreeMap<String, SnapshotRefTarget>, HostError> {
+    let raw = read_safe_input_file(path).map_err(driver_error_to_host)?;
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, SnapshotRefTarget>>(&raw) {
+        return Ok(map);
+    }
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|err| HostError::Invalid(format!("invalid refs JSON file: {err}")))?;
+    if let Some(refs_val) = val.get("refs").cloned() {
+        return serde_json::from_value::<BTreeMap<String, SnapshotRefTarget>>(refs_val).map_err(
+            |err| HostError::Invalid(format!("invalid refs field in snapshot JSON: {err}")),
+        );
+    }
+    Err(HostError::Invalid(
+        "refs file must be a JSON ref map produced by `page snapshot --refs-out`".to_owned(),
+    ))
+}
+
+fn resolve_cli_target_ref(
+    ref_id: Option<String>,
+    refs_file: Option<PathBuf>,
+    selector: Option<String>,
+) -> Result<CliElementTarget, HostError> {
+    let ref_id = ref_id.filter(|s| !s.trim().is_empty());
+    let selector = selector.filter(|s| !s.trim().is_empty());
+    match (ref_id, selector) {
+        (Some(raw_ref), None) => {
+            let refs_path = refs_file.ok_or_else(|| {
+                HostError::Invalid(
+                    "--ref-id requires --refs-file <path> (capture with `page snapshot --refs-out <path>`)"
+                        .to_owned(),
+                )
+            })?;
+            let key = normalize_snapshot_ref(&raw_ref)
+                .map_err(|err| HostError::Invalid(err.to_string()))?;
+            let refs = load_snapshot_refs_file(&refs_path)?;
+            let target = refs.get(&key).cloned().ok_or_else(|| {
+                HostError::Invalid(format!(
+                    "snapshot ref {key:?} not found in {}",
+                    refs_path.display()
+                ))
+            })?;
+            Ok(CliElementTarget::Ref(Box::new(target)))
+        }
+        (None, Some(sel)) => Ok(CliElementTarget::Selector(sel)),
+        (Some(_), Some(_)) => Err(HostError::Invalid(
+            "specify either --ref-id or --selector, not both".to_owned(),
+        )),
+        (None, None) => Err(HostError::Invalid(
+            "specify either --ref-id (with --refs-file) or --selector".to_owned(),
+        )),
+    }
+}
+
+enum CliElementTarget {
+    Ref(Box<SnapshotRefTarget>),
+    Selector(String),
+}
+
+fn parse_screenshot_format(raw: &str) -> Result<ScreenshotFormat, HostError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "png" => Ok(ScreenshotFormat::Png),
+        "jpeg" | "jpg" => Ok(ScreenshotFormat::Jpeg),
+        "webp" => Ok(ScreenshotFormat::Webp),
+        other => Err(HostError::Invalid(format!(
+            "unsupported screenshot format {other:?} (expected png, jpeg, or webp)"
+        ))),
+    }
+}
+
+fn load_previous_snapshot_text(path: &Path) -> Result<String, HostError> {
+    let raw = read_safe_input_file(path).map_err(driver_error_to_host)?;
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+        && let Some(full_text) = map.get("full_text").and_then(Value::as_str)
+    {
+        return Ok(full_text.to_owned());
+    }
+    Ok(raw)
+}
+
+async fn read_fill_value_stdin() -> Result<String, HostError> {
+    let mut bytes = Vec::new();
+    tokio::io::stdin()
+        .take(MAX_STDIN_READ_LIMIT)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|source| HostError::Io {
+            context: "read fill value from stdin".to_owned(),
+            source,
+        })?;
+    if bytes.len() > MAX_STDIN_FILL_BYTES {
+        return Err(HostError::Invalid(format!(
+            "stdin fill payload exceeds {MAX_STDIN_FILL_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| HostError::Invalid("stdin fill payload must be valid UTF-8".to_owned()))
+}
+
+async fn run_page(
+    socket: Option<PathBuf>,
+    token: Option<String>,
+    token_env: &str,
+    command: PageCommand,
+    protected_domains: Vec<String>,
+    json_out: bool,
+) -> Result<(), HostError> {
+    let socket_path = resolve_cli_cdp_socket(socket)?;
+    let session_token = resolve_cli_session_token(token, token_env)?;
+
+    // Validate local file paths and CLI-only arguments before opening a CDP socket.
+    match &command {
+        PageCommand::Screenshot { out, format, .. } => {
+            let _ = parse_screenshot_format(format)?;
+            if let Some(out_path) = out {
+                validate_private_output_path(out_path).map_err(driver_error_to_host)?;
+            }
+        }
+        PageCommand::Snapshot {
+            refs_out: Some(refs_path),
+            ..
+        } => {
+            validate_private_output_path(refs_path).map_err(driver_error_to_host)?;
+        }
+        PageCommand::Fill { value, stdin, .. } => {
+            if value.is_none() && !stdin {
+                return Err(HostError::Invalid(
+                    "page fill requires --value <text> or --stdin".to_owned(),
+                ));
+            }
+        }
+        PageCommand::Logs { level, source, .. } => {
+            for item in level {
+                parse_log_level(item).map_err(driver_error_to_host)?;
+            }
+            for item in source {
+                parse_log_source(item).map_err(driver_error_to_host)?;
+            }
+        }
+        _ => {}
+    }
+
+    let engine = PageEngine::connect_unix(&socket_path, &session_token, CdpClientConfig::default())
+        .await
+        .map_err(|err| page_error_to_host(err, &session_token, None))?;
+
+    let outcome = execute_page_command(
+        &engine,
+        command,
+        &session_token,
+        protected_domains,
+        json_out,
+    )
+    .await;
+
+    // Always close with RFC 6455 normal code 1000 so multi-command CLI workflows keep the
+    // daemon session alive until explicit `session close`.
+    let _ = engine.close(false, Some("normal")).await;
+    outcome
+}
+
+async fn execute_page_command(
+    engine: &PageEngine,
+    command: PageCommand,
+    token: &str,
+    protected_domains: Vec<String>,
+    json_out: bool,
+) -> Result<(), HostError> {
+    match command {
+        PageCommand::Navigate {
+            url,
+            timeout_ms,
+            network_idle_ms,
+            no_wait_load,
+        } => {
+            let defaults = WaitForPageLoadOptions::default();
+            let options = WaitForPageLoadOptions {
+                timeout_ms: timeout_ms.unwrap_or(defaults.timeout_ms),
+                network_idle_ms: network_idle_ms.unwrap_or(defaults.network_idle_ms),
+                wait_until_load: !no_wait_load,
+                protected_domains,
+                ignore_url_patterns: defaults.ignore_url_patterns,
+            };
+            let result = engine
+                .navigate(&url, options)
+                .await
+                .map_err(|err| page_error_to_host(err, token, None))?;
+            show(&result, json_out, |res| {
+                format!(
+                    "{} (loaded={}, ready_state={}, elapsed={}ms, pending={})",
+                    res.url, res.loaded, res.ready_state, res.elapsed_ms, res.pending_requests
+                )
+            })
+        }
+        PageCommand::Snapshot {
+            outline,
+            interactive_only,
+            search,
+            context_lines,
+            max_depth,
+            previous_file,
+            refs_out,
+        } => {
+            let previous_snapshot = previous_file
+                .as_deref()
+                .map(load_previous_snapshot_text)
+                .transpose()?;
+            let defaults = SnapshotOptions::default();
+            let options = SnapshotOptions {
+                outline,
+                interactive_only,
+                search,
+                search_is_regex: false,
+                context_lines: context_lines.unwrap_or(defaults.context_lines),
+                max_depth: max_depth.unwrap_or(defaults.max_depth),
+                previous_snapshot,
+                frame_url: None,
+                frame_name: None,
+            };
+            let result = engine
+                .snapshot(options)
+                .await
+                .map_err(|err| page_error_to_host(err, token, None))?;
+            if let Some(refs_path) = refs_out {
+                let encoded = serde_json::to_vec_pretty(&result.refs)?;
+                write_private_output_file(&refs_path, &encoded).map_err(driver_error_to_host)?;
+            }
+            show(&result, json_out, |res| res.text.clone())
+        }
+        PageCommand::Markdown {
+            include_chrome,
+            full_page,
+            selector,
+            max_chars,
+        } => {
+            let options = MarkdownExtractionOptions {
+                include_chrome,
+                main_content_only: !full_page,
+                base_url: None,
+                selector,
+                max_chars,
+            };
+            let result = engine
+                .markdown(options)
+                .await
+                .map_err(|err| page_error_to_host(err, token, None))?;
+            show(&result, json_out, |res| res.markdown.clone())
+        }
+        PageCommand::CleanHtml {
+            selector,
+            no_shadow,
+            max_chars,
+        } => {
+            let options = CleanHtmlOptions {
+                selector,
+                pierce_shadow_dom: !no_shadow,
+                max_chars,
+            };
+            let result = engine
+                .clean_html(options)
+                .await
+                .map_err(|err| page_error_to_host(err, token, None))?;
+            show(&result, json_out, |res| res.html.clone())
+        }
+        PageCommand::Screenshot {
+            out,
+            format,
+            quality,
+            full_page,
+            labels,
+            max_labels,
+            width,
+            height,
+            dpr,
+        } => {
+            let format = parse_screenshot_format(&format)?;
+            let viewport = if width.is_some() || height.is_some() || dpr.is_some() {
+                let (default_w, default_h) = match (width, height) {
+                    (Some(w), Some(h)) => (w, h),
+                    _ => query_viewport_dimensions(engine).await,
+                };
+                Some(ViewportOverride {
+                    width: width.unwrap_or(default_w),
+                    height: height.unwrap_or(default_h),
+                    dpr: dpr.unwrap_or(1.0),
+                    mobile: false,
+                })
+            } else {
+                None
+            };
+            let defaults = ScreenshotOptions::default();
+            let options = ScreenshotOptions {
+                format,
+                quality,
+                clip: None,
+                full_page,
+                viewport,
+                with_accessibility_labels: labels,
+                max_labels: max_labels.unwrap_or(defaults.max_labels),
+                edge_padding: defaults.edge_padding,
+                show_outlines: defaults.show_outlines,
+                snapshot: None,
+            };
+            let shot = engine
+                .screenshot(options)
+                .await
+                .map_err(|err| page_error_to_host(err, token, None))?;
+            let byte_len = shot.bytes.len();
+            let output_path = if let Some(out_path) = out {
+                write_private_output_file(&out_path, &shot.bytes).map_err(driver_error_to_host)?;
+                Some(out_path.display().to_string())
+            } else {
+                None
+            };
+            let payload = json!({
+                "format": shot.format,
+                "width": shot.width,
+                "height": shot.height,
+                "dpr": shot.dpr,
+                "byte_len": byte_len,
+                "output_path": output_path,
+                "base64": if output_path.is_none() { Some(&shot.base64) } else { None },
+                "badge_count": shot.badge_count,
+                "clipped_skipped": shot.clipped_skipped,
+                "clipped_badge_count": shot.clipped_badge_count,
+                "labels": shot.labels,
+                "snapshot": shot.snapshot,
+            });
+            show(&payload, json_out, |_| match &output_path {
+                Some(path) => format!(
+                    "wrote {} ({}x{} @{}x, {} bytes, {} badge(s))",
+                    path, shot.width, shot.height, shot.dpr, byte_len, shot.badge_count
+                ),
+                None => format!(
+                    "captured {:?} ({}x{} @{}x, {} bytes, {} badge(s))",
+                    shot.format, shot.width, shot.height, shot.dpr, byte_len, shot.badge_count
+                ),
+            })
+        }
+        PageCommand::Click {
+            ref_id,
+            refs_file,
+            selector,
+        } => {
+            let target = resolve_cli_target_ref(ref_id, refs_file, selector)?;
+            let res = match target {
+                CliElementTarget::Ref(ref_target) => click_ref(engine.client(), &ref_target).await,
+                CliElementTarget::Selector(sel) => engine.click_selector(&sel).await,
+            }
+            .map_err(|err| page_error_to_host(err, token, None))?;
+            show(&res, json_out, |r| {
+                format!(
+                    "clicked {} at ({:.1}, {:.1})",
+                    r.tag_name.as_deref().unwrap_or("element"),
+                    r.x,
+                    r.y
+                )
+            })
+        }
+        PageCommand::Fill {
+            ref_id,
+            refs_file,
+            selector,
+            value,
+            stdin,
+        } => {
+            let target = resolve_cli_target_ref(ref_id, refs_file, selector)?;
+            let text = if stdin {
+                read_fill_value_stdin().await?
+            } else {
+                value.ok_or_else(|| {
+                    HostError::Invalid("page fill requires --value <text> or --stdin".to_owned())
+                })?
+            };
+            let res = match target {
+                CliElementTarget::Ref(ref_target) => {
+                    fill_ref(engine.client(), &ref_target, &text).await
+                }
+                CliElementTarget::Selector(sel) => engine.fill_selector(&sel, &text).await,
+            }
+            .map_err(|err| page_error_to_host(err, token, Some(&text)))?;
+            show(&res, json_out, |r| {
+                format!("filled {} ({} char(s))", r.tag_name, r.char_count)
+            })
+        }
+        PageCommand::Select {
+            ref_id,
+            refs_file,
+            selector,
+            value,
+        } => {
+            let target = resolve_cli_target_ref(ref_id, refs_file, selector)?;
+            let res = match target {
+                CliElementTarget::Ref(ref_target) => {
+                    select_option_ref(engine.client(), &ref_target, &value).await
+                }
+                CliElementTarget::Selector(sel) => {
+                    engine.select_option_selector(&sel, &value).await
+                }
+            }
+            .map_err(|err| page_error_to_host(err, token, None))?;
+            show(&res, json_out, |r| {
+                format!("selected {:?} ({:?})", r.selected_value, r.selected_label)
+            })
+        }
+        PageCommand::Press { key } => {
+            engine
+                .press_key(&key)
+                .await
+                .map_err(|err| page_error_to_host(err, token, None))?;
+            let payload = json!({ "ok": true, "key": key });
+            show(&payload, json_out, |_| format!("pressed {key}"))
+        }
+        PageCommand::Inspect {
+            ref_id,
+            refs_file,
+            selector,
+        } => {
+            let target = resolve_cli_target_ref(ref_id, refs_file, selector)?;
+            let res = match target {
+                CliElementTarget::Ref(ref_target) => {
+                    inspect_ref(engine.client(), &ref_target).await
+                }
+                CliElementTarget::Selector(sel) => engine.inspect_selector(&sel).await,
+            }
+            .map_err(|err| page_error_to_host(err, token, None))?;
+            show(&res, json_out, |r| {
+                format!(
+                    "<{} id={:?}> box=({:.1},{:.1} {:.1}x{:.1}) visible={} clipped={}",
+                    r.tag_name,
+                    r.id,
+                    r.bounding_box.x,
+                    r.bounding_box.y,
+                    r.bounding_box.width,
+                    r.bounding_box.height,
+                    r.viewport_visible,
+                    r.clipped_by_ancestors
+                )
+            })
+        }
+        PageCommand::Logs {
+            limit,
+            level,
+            source,
+            search,
+            since_ms,
+            no_fold,
+        } => {
+            let levels = if level.is_empty() {
+                None
+            } else {
+                Some(
+                    level
+                        .iter()
+                        .map(|raw| parse_log_level(raw).map_err(driver_error_to_host))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
+            let sources = if source.is_empty() {
+                None
+            } else {
+                Some(
+                    source
+                        .iter()
+                        .map(|raw| parse_log_source(raw).map_err(driver_error_to_host))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
+            // Brief round-trip barrier so any browser-replayed Log.entryAdded frames emitted on
+            // connect are drained into the ring buffer before snapshotting.
+            let _ = engine
+                .client()
+                .send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "0", "returnByValue": true }),
+                )
+                .await;
+            let defaults = GetLatestLogsOptions::default();
+            let options = GetLatestLogsOptions {
+                limit: limit.unwrap_or(defaults.limit),
+                levels,
+                sources,
+                search,
+                search_is_regex: false,
+                since_ms,
+                fold_consecutive: !no_fold,
+            };
+            let entries = engine.logs(&options);
+            let payload = json!({ "entries": entries, "count": entries.len() });
+            show(&payload, json_out, |_| {
+                if entries.is_empty() {
+                    "no page logs".to_owned()
+                } else {
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            let repeat = if entry.count > 1 {
+                                format!(" (x{})", entry.count)
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "[{:?}/{:?}] {}{}",
+                                entry.source, entry.level, entry.text, repeat
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })
+        }
+    }
+}
+
+async fn query_viewport_dimensions(engine: &PageEngine) -> (u32, u32) {
+    let Ok(reply) = engine
+        .client()
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ w: Math.max(1, Math.round(window.innerWidth || 1280)), h: Math.max(1, Math.round(window.innerHeight || 720)) })",
+                "returnByValue": true,
+            }),
+        )
+        .await
+    else {
+        return (1280, 720);
+    };
+    let val = reply.pointer("/result/value").unwrap_or(&Value::Null);
+    let w = val
+        .get("w")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1280);
+    let h = val
+        .get("h")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(720);
+    (w, h)
 }

@@ -157,6 +157,17 @@ development builds):
 3. Run `oxi-browser-use doctor` and `oxi-browser-use status` to confirm native host admission and
    profile registration.
 
+### Operational Reproducibility Note
+
+- **Verify the browser record's actual OU in Google Admin Console:** returning managed browser
+  records do not automatically move into a new child OU from the enrollment token alone. Check
+  **Devices -> Chrome -> Managed browsers** and confirm the host record sits in the target OU
+  before debugging missing policies.
+- **Keep `Policy for extensions` managed consent JSON configured:** force-installing via
+  `ExtensionSettings` and `update.xml` loads the signed extension, while automatic headless
+  `connectNative` activation requires `Policy for extensions` JSON (`enterpriseConsent: true`,
+  `consentRevision: 1`) so the fail-closed consent gate activates without manual popup interaction.
+
 ## Unenrollment & Rollback
 
 To unenroll a macOS host from Chrome Enterprise Core without disrupting unrelated Chrome data:

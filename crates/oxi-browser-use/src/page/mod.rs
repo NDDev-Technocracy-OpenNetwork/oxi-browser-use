@@ -16,6 +16,7 @@
 pub mod actions;
 pub mod cdp_client;
 pub mod content;
+pub mod driver;
 pub mod snapshot;
 
 use std::path::Path;
@@ -46,6 +47,10 @@ pub use content::{
     PageMarkdownResult, SemanticDomNode, SemanticElementNode, capture_clean_html,
     capture_page_markdown, clean_html_string, is_secret_input_descriptor,
     is_secret_semantic_element, render_clean_html, render_semantic_markdown, scrub_sensitive_text,
+};
+pub use driver::{
+    RustCdpPageDriver, map_page_error, parse_log_level, parse_log_source, read_safe_input_file,
+    validate_private_output_path, write_private_output_file,
 };
 pub use snapshot::{
     DomNodeMeta, RawAxNode, RawAxProperty, RawAxValue, RawDomNode, SmartDiffKind, SmartDiffResult,
