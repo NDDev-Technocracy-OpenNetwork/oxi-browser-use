@@ -131,6 +131,7 @@ export class ExtensionController {
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private failures = 0;
+  private identity: Promise<string> | undefined;
   private pendingUpdate: string | undefined;
   private loaded = false;
   private reloading = false;
@@ -449,7 +450,16 @@ export class ExtensionController {
     this.broadcast();
   }
 
-  private async installId(): Promise<string> {
+  /** Shared by parallel connection attempts, which would otherwise each create an identity. */
+  private installId(): Promise<string> {
+    this.identity ??= this.loadInstallId().catch((error: unknown) => {
+      this.identity = undefined;
+      throw error;
+    });
+    return this.identity;
+  }
+
+  private async loadInstallId(): Promise<string> {
     const stored = await this.call(this.api.storage.local.get(INSTALL_KEY));
     const known = stored[INSTALL_KEY];
     if (typeof known === "string") {

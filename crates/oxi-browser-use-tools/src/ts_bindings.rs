@@ -12,6 +12,9 @@ use ts_rs::{Config, TS};
 
 use crate::ToolError;
 
+/// Bindings used by the extension, relative to the workspace root.
+pub const CHECKED_IN_BINDINGS: &str = "packages/extension/src/contract.generated.ts";
+
 const HEADER: &str = "\
 // biome-ignore-all format: generated file
 // Generated from crates/oxi-browser-use-contract. Regenerate with:

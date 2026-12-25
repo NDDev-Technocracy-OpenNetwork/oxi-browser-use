@@ -66,6 +66,12 @@ impl HostPaths {
         self.runtime_dir.join("daemon.sock")
     }
 
+    /// Hub router control socket.
+    #[must_use]
+    pub fn router_socket(&self) -> PathBuf {
+        self.runtime_dir.join("router.sock")
+    }
+
     /// Single-daemon lock file.
     #[must_use]
     pub fn daemon_lock(&self) -> PathBuf {
@@ -90,6 +96,12 @@ impl HostPaths {
     #[must_use]
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
+    }
+
+    /// Default fleet topology and caller policy of the hub router.
+    #[must_use]
+    pub fn fleet_file(&self) -> PathBuf {
+        self.config_dir.join("fleet.toml")
     }
 
     /// Directory of `full`-mode diagnostic journals.

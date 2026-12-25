@@ -11,7 +11,9 @@ use clap::{Parser, Subcommand};
 use oxi_browser_use_tools::ToolError;
 use oxi_browser_use_tools::archive::package_extension;
 use oxi_browser_use_tools::crx3::{SigningKey, VerifiedCrx, sign_crx3, verify_crx3};
-use oxi_browser_use_tools::ts_bindings::{check_ts_bindings, render_ts_bindings};
+use oxi_browser_use_tools::ts_bindings::{
+    CHECKED_IN_BINDINGS, check_ts_bindings, render_ts_bindings,
+};
 use oxi_browser_use_tools::update_xml::render_update_xml;
 
 #[derive(Debug, Parser)]
@@ -70,8 +72,9 @@ enum Command {
         /// File to write.
         #[arg(long, required_unless_present = "check", conflicts_with = "check")]
         out: Option<PathBuf>,
-        /// Checked-in file to compare; exits with an error when it is stale.
-        #[arg(long)]
+        /// Checked-in file to compare; exits with an error when it is stale. Without a value,
+        /// the bindings of the extension, seen from the workspace root.
+        #[arg(long, num_args = 0..=1, default_missing_value = CHECKED_IN_BINDINGS)]
         check: Option<PathBuf>,
     },
 }

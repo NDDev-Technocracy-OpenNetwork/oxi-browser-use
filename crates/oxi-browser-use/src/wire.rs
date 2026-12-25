@@ -46,6 +46,12 @@ impl Hello {
         serde_json::from_value(channel)
             .map_err(|_| HostError::Invalid("hello names an unknown browser channel".into()))
     }
+
+    /// Replace the reported channel with the one the host found out.
+    pub fn set_channel(&mut self, channel: BrowserChannel) -> Result<(), HostError> {
+        self.browser_channel = serde_json::from_value(serde_json::to_value(channel)?)?;
+        Ok(())
+    }
 }
 
 /// Browser tab known to the extension.

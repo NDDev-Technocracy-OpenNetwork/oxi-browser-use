@@ -111,6 +111,9 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
+      - name: Check TypeScript contract bindings for drift
+        run: cargo run --locked -p oxi-browser-use-tools -- ts-bindings --check
+
   rust-tests:
     name: Rust workspace tests (${{ matrix.os }})
     strategy:
