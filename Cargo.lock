@@ -581,8 +581,11 @@ version = "0.1.0"
 dependencies = [
  "oxi-browser-use-contract",
  "oxi-browser-use-transport",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -617,6 +620,7 @@ dependencies = [
  "socket2",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]
