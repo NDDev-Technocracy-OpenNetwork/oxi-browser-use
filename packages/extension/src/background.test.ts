@@ -1,30 +1,548 @@
-import { describe, expect, test } from "bun:test";
-import { isDomainProtected, isRestrictedUrl } from "./background.ts";
-import { formatPopupStatus } from "./popup.ts";
+import { afterEach, describe, expect, test } from "bun:test";
+import { browserChannel, ExtensionController, exceedsFrame } from "./background.ts";
+import { sha256Hex } from "./groups.ts";
+import type { HandoffCard } from "./handoff.ts";
+import type { PopupState } from "./popup.ts";
+import type { JsonObject, TabInfo, WireError } from "./protocol.ts";
+import { EXTENSION_ID, FakeChrome, settle } from "./testing/fake-chrome.ts";
 
-describe("extension security predicates", () => {
-  test("blocks restricted internal browser schemes", () => {
-    expect(isRestrictedUrl("chrome-extension://abc/popup.html")).toBe(true);
-    expect(isRestrictedUrl("chrome://settings")).toBe(true);
-    expect(isRestrictedUrl("devtools://devtools/bundled/inspector.html")).toBe(true);
-    expect(isRestrictedUrl("https://example.org/")).toBe(false);
+const POPUP = { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/popup.html` };
+const ACK = {
+  type: "hello_ack",
+  protocol_version: 1,
+  enabled: true,
+  telemetry_mode: "standard",
+  protected_domains: ["bank.example"],
+};
+
+let running: FakeChrome | undefined;
+
+afterEach(async () => {
+  // Pausing clears the retry timers, so no test leaves work behind.
+  if (running !== undefined) {
+    await popup(running, "popup.enabled", false);
+    running = undefined;
+  }
+});
+
+function popup(
+  chrome: FakeChrome,
+  type: string,
+  value?: unknown,
+): Promise<{ state: PopupState; error?: string }> {
+  return new Promise((resolve) => {
+    chrome.events.message.emit({ type, value }, POPUP, (response) => {
+      resolve(response as { state: PopupState; error?: string });
+    });
+  });
+}
+
+async function start(options: { consent?: boolean; ack?: JsonObject | null } = {}) {
+  const chrome = new FakeChrome();
+  running = chrome;
+  if (options.consent !== false) {
+    chrome.local.data = { ownerSettings: { acceptedConsent: 1 } };
+  }
+  const controller = new ExtensionController(chrome.api);
+  await controller.start();
+  if (options.consent !== false && options.ack !== null) {
+    chrome.port.onMessage.emit(options.ack ?? ACK);
+    await settle();
+  }
+  return { chrome, controller };
+}
+
+async function host(chrome: FakeChrome, message: JsonObject): Promise<void> {
+  chrome.port.onMessage.emit(message);
+  await settle();
+}
+
+async function openSession(chrome: FakeChrome, id = "s1", mode = "isolated_group") {
+  const generation = `gen-${id}`;
+  const proof = { session_id: id, generation, reclaim_digest: await sha256Hex(generation) };
+  await host(chrome, {
+    type: "session_open",
+    ...proof,
+    ownership_mode: mode,
+    group_title: "Test",
+    group_color: "blue",
+  });
+  const opened = chrome.port.ofType("session_opened").at(-1) as unknown as {
+    tabs?: TabInfo[];
+    group_id?: number;
+    error?: WireError;
+  };
+  return { proof, opened, tabId: opened.tabs?.[0]?.tab_id ?? -1 };
+}
+
+let commandId = 0;
+
+async function cdp(chrome: FakeChrome, command: JsonObject) {
+  commandId += 1;
+  await host(chrome, { type: "cdp_command", id: commandId, params: {}, ...command });
+  const response = chrome.port.ofType("cdp_response").find(({ id }) => id === commandId);
+  return response as unknown as { result?: JsonObject; error?: WireError };
+}
+
+describe("connection", () => {
+  test("registers every listener before the first await, so events can wake the worker", () => {
+    const chrome = new FakeChrome();
+    void new ExtensionController(chrome.api).start();
+    for (const event of Object.values(chrome.events)) {
+      expect(event.listenerCount).toBe(1);
+    }
   });
 
-  test("matches protected domains and subdomains", () => {
-    const protectedDomains = ["bank.example", "vault.internal"];
-    expect(isDomainProtected("bank.example", protectedDomains)).toBe(true);
-    expect(isDomainProtected("login.bank.example", protectedDomains)).toBe(true);
-    expect(isDomainProtected("notbank.example", protectedDomains)).toBe(false);
+  test("stays off until consent, then until the host handshake", async () => {
+    const { chrome, controller } = await start({ consent: false });
+    expect(controller.enabled).toBe(false);
+    expect(chrome.ports).toHaveLength(0);
+
+    const { state } = await popup(chrome, "popup.consent");
+    expect(state.consented).toBe(true);
+    expect(controller.enabled).toBe(false);
+    expect(chrome.port.sent[0]).toMatchObject({
+      type: "hello",
+      protocol_version: 1,
+      extension_version: "0.1.0",
+      capabilities: ["cdp", "tab_groups", "handoff"],
+    });
+    const { opened } = await openSession(chrome);
+    expect(opened.error?.code).toBe("browser_unavailable");
+    expect(chrome.liveTabIds()).toEqual([]);
+
+    await host(chrome, ACK);
+    expect(controller.enabled).toBe(true);
   });
 
-  test("formats popup status clearly", () => {
-    expect(
-      formatPopupStatus({
-        enabled: true,
-        activeSessions: 2,
-        ownerReviewGroups: 1,
-        telemetryMode: "standard",
-      }),
-    ).toBe("ready (2 active, 1 owner review)");
+  test("refuses another protocol version and a host that is switched off", async () => {
+    const wrong = await start({ ack: { ...ACK, protocol_version: 2 } });
+    expect(wrong.controller.enabled).toBe(false);
+    expect(wrong.chrome.port.connected).toBe(false);
+    expect((await popup(wrong.chrome, "popup.state")).state.connection).toBe("version_mismatch");
+    await popup(wrong.chrome, "popup.enabled", false);
+
+    const off = await start({ ack: { ...ACK, enabled: false } });
+    expect(off.controller.enabled).toBe(false);
+    await host(off.chrome, { ...ACK, type: "policy_update" });
+    expect(off.controller.enabled).toBe(true);
   });
+
+  test("fails closed when managed policy cannot be read, and recovers on the alarm", async () => {
+    const chrome = new FakeChrome();
+    running = chrome;
+    chrome.local.data = { ownerSettings: { acceptedConsent: 1 } };
+    chrome.managed.failure = new Error("unreadable");
+    const controller = new ExtensionController(chrome.api);
+    await controller.start();
+    expect(chrome.ports).toHaveLength(0);
+    expect((await popup(chrome, "popup.state")).state.connection).toBe("policy_unreadable");
+
+    chrome.managed.failure = undefined;
+    expect(chrome.alarms.has("reconnect")).toBe(true);
+    chrome.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    expect(chrome.ports).toHaveLength(1);
+  });
+
+  test("reconnects through the alarm after the host went away", async () => {
+    const { chrome, controller } = await start();
+    const { tabId } = await openSession(chrome);
+    await cdp(chrome, { session_id: "s1", tab_id: tabId, method: "Page.enable" });
+    chrome.port.onDisconnect.emit();
+    await settle();
+    expect(controller.enabled).toBe(false);
+    expect(chrome.attached.size).toBe(0);
+    chrome.events.alarm.emit({ name: "reconnect" });
+    await settle();
+    expect(chrome.ports).toHaveLength(2);
+    await host(chrome, ACK);
+    const { error } = await cdp(chrome, { session_id: "s1", tab_id: tabId, method: "Page.enable" });
+    expect(error).toBeUndefined();
+  });
+
+  test("managed policy switches sessions off while they run", async () => {
+    const { chrome, controller } = await start();
+    const { port } = chrome;
+    chrome.managed.data = { enabled: false };
+    chrome.events.storageChanged.emit({ enabled: {} }, "managed");
+    await settle();
+    expect(controller.enabled).toBe(false);
+    expect(port.connected).toBe(false);
+    expect((await popup(chrome, "popup.state")).state.enabledLocked).toBe(true);
+  });
+
+  test("answers pings, reassembles parts, and ignores unknown messages", async () => {
+    const { chrome } = await start();
+    const data = btoa(JSON.stringify({ type: "ping", ts_ms: 42 }));
+    const part = { type: "part", id: "p", total: 2 };
+    await host(chrome, { ...part, index: 0, data: data.slice(0, 8) });
+    await host(chrome, { type: "from_the_future" });
+    expect(chrome.port.ofType("pong")).toEqual([]);
+    await host(chrome, { ...part, index: 1, data: data.slice(8) });
+    expect(chrome.port.ofType("pong")).toEqual([{ type: "pong", ts_ms: 42 }]);
+  });
+});
+
+describe("sessions and CDP", () => {
+  test("opens, controls, and closes a session with verified cleanup", async () => {
+    const { chrome } = await start();
+    const userTab = chrome.openUserTab("https://mail.example/");
+    const { proof, opened, tabId } = await openSession(chrome);
+    expect(opened.tabs).toEqual([
+      { tab_id: tabId, target_id: `target-${tabId}`, url: "about:blank", title: "about:blank" },
+    ]);
+    expect(chrome.groups.has(opened.group_id ?? -1)).toBe(true);
+
+    const created = await cdp(chrome, {
+      session_id: "s1",
+      tab_id: null,
+      method: "Target.createTarget",
+      params: { url: "https://example.com/" },
+    });
+    const second = (created.result?.tab as TabInfo | undefined)?.tab_id ?? -1;
+    const closed = await cdp(chrome, {
+      session_id: "s1",
+      tab_id: second,
+      method: "Target.closeTarget",
+    });
+    expect(closed.result).toEqual({ success: true });
+
+    await host(chrome, { type: "reclaim_verify", ...proof });
+    expect(chrome.port.ofType("cleanup_report").at(-1)).toMatchObject({
+      surviving_tabs: [tabId],
+      closed_tabs: [],
+    });
+    await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+    expect(chrome.port.ofType("cleanup_report").at(-1)).toEqual({
+      type: "cleanup_report",
+      ...proof,
+      closed_tabs: [tabId],
+      surviving_tabs: [],
+      owner_review_groups: [],
+    });
+    expect(chrome.liveTabIds()).toEqual([userTab]);
+    expect(chrome.ghosts).toEqual([]);
+  });
+
+  test("refuses tabs of the owner and of other sessions", async () => {
+    const { chrome } = await start();
+    const userTab = chrome.openUserTab("https://mail.example/");
+    const first = await openSession(chrome, "s1");
+    await openSession(chrome, "s2");
+    for (const tabId of [userTab, first.tabId]) {
+      for (const method of ["Runtime.evaluate", "Target.closeTarget"]) {
+        const { error } = await cdp(chrome, { session_id: "s2", tab_id: tabId, method });
+        expect(error?.code).toBe("unauthorized_caller");
+      }
+    }
+    expect(chrome.commands).toEqual([]);
+    expect(chrome.liveTabIds()).toContain(userTab);
+  });
+
+  test("sends commands to Chrome in the order the host sent them", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    await cdp(chrome, { session_id: "s1", tab_id: tabId, method: "Page.enable" });
+    const methods = ["Input.a", "Input.b", "Input.c", "Input.d"];
+    for (const [id, method] of methods.entries()) {
+      const command = { type: "cdp_command", id, session_id: "s1", tab_id: tabId, method };
+      chrome.port.onMessage.emit(command);
+    }
+    await settle();
+    expect(chrome.commands.slice(-4).map(({ method }) => method)).toEqual(methods);
+  });
+
+  test("hides protected pages from commands, events, and tab information", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    await cdp(chrome, { session_id: "s1", tab_id: tabId, method: "Page.enable" });
+    const blocked = await cdp(chrome, {
+      session_id: "s1",
+      tab_id: tabId,
+      method: "Page.navigate",
+      params: { url: "https://bank.example/" },
+    });
+    expect(blocked.error?.code).toBe("protected_domain");
+
+    const url = "https://login.bank.example/account";
+    const frame = { id: "f", url };
+    chrome.events.debuggerEvent.emit({ tabId }, "Page.frameNavigated", { frame });
+    chrome.events.debuggerEvent.emit({ tabId }, "Runtime.consoleAPICalled", { secret: 1 });
+    expect(chrome.port.ofType("cdp_event")).toEqual([]);
+    const tab = { ...(await chrome.api.tabs.get(tabId)), url, title: "Balance: 1000" };
+    chrome.events.tabUpdated.emit(tabId, { url, title: "Balance: 1000" }, tab);
+    await settle();
+    expect(chrome.port.ofType("tab_event").at(-1)?.tab).toMatchObject({ url: "", title: "" });
+    const shot = await cdp(chrome, {
+      session_id: "s1",
+      tab_id: tabId,
+      method: "Page.captureScreenshot",
+    });
+    expect(shot.error?.code).toBe("protected_domain");
+  });
+
+  test("forwards child sessions, except those of protected frames", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    await cdp(chrome, { session_id: "s1", tab_id: tabId, method: "Page.enable" });
+    const attach = (sessionId: string, url: string) => {
+      const targetInfo = { targetId: `frame-${sessionId}`, url };
+      const params = { sessionId, targetInfo };
+      chrome.events.debuggerEvent.emit({ tabId }, "Target.attachedToTarget", params);
+    };
+    attach("ok", "https://widget.example/");
+    attach("bank", "https://bank.example/embed");
+    for (const sessionId of ["ok", "bank"]) {
+      chrome.events.debuggerEvent.emit({ tabId, sessionId }, "Page.lifecycleEvent", {});
+    }
+    const events = chrome.port.ofType("cdp_event");
+    expect(events.map(({ method }) => method)).toEqual([
+      "Target.attachedToTarget",
+      "Page.lifecycleEvent",
+    ]);
+    expect(events[1]).toMatchObject({ cdp_session_id: "ok", session_id: "s1", tab_id: tabId });
+
+    const command = { session_id: "s1", tab_id: tabId, method: "Runtime.evaluate" };
+    expect((await cdp(chrome, { ...command, cdp_session_id: "ok" })).error).toBeUndefined();
+    expect((await cdp(chrome, { ...command, cdp_session_id: "bank" })).error?.code).toBe(
+      "unauthorized_caller",
+    );
+    // The hidden frame must not stay paused by auto-attach.
+    expect(chrome.commands).toContainEqual({
+      target: { tabId, sessionId: "bank" },
+      method: "Runtime.runIfWaitingForDebugger",
+      params: {},
+    });
+  });
+
+  test("checks history entries before going back", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    chrome.respondToCommand = (method) =>
+      method === "Page.getNavigationHistory"
+        ? {
+            entries: [
+              { id: 1, url: "https://bank.example/" },
+              { id: 2, url: "https://a.test/" },
+            ],
+          }
+        : {};
+    const go = (entryId: number) =>
+      cdp(chrome, {
+        session_id: "s1",
+        tab_id: tabId,
+        method: "Page.navigateToHistoryEntry",
+        params: { entryId },
+      });
+    expect((await go(1)).error?.code).toBe("protected_domain");
+    expect((await go(2)).error).toBeUndefined();
+  });
+
+  test("reports popups, navigations, and tabs closed by the owner", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const popupTab = chrome.openUserTab("https://example.com/popup");
+    const target = { sourceTabId: tabId, tabId: popupTab, url: "https://example.com/popup" };
+    chrome.events.navigationTarget.emit(target);
+    await settle();
+    await chrome.api.tabs.remove([popupTab]);
+    await settle();
+    const events = chrome.port.ofType("tab_event").filter(({ event }) => event !== "updated");
+    expect(events).toMatchObject([
+      { event: "created", tab: { tab_id: popupTab, target_id: `target-${popupTab}` } },
+      { event: "removed", tab: { tab_id: popupTab } },
+    ]);
+  });
+
+  test("canceling the debugging bar stops the agent until the session ends", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const command = { session_id: "s1", tab_id: tabId, method: "Page.enable" };
+    await cdp(chrome, command);
+    chrome.attached.delete(tabId);
+    chrome.events.debuggerDetach.emit({ tabId }, "canceled_by_user");
+    expect((await cdp(chrome, command)).error?.code).toBe("browser_unavailable");
+    expect(chrome.attached.size).toBe(0);
+    expect(chrome.port.ofType("cdp_event").at(-1)).toMatchObject({ method: "Inspector.detached" });
+  });
+});
+
+describe("owner controls", () => {
+  test("shares the active tab, and pausing withdraws it immediately", async () => {
+    const { chrome, controller } = await start();
+    const userTab = chrome.openUserTab("https://mail.example/");
+    const { opened } = await openSession(chrome, "s1", "explicit_handoff");
+    expect(opened).toMatchObject({ group_id: -1, tabs: [] });
+    expect(chrome.notifications.has("share-request")).toBe(true);
+
+    await chrome.api.tabs.update(userTab, { active: true });
+    expect((await popup(chrome, "popup.share")).state.tabShared).toBe(true);
+    const state = { type: "handoff_state", session_id: "s1", tab_id: userTab };
+    expect(chrome.port.ofType("handoff_state")).toEqual([{ ...state, state: "granted" }]);
+    const command = { session_id: "s1", tab_id: userTab, method: "Runtime.evaluate" };
+    expect((await cdp(chrome, command)).error).toBeUndefined();
+    const close = await cdp(chrome, { ...command, method: "Target.closeTarget" });
+    expect(close.error?.code).toBe("unauthorized_caller");
+
+    const { port } = chrome;
+    const paused = await popup(chrome, "popup.enabled", false);
+    expect(paused.state).toMatchObject({ enabled: false, tabShared: false, connection: "paused" });
+    expect(controller.enabled).toBe(false);
+    expect(port.connected).toBe(false);
+    expect(chrome.attached.size).toBe(0);
+    expect(chrome.badges.get(userTab)).toBe("");
+    expect(chrome.liveTabIds()).toContain(userTab);
+  });
+
+  test("an isolated session can receive the tab, and the owner picks among several", async () => {
+    const { chrome } = await start();
+    const userTab = chrome.openUserTab("https://mail.example/");
+    await chrome.api.tabs.update(userTab, { active: true });
+    const first = await openSession(chrome, "s1");
+    await openSession(chrome, "s2");
+    expect((await popup(chrome, "popup.share")).error).toBe("choose_session");
+    expect((await popup(chrome, "popup.share", "gone")).error).toBe("invalid_configuration");
+    expect((await popup(chrome, "popup.share", "s1")).state.tabShared).toBe(true);
+    await settle();
+    expect(chrome.port.ofType("handoff_state").at(-1)).toMatchObject({
+      session_id: "s1",
+      state: "granted",
+    });
+    expect(chrome.port.ofType("tab_event").at(-1)).toMatchObject({
+      session_id: "s1",
+      event: "updated",
+      tab: { tab_id: userTab, target_id: `target-${userTab}` },
+    });
+    const command = { tab_id: userTab, method: "Runtime.evaluate" };
+    expect((await cdp(chrome, { ...command, session_id: "s1" })).error).toBeUndefined();
+    expect((await cdp(chrome, { ...command, session_id: "s2" })).error?.code).toBe(
+      "unauthorized_caller",
+    );
+
+    await host(chrome, { type: "session_close", ...first.proof, reason: "normal" });
+    expect(chrome.port.ofType("cleanup_report").at(-1)?.closed_tabs).toEqual([first.tabId]);
+    expect(chrome.liveTabIds()).toContain(userTab);
+    expect((await popup(chrome, "popup.state")).state.tabShared).toBe(false);
+  });
+
+  test("a tab shared before any session goes to the next one", async () => {
+    const { chrome } = await start();
+    const userTab = chrome.openUserTab("https://mail.example/");
+    await chrome.api.tabs.update(userTab, { active: true });
+    expect((await popup(chrome, "popup.share")).state.shareWaiting).toBe(true);
+    expect(chrome.port.ofType("handoff_state")).toEqual([]);
+    await openSession(chrome, "s1");
+    expect(chrome.port.ofType("handoff_state")).toMatchObject([
+      { session_id: "s1", tab_id: userTab, state: "granted" },
+    ]);
+    expect((await popup(chrome, "popup.state")).state.shareWaiting).toBe(false);
+  });
+
+  test("Page.close ungroups first and never closes a shared tab", async () => {
+    const { chrome } = await start();
+    const userTab = chrome.openUserTab("https://mail.example/");
+    await chrome.api.tabs.update(userTab, { active: true });
+    const { tabId } = await openSession(chrome);
+    await popup(chrome, "popup.share");
+    const close = { session_id: "s1", method: "Page.close" };
+    expect((await cdp(chrome, { ...close, tab_id: userTab })).error?.code).toBe(
+      "unauthorized_caller",
+    );
+    expect((await cdp(chrome, { ...close, tab_id: tabId })).result).toEqual({ success: true });
+    expect(chrome.ghosts).toEqual([]);
+    expect(chrome.liveTabIds()).toEqual([userTab]);
+  });
+
+  test("does not share protected pages and withdraws a tab that opens one", async () => {
+    const { chrome } = await start();
+    const tabId = chrome.openUserTab("https://bank.example/");
+    await chrome.api.tabs.update(tabId, { active: true });
+    expect((await popup(chrome, "popup.share")).error).toBe("protected_domain");
+
+    const tab = chrome.tabs.get(tabId);
+    if (tab !== undefined) {
+      tab.url = "https://mail.example/";
+    }
+    expect((await popup(chrome, "popup.share")).state.tabShared).toBe(true);
+    const url = "https://bank.example/";
+    chrome.events.tabUpdated.emit(tabId, { url }, { ...(await chrome.api.tabs.get(tabId)), url });
+    await settle();
+    expect((await popup(chrome, "popup.state")).state.tabShared).toBe(false);
+  });
+
+  test("telemetry and domain changes are saved, reported, and respect managed policy", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.telemetry", "off");
+    await settle();
+    expect(chrome.port.ofType("settings_update").at(-1)?.telemetry_mode).toBe("off");
+    const { state } = await popup(chrome, "popup.protect", "Private.example");
+    expect(state.ownerDomains).toEqual(["private.example"]);
+    expect(state.enforcedDomains).toEqual(["bank.example"]);
+    expect((await popup(chrome, "popup.protect", "???")).error).toBe("invalid_configuration");
+    const removed = await popup(chrome, "popup.unprotect", "private.example");
+    expect(removed.state.ownerDomains).toEqual([]);
+
+    chrome.managed.data = { telemetryMode: "standard" };
+    chrome.events.storageChanged.emit({ telemetryMode: {} }, "managed");
+    await settle();
+    const locked = await popup(chrome, "popup.telemetry", "full");
+    expect(locked.error).toBe("invalid_configuration");
+    expect(locked.state.telemetryMode).toBe("standard");
+  });
+
+  test("web pages cannot send popup requests", async () => {
+    const { chrome } = await start();
+    const sender = { id: EXTENSION_ID, url: "https://evil.example/popup.html" };
+    const answered = chrome.events.message.emit({ type: "popup.share" }, sender, () => undefined);
+    expect(answered).toEqual([false]);
+  });
+
+  test("a handoff finishes when the owner presses Done in the right tab", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const userTab = chrome.openUserTab("https://mail.example/");
+    const request = { type: "handoff_request", session_id: "s1", message: "Sign in" };
+    await host(chrome, { ...request, tab_id: userTab });
+    expect(chrome.port.ofType("handoff_state").at(-1)?.state).toBe("revoked");
+    expect(chrome.scripts).toEqual([]);
+
+    await host(chrome, { ...request, tab_id: tabId });
+    const card = chrome.scripts.at(-1)?.args[0] as HandoffCard;
+    const done = { type: "handoff.done", handoffId: card.handoffId };
+    const tab = await chrome.api.tabs.get(tabId);
+    chrome.events.message.emit(done, { id: EXTENSION_ID, tab }, () => undefined);
+    await settle();
+    expect(chrome.port.ofType("handoff_state").at(-1)).toEqual({
+      type: "handoff_state",
+      session_id: "s1",
+      tab_id: tabId,
+      state: "user_done",
+    });
+  });
+});
+
+test("an update waits for sessions, refuses new ones, and then reloads", async () => {
+  const { chrome } = await start();
+  const { proof } = await openSession(chrome);
+  chrome.events.updateAvailable.emit({ version: "0.2.0" });
+  await settle();
+  expect(chrome.port.ofType("update_status")).toEqual([
+    { type: "update_status", state: "pending", version: "0.2.0" },
+  ]);
+  expect((await openSession(chrome, "s2")).opened.error?.code).toBe("handoff_in_progress");
+  expect(chrome.reloads).toBe(0);
+
+  await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+  expect(chrome.port.ofType("update_status").at(-1)?.state).toBe("ready");
+  await settle(300);
+  expect(chrome.reloads).toBe(1);
+});
+
+test("describes the browser brand and measures large results", () => {
+  expect(browserChannel([{ brand: "Chromium" }, { brand: "Google Chrome" }])).toBe("chrome");
+  expect(browserChannel([{ brand: "Microsoft Edge" }])).toBe("edge");
+  expect(browserChannel([])).toBe("chromium");
+  expect(exceedsFrame({ a: ["12345", { b: "67890" }] }, 9)).toBe(true);
+  expect(exceedsFrame({ a: ["12345", { b: "67890" }] }, 10)).toBe(false);
 });

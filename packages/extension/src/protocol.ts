@@ -1,0 +1,356 @@
+// Native Messaging envelope shared with crates/oxi-browser-use/src/wire.rs. Chrome frames the
+// messages; host messages above 500 KiB arrive as base64 `part` slices.
+
+import type { TelemetryMode } from "./contract.generated.ts";
+
+export type JsonObject = Record<string, unknown>;
+
+/** Largest reassembled host message, equal to the host's own frame limit. */
+export const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
+const MAX_PARTS = 128;
+const MAX_OPEN_MESSAGES = 4;
+const PART_TTL_MS = 30_000;
+
+export interface TabInfo {
+  tab_id: number;
+  target_id: string;
+  url: string;
+  title: string;
+}
+
+export interface WireError {
+  code: string;
+  message: string;
+}
+
+export interface OwnerReviewGroup {
+  group_id: string;
+  tab_count: number;
+}
+
+export interface CleanupReportMessage {
+  type: "cleanup_report";
+  session_id: string;
+  generation: string;
+  reclaim_digest: string;
+  closed_tabs: number[];
+  surviving_tabs: number[];
+  owner_review_groups: OwnerReviewGroup[];
+}
+
+export type ExtensionMessage =
+  | {
+      type: "hello";
+      protocol_version: number;
+      extension_version: string;
+      install_id: string;
+      browser_channel: string;
+      profile_key: string;
+      capabilities: string[];
+    }
+  | {
+      type: "session_opened";
+      session_id: string;
+      group_id?: number;
+      tabs?: TabInfo[];
+      error?: WireError;
+    }
+  | {
+      type: "tab_event";
+      session_id: string;
+      event: "created" | "updated" | "removed";
+      tab: TabInfo;
+    }
+  | {
+      type: "cdp_event";
+      session_id: string;
+      tab_id: number;
+      cdp_session_id?: string;
+      method: string;
+      params: JsonObject;
+    }
+  | {
+      type: "cdp_response";
+      id: number;
+      session_id: string;
+      cdp_session_id?: string;
+      result?: JsonObject;
+      error?: WireError;
+    }
+  | CleanupReportMessage
+  | {
+      type: "handoff_state";
+      session_id: string;
+      tab_id: number;
+      state: "granted" | "revoked" | "user_done";
+    }
+  | { type: "update_status"; state: "pending" | "ready"; version: string }
+  | { type: "settings_update"; telemetry_mode: TelemetryMode }
+  | { type: "pong"; ts_ms: number };
+
+export interface HostPolicy {
+  enabled: boolean;
+  telemetryMode: TelemetryMode;
+  protectedDomains: string[];
+}
+
+export interface OwnershipProof {
+  sessionId: string;
+  generation: string;
+  reclaimDigest: string;
+}
+
+export interface CdpCommand {
+  id: number;
+  sessionId: string;
+  tabId: number | null;
+  cdpSessionId: string | undefined;
+  method: string;
+  params: JsonObject;
+}
+
+export type HostMessage =
+  | { type: "hello_ack"; protocolVersion: number; policy: HostPolicy }
+  | { type: "policy_update"; policy: HostPolicy }
+  | {
+      type: "session_open";
+      proof: OwnershipProof;
+      explicitHandoff: boolean;
+      groupTitle: string;
+      groupColor: string;
+    }
+  | { type: "session_close"; proof: OwnershipProof; keepTabs: boolean }
+  | { type: "reclaim_verify"; proof: OwnershipProof }
+  | { type: "cdp_command"; command: CdpCommand }
+  | { type: "handoff_request"; sessionId: string; tabId: number; message: string }
+  | { type: "ping"; tsMs: number };
+
+/** Failure with a stable code that is safe to report to the host. */
+export class ExtensionError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ExtensionError";
+    this.code = code;
+  }
+
+  static from(error: unknown): ExtensionError {
+    if (error instanceof ExtensionError) {
+      return error;
+    }
+    return new ExtensionError("browser_error", describeError(error));
+  }
+
+  toWire(): WireError {
+    return { code: this.code, message: this.message };
+  }
+}
+
+export function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function isObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isTelemetryMode(value: unknown): value is TelemetryMode {
+  return value === "off" || value === "standard" || value === "full";
+}
+
+export function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
+}
+
+function malformed(field: string): ExtensionError {
+  return new ExtensionError("invalid_message", `host message has an invalid ${field}`);
+}
+
+function text(message: JsonObject, field: string): string {
+  const value = message[field];
+  if (typeof value !== "string") {
+    throw malformed(field);
+  }
+  return value;
+}
+
+function integer(message: JsonObject, field: string): number {
+  const value = message[field];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw malformed(field);
+  }
+  return value;
+}
+
+function policy(message: JsonObject): HostPolicy {
+  if (!isTelemetryMode(message.telemetry_mode) || !Array.isArray(message.protected_domains)) {
+    throw malformed("policy");
+  }
+  return {
+    enabled: message.enabled === true,
+    telemetryMode: message.telemetry_mode,
+    protectedDomains: stringList(message.protected_domains),
+  };
+}
+
+function proof(message: JsonObject): OwnershipProof {
+  return {
+    sessionId: text(message, "session_id"),
+    generation: text(message, "generation"),
+    reclaimDigest: text(message, "reclaim_digest"),
+  };
+}
+
+/** Validate a host message. Unknown types return `undefined` for forward compatibility. */
+export function parseHostMessage(raw: unknown): HostMessage | undefined {
+  if (!isObject(raw)) {
+    throw malformed("envelope");
+  }
+  switch (raw.type) {
+    case "hello_ack":
+      return {
+        type: "hello_ack",
+        protocolVersion: integer(raw, "protocol_version"),
+        policy: policy(raw),
+      };
+    case "policy_update":
+      return { type: "policy_update", policy: policy(raw) };
+    case "session_open": {
+      const mode = raw.ownership_mode;
+      if (mode !== "isolated_group" && mode !== "explicit_handoff") {
+        throw malformed("ownership_mode");
+      }
+      return {
+        type: "session_open",
+        proof: proof(raw),
+        explicitHandoff: mode === "explicit_handoff",
+        groupTitle: text(raw, "group_title"),
+        groupColor: text(raw, "group_color"),
+      };
+    }
+    case "session_close":
+      return { type: "session_close", proof: proof(raw), keepTabs: raw.keep_tabs === true };
+    case "reclaim_verify":
+      return { type: "reclaim_verify", proof: proof(raw) };
+    case "cdp_command": {
+      const cdpSessionId = raw.cdp_session_id;
+      return {
+        type: "cdp_command",
+        command: {
+          id: integer(raw, "id"),
+          sessionId: text(raw, "session_id"),
+          tabId: raw.tab_id === null ? null : integer(raw, "tab_id"),
+          cdpSessionId: typeof cdpSessionId === "string" ? cdpSessionId : undefined,
+          method: text(raw, "method"),
+          params: isObject(raw.params) ? raw.params : {},
+        },
+      };
+    }
+    case "handoff_request":
+      return {
+        type: "handoff_request",
+        sessionId: text(raw, "session_id"),
+        tabId: integer(raw, "tab_id"),
+        message: text(raw, "message"),
+      };
+    case "ping":
+      return { type: "ping", tsMs: integer(raw, "ts_ms") };
+    default:
+      return undefined;
+  }
+}
+
+interface OpenMessage {
+  readonly chunks: (Uint8Array | undefined)[];
+  readonly startedAt: number;
+  received: number;
+  bytes: number;
+}
+
+/** Reassembles `part` slices into the original message, with bounds on count, size, and age. */
+export class PartAssembler {
+  private readonly open = new Map<string, OpenMessage>();
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  /** Returns the complete message, or `undefined` while slices are still missing. */
+  accept(part: JsonObject): unknown {
+    const id = text(part, "id");
+    const index = integer(part, "index");
+    const total = integer(part, "total");
+    const data = text(part, "data");
+    this.dropExpired();
+    if (total === 0 || total > MAX_PARTS || index >= total) {
+      throw this.reject(id, "index or total");
+    }
+    let message = this.open.get(id);
+    if (message === undefined) {
+      if (this.open.size >= MAX_OPEN_MESSAGES) {
+        throw this.reject(id, "number of open messages");
+      }
+      message = {
+        chunks: Array.from({ length: total }, () => undefined),
+        startedAt: this.now(),
+        received: 0,
+        bytes: 0,
+      };
+      this.open.set(id, message);
+    }
+    if (message.chunks.length !== total || message.chunks[index] !== undefined) {
+      throw this.reject(id, "sequence");
+    }
+    const chunk = this.decode(id, data);
+    message.bytes += chunk.length;
+    if (message.bytes > MAX_MESSAGE_BYTES) {
+      throw this.reject(id, "size");
+    }
+    message.chunks[index] = chunk;
+    message.received += 1;
+    if (message.received < total) {
+      return undefined;
+    }
+    this.open.delete(id);
+    const bytes = new Uint8Array(message.bytes);
+    let offset = 0;
+    for (const piece of message.chunks) {
+      if (piece !== undefined) {
+        bytes.set(piece, offset);
+        offset += piece.length;
+      }
+    }
+    try {
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      throw malformed("part payload");
+    }
+  }
+
+  clear(): void {
+    this.open.clear();
+  }
+
+  private decode(id: string, data: string): Uint8Array {
+    try {
+      return Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+    } catch {
+      throw this.reject(id, "base64 data");
+    }
+  }
+
+  private reject(id: string, field: string): ExtensionError {
+    this.open.delete(id);
+    return malformed(`part ${field}`);
+  }
+
+  private dropExpired(): void {
+    for (const [id, message] of this.open) {
+      if (this.now() - message.startedAt > PART_TTL_MS) {
+        this.open.delete(id);
+      }
+    }
+  }
+}

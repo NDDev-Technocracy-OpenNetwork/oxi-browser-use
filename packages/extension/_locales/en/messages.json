@@ -5,13 +5,124 @@
   "extDescription": {
     "message": "Isolated local browser automation bridge for owner-authorized agents."
   },
+  "statusStarting": {
+    "message": "Connecting to the local host…"
+  },
   "statusReady": {
     "message": "Connected"
   },
   "statusPaused": {
     "message": "Paused by owner"
   },
+  "statusConsent": {
+    "message": "Your consent is needed"
+  },
+  "statusPolicyUnreadable": {
+    "message": "Browser policy cannot be read. Agent sessions are off."
+  },
+  "statusHostUnavailable": {
+    "message": "The local host is not running. Retrying…"
+  },
+  "statusHostDisabled": {
+    "message": "Agent sessions are turned off on the local host"
+  },
+  "statusVersionMismatch": {
+    "message": "Update the local host or this extension: their versions do not match"
+  },
+  "statusManagedOff": {
+    "message": "Turned off by your organization"
+  },
   "killSwitchLabel": {
     "message": "Allow agent sessions"
+  },
+  "shareTab": {
+    "message": "Share active tab"
+  },
+  "revokeTab": {
+    "message": "Stop sharing tab"
+  },
+  "shareWith": {
+    "message": "Share with"
+  },
+  "shareWaiting": {
+    "message": "The next agent session gets access to this tab."
+  },
+  "shareChoose": {
+    "message": "Several sessions are open. Click the extension icon to choose which one gets the tab."
+  },
+  "sharedTabTitle": {
+    "message": "An agent can use this tab. Click to stop sharing."
+  },
+  "shareRequest": {
+    "message": "An agent asks for one of your tabs. Open the tab, click the extension icon, and share it."
+  },
+  "telemetryLabel": {
+    "message": "Telemetry"
+  },
+  "telemetryOff": {
+    "message": "Off"
+  },
+  "telemetryStandard": {
+    "message": "Standard"
+  },
+  "telemetryFull": {
+    "message": "Full"
+  },
+  "activeSessions": {
+    "message": "Active sessions"
+  },
+  "ownerReview": {
+    "message": "Tab groups to review"
+  },
+  "ownerReviewHint": {
+    "message": "The browser restored these agent tab groups. They are not closed automatically. Close the ones you do not need."
+  },
+  "dismissReview": {
+    "message": "Mark as reviewed"
+  },
+  "protectedDomains": {
+    "message": "Protected domains"
+  },
+  "addDomainLabel": {
+    "message": "Agents cannot open or read these sites"
+  },
+  "addDomain": {
+    "message": "Add"
+  },
+  "removeDomain": {
+    "message": "Remove $1"
+  },
+  "managedDomain": {
+    "message": "Set by policy"
+  },
+  "requestFailed": {
+    "message": "That did not work. Check the input and the connection, then try again."
+  },
+  "consentTitle": {
+    "message": "Before agents can use this browser"
+  },
+  "consentAccess": {
+    "message": "This extension lets agents you authorize control browser tabs. In those tabs an agent can read pages, click, type, and take screenshots."
+  },
+  "consentTabs": {
+    "message": "Agents work in separate tab groups that they create. They cannot see your own tabs. You can share a single tab and stop sharing it at any time."
+  },
+  "consentHost": {
+    "message": "The extension talks only to the Oxi Browser Use program on this computer. It sends nothing to other services."
+  },
+  "consentLimits": {
+    "message": "Agent tabs use this browser profile, so sites where you are signed in treat the agent as you. Add sites that agents must not use to the protected domains."
+  },
+  "consentControl": {
+    "message": "You can pause all agent sessions here at any time."
+  },
+  "consentAccept": {
+    "message": "Allow agent sessions"
+  },
+  "handoffTitle": {
+    "message": "An agent needs your help"
+  },
+  "handoffDone": {
+    "message": "Done"
   }
 }

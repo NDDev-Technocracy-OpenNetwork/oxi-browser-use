@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Oxi Browser Use</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <h1 data-i18n="extName">__MSG_extName__</h1>
+      <p id="status" role="status"></p>
+    </header>
+
+    <p id="failure" role="alert" data-i18n="requestFailed" hidden>__MSG_requestFailed__</p>
+
+    <section id="consent" aria-labelledby="consent-title" hidden>
+      <h2 id="consent-title" data-i18n="consentTitle">__MSG_consentTitle__</h2>
+      <!-- biome-ignore lint/a11y/useSemanticElements: the named region is a scroll container -->
+      <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: keyboard users must be able to scroll it -->
+      <div id="consent-text" role="region" aria-labelledby="consent-title" tabindex="0">
+        <p data-i18n="consentAccess">__MSG_consentAccess__</p>
+        <p data-i18n="consentTabs">__MSG_consentTabs__</p>
+        <p data-i18n="consentHost">__MSG_consentHost__</p>
+        <p data-i18n="consentLimits">__MSG_consentLimits__</p>
+        <p data-i18n="consentControl">__MSG_consentControl__</p>
+      </div>
+      <button id="accept" class="primary" type="button" data-i18n="consentAccept">__MSG_consentAccept__</button>
+    </section>
+
+    <main id="controls" hidden>
+      <label class="row">
+        <span data-i18n="killSwitchLabel">__MSG_killSwitchLabel__</span>
+        <input id="enabled" type="checkbox" />
+      </label>
+
+      <label id="share-choice" class="row" hidden>
+        <span data-i18n="shareWith">__MSG_shareWith__</span>
+        <select id="share-session"></select>
+      </label>
+      <button id="share" class="primary" type="button" data-i18n="shareTab">__MSG_shareTab__</button>
+      <p id="share-waiting" class="hint" data-i18n="shareWaiting" hidden>__MSG_shareWaiting__</p>
+
+      <label class="row">
+        <span data-i18n="telemetryLabel">__MSG_telemetryLabel__</span>
+        <select id="telemetry">
+          <option value="off" data-i18n="telemetryOff">__MSG_telemetryOff__</option>
+          <option value="standard" data-i18n="telemetryStandard">__MSG_telemetryStandard__</option>
+          <option value="full" data-i18n="telemetryFull">__MSG_telemetryFull__</option>
+        </select>
+      </label>
+
+      <p class="row">
+        <span data-i18n="activeSessions">__MSG_activeSessions__</span>
+        <output id="sessions">0</output>
+      </p>
+
+      <section id="review" hidden>
+        <p class="row">
+          <span data-i18n="ownerReview">__MSG_ownerReview__</span>
+          <output id="review-count">0</output>
+        </p>
+        <p class="hint" data-i18n="ownerReviewHint">__MSG_ownerReviewHint__</p>
+        <button id="dismiss-review" type="button" data-i18n="dismissReview">__MSG_dismissReview__</button>
+      </section>
+
+      <section aria-labelledby="domains-title">
+        <h2 id="domains-title" data-i18n="protectedDomains">__MSG_protectedDomains__</h2>
+        <ul id="domains"></ul>
+        <form id="domain-form">
+          <label for="domain" data-i18n="addDomainLabel">__MSG_addDomainLabel__</label>
+          <div class="row">
+            <input
+              id="domain"
+              type="text"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="example.com"
+              required
+            />
+            <button type="submit" data-i18n="addDomain">__MSG_addDomain__</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </body>
+</html>

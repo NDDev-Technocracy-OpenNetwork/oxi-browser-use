@@ -1,0 +1,76 @@
+//! TypeScript bindings of `oxi-browser-use-contract` and their drift check.
+
+use std::fs;
+use std::path::Path;
+
+use oxi_browser_use_contract::{
+    BrowserChannel, CleanupReport, DiagnosticFinding, DoctorReport, MAX_SESSIONS_PER_PROFILE,
+    MAX_TABS_PER_SESSION, NATIVE_HOST_NAME, PROTOCOL_VERSION, Refusal, Reply, Request,
+    RetentionPolicy, Settings, TargetRef, TargetStatus, TaskIdentity, TelemetryMode,
+};
+use ts_rs::{Config, TS};
+
+use crate::ToolError;
+
+const HEADER: &str = "\
+// biome-ignore-all format: generated file
+// Generated from crates/oxi-browser-use-contract. Regenerate with:
+//   cargo run -p oxi-browser-use-tools -- ts-bindings --out packages/extension/src/contract.generated.ts
+";
+
+/// Render every contract type and shared constant as one TypeScript module.
+#[must_use]
+pub fn render_ts_bindings() -> String {
+    // The wire format is JSON, where 64-bit counters arrive as plain numbers.
+    let cfg = Config::new().with_large_int("number");
+    let declarations = [
+        BrowserChannel::decl(&cfg),
+        TargetRef::decl(&cfg),
+        TaskIdentity::decl(&cfg),
+        TelemetryMode::decl(&cfg),
+        RetentionPolicy::decl(&cfg),
+        Settings::decl(&cfg),
+        Refusal::decl(&cfg),
+        Request::decl(&cfg),
+        TargetStatus::decl(&cfg),
+        CleanupReport::decl(&cfg),
+        DiagnosticFinding::decl(&cfg),
+        DoctorReport::decl(&cfg),
+        Reply::decl(&cfg),
+    ];
+    let mut out = String::from(HEADER);
+    out.push_str(&format!(
+        "\nexport const PROTOCOL_VERSION = {PROTOCOL_VERSION};\n\
+         export const MAX_SESSIONS_PER_PROFILE = {MAX_SESSIONS_PER_PROFILE};\n\
+         export const MAX_TABS_PER_SESSION = {MAX_TABS_PER_SESSION};\n\
+         export const NATIVE_HOST_NAME = \"{NATIVE_HOST_NAME}\";\n"
+    ));
+    for declaration in declarations {
+        out.push_str("\nexport ");
+        out.push_str(declaration.trim());
+        out.push('\n');
+    }
+    // `ts-rs` ends some lines with a space.
+    out.lines()
+        .flat_map(|line| [line.trim_end(), "\n"])
+        .collect()
+}
+
+/// Fail when the checked-in bindings at `path` differ from the current contract.
+pub fn check_ts_bindings(path: &Path) -> Result<(), ToolError> {
+    let found = fs::read_to_string(path)?;
+    let expected = render_ts_bindings();
+    if found == expected {
+        return Ok(());
+    }
+    let line = expected
+        .lines()
+        .zip(found.lines())
+        .position(|(want, have)| want != have)
+        .unwrap_or_else(|| expected.lines().count().min(found.lines().count()));
+    Err(ToolError::Drift(format!(
+        "{} first differs at line {}",
+        path.display(),
+        line + 1
+    )))
+}

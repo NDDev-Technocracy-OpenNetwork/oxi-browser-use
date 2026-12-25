@@ -1,0 +1,167 @@
+:root {
+  color-scheme: light dark;
+  --accent: light-dark(#0b57d0, #a8c7fa);
+  --on-accent: light-dark(#ffffff, #062e6f);
+  --danger: light-dark(#b3261e, #f2b8b5);
+  --border: light-dark(#747775, #8e918f);
+  --muted: light-dark(#444746, #c4c7c5);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Until popup.ts replaces the `__MSG_*__` placeholders. */
+html:not([data-translated]) {
+  visibility: hidden;
+}
+
+/* Chrome cuts popups off at 600px, so the page scrolls inside that limit. */
+body {
+  width: 360px;
+  max-height: 600px;
+  margin: 0;
+  padding: 16px;
+  overflow-y: auto;
+  font:
+    14px / 1.45 system-ui,
+    sans-serif;
+}
+
+h1,
+h2,
+p,
+ul {
+  margin: 0;
+  padding: 0;
+}
+
+h1 {
+  font-size: 16px;
+}
+
+h2 {
+  font-size: 14px;
+}
+
+header,
+#consent,
+#controls,
+#controls section,
+#domain-form {
+  display: grid;
+  gap: 8px;
+}
+
+header {
+  margin-bottom: 16px;
+}
+
+#consent,
+#controls {
+  gap: 16px;
+}
+
+#status,
+.hint,
+small {
+  color: var(--muted);
+}
+
+#status[data-state="ready"] {
+  color: light-dark(#146c2e, #6dd58c);
+}
+
+#failure {
+  margin-bottom: 16px;
+  color: var(--danger);
+}
+
+#consent-text {
+  display: grid;
+  gap: 8px;
+  max-height: 240px;
+  padding: 12px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+button,
+select,
+input[type="text"] {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button.primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+#share[data-shared="true"] {
+  background: var(--danger);
+  color: light-dark(#ffffff, #601410);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#enabled {
+  width: 20px;
+  height: 20px;
+}
+
+#share-session {
+  min-width: 0;
+}
+
+#domain {
+  flex: 1;
+  min-width: 0;
+}
+
+#domains {
+  max-height: 120px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+#domains li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+}
+
+#share-choice[hidden],
+#consent[hidden],
+#controls[hidden],
+#review[hidden] {
+  display: none;
+}
