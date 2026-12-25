@@ -761,7 +761,7 @@ impl Inner {
             return Err(unavailable("protocol_version_mismatch"));
         }
         let key = RegistrationKey {
-            browser: hello.validate().map_err(HostError::into_refusal)?,
+            browser: hello.validate()?,
             profile: hello.profile_key.clone(),
             install_id: hello.install_id.clone(),
         };

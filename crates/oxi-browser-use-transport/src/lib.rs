@@ -32,10 +32,10 @@ pub use tunnel::{
 pub const NATIVE_TO_EXTENSION_LIMIT: usize = 1024 * 1024;
 
 /// Maximum UTF-8 slice size for chunked host-to-extension parts (500 KiB).
-pub const NATIVE_PART_BYTES: usize = 500 * 1024;
+pub use oxi_browser_use_contract::NATIVE_PART_BYTES;
 
 /// Maximum accepted extension-to-host frame payload (32 MiB).
-pub const NATIVE_FROM_EXTENSION_LIMIT: usize = 32 * 1024 * 1024;
+pub use oxi_browser_use_contract::NATIVE_FROM_EXTENSION_LIMIT;
 
 /// Chrome maximum possible extension-to-host frame size we drain without tearing down framing (64 MiB).
 pub const CHROME_FROM_EXTENSION_HARD_LIMIT: usize = 64 * 1024 * 1024;
@@ -47,7 +47,7 @@ pub const CONTROL_REQUEST_LIMIT: usize = 64 * 1024;
 pub const CONTROL_PAYLOAD_LIMIT: usize = 1024 * 1024;
 
 /// Portable Unix domain socket path bound leaving headroom for macOS `sun_path` (104 bytes).
-pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+pub use oxi_browser_use_contract::MAX_UNIX_SOCKET_PATH_BYTES;
 
 /// Deterministic machine-readable offline diagnostic states for unreachable fleet devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

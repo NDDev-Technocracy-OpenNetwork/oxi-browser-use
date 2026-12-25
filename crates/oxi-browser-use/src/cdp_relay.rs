@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use oxi_browser_use_contract::{MAX_TABS_PER_SESSION, Refusal};
+use oxi_browser_use_contract::policy::{is_relay_protected_page_method, site_of_domain};
+use oxi_browser_use_contract::{MAX_CDP_WS_MESSAGE_BYTES, MAX_TABS_PER_SESSION, Refusal};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -32,7 +33,7 @@ use crate::wire::{TabEventKind, TabInfo, WireError, object_or_empty};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_CLIENT_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CLIENT_MESSAGE_BYTES: usize = MAX_CDP_WS_MESSAGE_BYTES;
 const NO_DIALOG_MESSAGE: &str = "no dialog is showing";
 const MAX_MISSED_PONGS: u8 = 2;
 
@@ -1437,176 +1438,6 @@ impl Command {
     }
 }
 
-/// Verified ICANN ccTLD second-level registries (sorted for binary search), kept aligned with
-/// `VERIFIED_CCTLD_REGISTRIES` in `security.rs` and `packages/extension/src/policy.ts`.
-const VERIFIED_CCTLD_REGISTRIES: &[&str] = &[
-    "ac.cn",
-    "ac.id",
-    "ac.il",
-    "ac.in",
-    "ac.jp",
-    "ac.kr",
-    "ac.nz",
-    "ac.th",
-    "ac.uk",
-    "ac.za",
-    "ad.jp",
-    "asn.au",
-    "co.id",
-    "co.il",
-    "co.in",
-    "co.jp",
-    "co.kr",
-    "co.nz",
-    "co.th",
-    "co.uk",
-    "co.za",
-    "com.ar",
-    "com.au",
-    "com.br",
-    "com.cn",
-    "com.co",
-    "com.eg",
-    "com.hk",
-    "com.kz",
-    "com.mx",
-    "com.my",
-    "com.ng",
-    "com.pe",
-    "com.ph",
-    "com.pk",
-    "com.pl",
-    "com.sa",
-    "com.sg",
-    "com.tr",
-    "com.tw",
-    "com.ua",
-    "com.vn",
-    "ed.jp",
-    "edu.ar",
-    "edu.au",
-    "edu.br",
-    "edu.cn",
-    "edu.co",
-    "edu.eg",
-    "edu.hk",
-    "edu.in",
-    "edu.kz",
-    "edu.mx",
-    "edu.my",
-    "edu.ng",
-    "edu.pe",
-    "edu.ph",
-    "edu.pk",
-    "edu.pl",
-    "edu.sa",
-    "edu.sg",
-    "edu.tr",
-    "edu.tw",
-    "edu.ua",
-    "edu.vn",
-    "edu.za",
-    "go.id",
-    "go.jp",
-    "go.kr",
-    "go.th",
-    "gob.ar",
-    "gob.mx",
-    "gob.pe",
-    "gov.ar",
-    "gov.au",
-    "gov.br",
-    "gov.cn",
-    "gov.co",
-    "gov.eg",
-    "gov.hk",
-    "gov.il",
-    "gov.in",
-    "gov.kz",
-    "gov.my",
-    "gov.ng",
-    "gov.ph",
-    "gov.pk",
-    "gov.pl",
-    "gov.sa",
-    "gov.sg",
-    "gov.tr",
-    "gov.tw",
-    "gov.ua",
-    "gov.uk",
-    "gov.vn",
-    "gov.za",
-    "govt.nz",
-    "gr.jp",
-    "id.au",
-    "in.th",
-    "lg.jp",
-    "ltd.uk",
-    "me.uk",
-    "ne.jp",
-    "ne.kr",
-    "net.ar",
-    "net.au",
-    "net.br",
-    "net.cn",
-    "net.co",
-    "net.eg",
-    "net.hk",
-    "net.il",
-    "net.in",
-    "net.kz",
-    "net.mx",
-    "net.my",
-    "net.ng",
-    "net.nz",
-    "net.pe",
-    "net.ph",
-    "net.pk",
-    "net.pl",
-    "net.sa",
-    "net.sg",
-    "net.tr",
-    "net.tw",
-    "net.ua",
-    "net.uk",
-    "net.vn",
-    "net.za",
-    "nhs.uk",
-    "or.id",
-    "or.jp",
-    "or.kr",
-    "or.th",
-    "org.ar",
-    "org.au",
-    "org.br",
-    "org.cn",
-    "org.co",
-    "org.eg",
-    "org.hk",
-    "org.il",
-    "org.in",
-    "org.kz",
-    "org.mx",
-    "org.my",
-    "org.ng",
-    "org.nz",
-    "org.pe",
-    "org.ph",
-    "org.pk",
-    "org.pl",
-    "org.sa",
-    "org.sg",
-    "org.tr",
-    "org.tw",
-    "org.ua",
-    "org.uk",
-    "org.vn",
-    "org.za",
-    "plc.uk",
-    "police.uk",
-    "web.id",
-];
-
 fn unwrapped_host(raw_url: &str) -> Option<Host<String>> {
     let mut raw = raw_url.trim();
     while let Some((scheme, inner)) = raw.split_once(':') {
@@ -1618,28 +1449,6 @@ fn unwrapped_host(raw_url: &str) -> Option<Host<String>> {
     Url::parse(raw)
         .ok()
         .and_then(|parsed| parsed.host().map(|host| host.to_owned()))
-}
-
-fn site_of_domain(domain: &str) -> Option<String> {
-    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    let labels: Vec<&str> = normalized.split('.').collect();
-    let suffix = if labels.len() >= 3 {
-        let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-        if VERIFIED_CCTLD_REGISTRIES
-            .binary_search(&last_two.as_str())
-            .is_ok()
-        {
-            3
-        } else {
-            2
-        }
-    } else {
-        labels.len()
-    };
-    Some(labels[labels.len() - suffix..].join("."))
 }
 
 /// Whether Chrome may render `raw_url` and `allowed_origin` in the same renderer process.
@@ -1675,22 +1484,7 @@ pub(crate) fn url_matches_allowed_origin(raw_url: &str, allowed_origin: &str) ->
 }
 
 fn works_on_protected_page(method: &str) -> bool {
-    matches!(
-        method,
-        // Leaving or closing the page, and housekeeping that reveals nothing about it.
-        "Page.navigate"
-            | "Page.close"
-            | "Page.enable"
-            | "Runtime.enable"
-            | "Runtime.disable"
-            | "Runtime.runIfWaitingForDebugger"
-            | "Fetch.disable"
-            | "Network.disable"
-            | "Target.setAutoAttach"
-            | "Target.getTargetInfo"
-            | "Target.closeTarget"
-            | "Target.detachFromTarget"
-    )
+    is_relay_protected_page_method(method)
 }
 
 fn browser_version() -> Value {
@@ -2435,7 +2229,10 @@ mod tests {
         assert_eq!(error_data(&outputs).as_deref(), Some("protected_domain"));
         assert!(browser_event(&mut engine, "Network.responseReceived", json!({})).is_empty());
 
-        let leave = json!({"id": 6, "sessionId": sid, "method": "Page.navigate", "params": {"url": "https://a.example/"}});
+        let stop = json!({"id": 6, "sessionId": sid, "method": "Page.stopLoading", "params": {}});
+        assert_eq!(browser_commands(&send(&mut engine, stop)).len(), 1);
+
+        let leave = json!({"id": 7, "sessionId": sid, "method": "Page.navigate", "params": {"url": "https://a.example/"}});
         assert_eq!(browser_commands(&send(&mut engine, leave)).len(), 1);
     }
 

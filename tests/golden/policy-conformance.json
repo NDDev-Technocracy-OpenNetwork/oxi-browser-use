@@ -1,0 +1,540 @@
+{
+  "restricted_urls": [
+    { "url": "chrome-extension://abcdef/popup.html", "restricted": true },
+    { "url": "CHROME-EXTENSION://abcdef/", "restricted": true },
+    { "url": "chrome://settings", "restricted": true },
+    { "url": "chrome-search://local-ntp/local-ntp.html", "restricted": true },
+    { "url": "chrome-untrusted://media-app/", "restricted": true },
+    { "url": "devtools://devtools/bundled/inspector.html", "restricted": true },
+    { "url": "edge://settings", "restricted": true },
+    { "url": "brave://settings", "restricted": true },
+    { "url": "view-source:https://example.org/", "restricted": true },
+    { "url": "VIEW-SOURCE:https://bank.example/", "restricted": true },
+    { "url": "javascript:alert(1)", "restricted": true },
+    { "url": " ch\nrome://settings", "restricted": true },
+    { "url": " j a v a s c r i p t : void(0)", "restricted": true },
+    { "url": "blob:chrome-extension://abcdef/1", "restricted": true },
+    { "url": "filesystem:chrome://settings/temporary/a", "restricted": true },
+    { "url": "https://example.org/chrome://settings", "restricted": false },
+    { "url": "about:blank", "restricted": false },
+    { "url": "https://docs.example.org/", "restricted": false },
+    { "url": "blob:https://example.org/1234", "restricted": false },
+    { "url": "filesystem:https://example.org/temporary/a.txt", "restricted": false }
+  ],
+  "protected_domains": [
+    { "protected": ["bank.example"], "host": "bank.example", "expected": true },
+    { "protected": ["bank.example"], "host": "login.bank.example", "expected": true },
+    { "protected": ["bank.example"], "host": "LOGIN.bank.example.", "expected": true },
+    { "protected": ["bank.example"], "host": ".bank.example", "expected": true },
+    { "protected": ["bank.example"], "host": "notbank.example", "expected": false },
+    { "protected": ["*.vault.internal"], "host": "a.vault.internal", "expected": true },
+    {
+      "protected": ["https://bank.example/"],
+      "url": "https://sub.bank.example/account",
+      "expected": true
+    },
+    {
+      "protected": ["https://пример.рф/"],
+      "url": "https://пример.рф/a",
+      "expected": true
+    },
+    {
+      "protected": ["https://пример.рф/"],
+      "host": "пример.рф",
+      "expected": true
+    },
+    {
+      "protected": ["пример.рф"],
+      "url": "https://sub.пример.рф/login",
+      "expected": true
+    },
+    {
+      "protected": ["пример.рф"],
+      "host": "xn--e1afmkfd.xn--p1ai",
+      "expected": true
+    },
+    {
+      "protected": ["bank.example"],
+      "url": "blob:https://bank.example/1-2",
+      "expected": true
+    },
+    {
+      "protected": ["bank.example"],
+      "url": "filesystem:https://sub.bank.example/temporary/x",
+      "expected": true
+    },
+    {
+      "protected": ["bank.example"],
+      "url": "https://docs.example.org/",
+      "expected": false
+    }
+  ],
+  "same_site": [
+    { "first": "bank.example", "second": "bank.example", "expected": true },
+    { "first": "a.example.com", "second": "b.example.com", "expected": true },
+    { "first": "a.shop.co.uk", "second": "shop.co.uk", "expected": true },
+    { "first": "a.app.ne.jp", "second": "b.app.ne.jp", "expected": true },
+    { "first": "a.com.ca", "second": "b.com.ca", "expected": true },
+    { "first": "a.com.fr", "second": "b.com.fr", "expected": true },
+    { "first": "a.github.io", "second": "b.github.io", "expected": true },
+    { "first": "a.pages.dev", "second": "b.pages.dev", "expected": true },
+    { "first": "a.eu.org", "second": "b.eu.org", "expected": true },
+    { "first": "127.0.0.1", "second": "127.0.0.1", "expected": true },
+    { "first": "[::1]", "second": "[::1]", "expected": true },
+    { "first": "localhost", "second": "localhost", "expected": true },
+    { "first": "bank.example", "second": "shop.example", "expected": false },
+    { "first": "a.co.uk", "second": "b.co.uk", "expected": false },
+    { "first": "a.ne.jp", "second": "b.ne.jp", "expected": false },
+    { "first": "a.com.kz", "second": "b.com.kz", "expected": false },
+    { "first": "127.0.0.1", "second": "10.0.0.1", "expected": false },
+    { "first": "[::1]", "second": "[::2]", "expected": false },
+    { "first": "localhost", "second": "127.0.0.1", "expected": false }
+  ],
+  "cookie_domain_checks": [
+    {
+      "page_url": "https://app.example.com/",
+      "domain": "example.com",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "https://app.example.com/",
+      "domain": ".example.com",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "https://app.shop.co.uk:8443/cart",
+      "domain": "shop.co.uk",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "https://app.shop.co.uk:8443/cart",
+      "domain": "co.uk",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://x.ne.jp/",
+      "domain": "ne.jp",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://x.ne.jp/",
+      "domain": ".ne.jp",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://x.com.kz/",
+      "domain": "com.kz",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://x.github.io/",
+      "domain": "github.io",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://x.pages.dev/",
+      "domain": "pages.dev",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://bucket.s3.amazonaws.com/",
+      "domain": "s3.amazonaws.com",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://bucket.s3.amazonaws.com/",
+      "domain": "amazonaws.com",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://sub.bucket.s3.amazonaws.com/",
+      "domain": "bucket.s3.amazonaws.com",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "https://sub.app.ne.jp/",
+      "domain": "app.ne.jp",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "https://app.com.ca/",
+      "domain": "com.ca",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "http://127.0.0.1/",
+      "domain": "127.0.0.1",
+      "protected_domains": [],
+      "allowed": true
+    },
+    {
+      "page_url": "http://127.0.0.1/",
+      "domain": "0.0.1",
+      "protected_domains": [],
+      "allowed": false
+    },
+    {
+      "page_url": "https://bank.example/",
+      "domain": "bank.example",
+      "protected_domains": ["bank.example"],
+      "allowed": false
+    }
+  ],
+  "cdp_commands": [
+    {
+      "method": "Network.getAllCookies",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Network.clearBrowserCookies",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Network.clearBrowserCache",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Page.crash",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Browser.close",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Browser.getVersion",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Target.getTargets",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Storage.getCookies",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Storage.clearDataForOrigin",
+      "params": { "origin": "https://example.com" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Storage.getStorageKey",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Storage.getStorageKeyForFrame",
+      "params": { "frameId": "main" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Storage.getUsageAndQuota",
+      "params": { "origin": "https://example.com" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Storage.getUsageAndQuota",
+      "params": { "origin": "https://bank.example" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Network.getCookies",
+      "params": {},
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Network.getCookies",
+      "params": { "urls": ["https://example.com/b"] },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "cookie_policy_blocked"
+    },
+    {
+      "method": "Network.getCookies",
+      "params": { "urls": ["https://bank.example/"] },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Fetch.continueRequest",
+      "params": { "requestId": "r1", "url": "https://bank.example/vault" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Fetch.continueRequest",
+      "params": { "requestId": "r1", "url": "chrome://settings" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Fetch.continueRequest",
+      "params": { "requestId": "r1", "url": "https://example.com/ok" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": "https://example.com/next" },
+      "tab_url": "https://login.bank.example/",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Page.stopLoading",
+      "params": {},
+      "tab_url": "https://login.bank.example/",
+      "protected_domains": ["bank.example"],
+      "expected": "allow"
+    },
+    {
+      "method": "Runtime.evaluate",
+      "params": { "expression": "1" },
+      "tab_url": "https://login.bank.example/",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.captureScreenshot",
+      "params": {},
+      "tab_url": "https://login.bank.example/",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": "view-source:https://example.org/" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": "javascript:alert(1)" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": "chrome-search://local-ntp/local-ntp.html" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": " ch\nrome://settings" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": "https://пример.рф/login" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["https://пример.рф/"],
+      "expected": "protected_domain"
+    },
+    {
+      "method": "Page.navigate",
+      "params": { "url": "blob:https://bank.example/1" },
+      "tab_url": "https://example.com/a",
+      "protected_domains": ["bank.example"],
+      "expected": "protected_domain"
+    }
+  ],
+  "material_consent_terms": [
+    { "text": "Confirm monthly fee", "expected": true },
+    { "text": "Authorize additional fees", "expected": true },
+    { "text": "Grant_Admin", "expected": true },
+    { "text": "Accept Terms of Service", "expected": true },
+    { "text": "Please confirm delete-account now", "expected": true },
+    { "text": "Confirm wire transfer", "expected": true },
+    { "text": "оплатаpayment", "expected": true },
+    { "text": "paymenté", "expected": true },
+    { "text": "fee\u200b", "expected": true },
+    { "text": "Confirm coffee break feedback", "expected": false },
+    { "text": "Keep this browser session active", "expected": false },
+    { "text": "café", "expected": false },
+    { "text": "", "expected": false }
+  ],
+  "secret_scrubbing": [
+    {
+      "name": "pem_private_key",
+      "input_parts": [
+        "-----BEGIN ",
+        "PRIVATE KEY-----\nMIIE_SYNTHETIC_PEM_BODY_9911\n-----END ",
+        "PRIVATE KEY-----"
+      ],
+      "must_not_contain": ["MIIE_SYNTHETIC_PEM_BODY_9911"],
+      "executor_must_contain": ["[REDACTED]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "authorization_bearer",
+      "input_parts": ["Authorization: Bearer ", "synth-bearer-token-4455"],
+      "must_not_contain": ["synth-bearer-token-4455"],
+      "executor_must_contain": ["[REDACTED]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "authorization_custom_scheme",
+      "input_parts": ["Authorization: Token ", "synth-custom-auth-7788"],
+      "must_not_contain": ["synth-custom-auth-7788"],
+      "executor_must_contain": ["[REDACTED]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "cookie_header",
+      "input_parts": ["Cookie: sid=", "synth-cookie-val-1122", "; theme=dark"],
+      "must_not_contain": ["synth-cookie-val-1122"],
+      "executor_must_contain": ["Cookie: [REDACTED]"],
+      "rust_must_contain": ["Cookie: [REDACTED]"]
+    },
+    {
+      "name": "set_cookie_header",
+      "input_parts": ["Set-Cookie: session=", "synth-setcookie-3344", "; HttpOnly; Secure"],
+      "must_not_contain": ["synth-setcookie-3344"],
+      "executor_must_contain": ["Set-Cookie: [REDACTED]"],
+      "rust_must_contain": ["Set-Cookie: [REDACTED]"]
+    },
+    {
+      "name": "x_api_key_header",
+      "input_parts": ["X-Api-Key: ", "synth-xapikey-5566"],
+      "must_not_contain": ["synth-xapikey-5566"],
+      "executor_must_contain": ["X-Api-Key: [REDACTED]"],
+      "rust_must_contain": ["X-Api-Key: [REDACTED]"]
+    },
+    {
+      "name": "x_auth_token_header",
+      "input_parts": ["x-auth-token: ", "synth-xauthtok-6677"],
+      "must_not_contain": ["synth-xauthtok-6677"],
+      "executor_must_contain": ["x-auth-token: [REDACTED]"],
+      "rust_must_contain": ["x-auth-token: [REDACTED]"]
+    },
+    {
+      "name": "x_client_secret_header",
+      "input_parts": ["x-client-secret: ", "synth-xsecret-7788"],
+      "must_not_contain": ["synth-xsecret-7788"],
+      "executor_must_contain": ["x-client-secret: [REDACTED]"],
+      "rust_must_contain": ["x-client-secret: [REDACTED]"]
+    },
+    {
+      "name": "url_userinfo",
+      "input_parts": ["https://alice:", "synth-url-pass-8899", "@app.example/path"],
+      "must_not_contain": ["synth-url-pass-8899"],
+      "executor_must_contain": ["https://[REDACTED]@app.example/path"],
+      "rust_must_contain": ["https://[REDACTED]@app.example/path"]
+    },
+    {
+      "name": "github_pat_prefix",
+      "input_parts": ["token ", "github_pat", "_", "11SYNTHETIC0123456789_abcd"],
+      "must_not_contain": ["11SYNTHETIC0123456789"],
+      "executor_must_contain": ["[REDACTED_TOKEN]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "aws_asia_prefix",
+      "input_parts": ["aws ", "ASIA", "SYNTHETIC77889900"],
+      "must_not_contain": ["SYNTHETIC77889900"],
+      "executor_must_contain": ["[REDACTED_TOKEN]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "google_aiza_prefix",
+      "input_parts": ["google ", "AIza", "SySynthKey0123456789abcd"],
+      "must_not_contain": ["SySynthKey0123456789abcd"],
+      "executor_must_contain": ["[REDACTED_TOKEN]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "jwt_token",
+      "input_parts": [
+        "jwt ",
+        "eyJ",
+        "hbGciOiJIUzI1NiJ9",
+        ".",
+        "eyJzdWIiOiJzeW50aCJ9",
+        ".",
+        "synthSigValue9988"
+      ],
+      "must_not_contain": ["synthSigValue9988"],
+      "executor_must_contain": ["[REDACTED_JWT]"],
+      "rust_must_contain": ["[REDACTED]"]
+    },
+    {
+      "name": "query_param_and_non_secret_preservation",
+      "input_parts": ["https://example.org/search?token=", "synth-qtok-1234", "&ok=1"],
+      "must_not_contain": ["synth-qtok-1234"],
+      "executor_must_contain": ["token=[REDACTED]", "ok=1"],
+      "rust_must_contain": ["https://example.org/search?[REDACTED]"]
+    },
+    {
+      "name": "json_secret_and_harmless_approx_tokens_preservation",
+      "input_parts": [
+        "{\"approxTokens\": 10, \"maxTokens\": 512, \"api_key\": \"",
+        "synth-json-key-9090",
+        "\"}"
+      ],
+      "must_not_contain": ["synth-json-key-9090"],
+      "executor_must_contain": ["\"approxTokens\": 10", "\"maxTokens\": 512"],
+      "rust_must_contain": []
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import {
   type Request,
   type Response,
 } from "playwright-core";
+import { type BrowserChannel, MAX_CDP_WS_MESSAGE_BYTES } from "./contract.generated.ts";
 import {
   assertSandboxedChromiumLaunch,
   resolveContainedArtifactPath,
@@ -25,7 +26,7 @@ import {
 } from "./security.ts";
 
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+export const MAX_WS_MESSAGE_BYTES = MAX_CDP_WS_MESSAGE_BYTES;
 const MAX_WS_CLOSE_REASON_BYTES = 123;
 const WS_CLOSE_FLUSH_TIMEOUT_MS = 250;
 const DEFAULT_LOG_CAPACITY = 500;
@@ -55,7 +56,29 @@ export interface ExecutorSessionCloseOptions {
   readonly reason?: string;
 }
 
-export type SupportedSandboxChannel = "chrome-beta" | "chrome" | "chromium" | "msedge";
+/** Playwright `chromium.launch({ channel })` identifier. */
+export type PlaywrightLaunchChannel =
+  "chrome-beta" | "chrome" | "chrome-dev" | "chrome-canary" | "chromium" | "msedge";
+
+/**
+ * Contract [`BrowserChannel`] entries supported by Playwright's channel launcher, plus
+ * Playwright's legacy `"msedge"` spelling for backwards compatibility.
+ */
+export type SupportedSandboxChannel =
+  | Extract<
+      BrowserChannel,
+      "chrome-beta" | "chrome" | "chrome-dev" | "chrome-canary" | "chromium" | "edge"
+    >
+  | "msedge";
+
+/** Map a contract channel (or legacy Playwright `"msedge"`) to Playwright's `channel` value. */
+export function toPlaywrightLaunchChannel(
+  channel: SupportedSandboxChannel,
+): PlaywrightLaunchChannel {
+  return channel === "edge" ? "msedge" : channel;
+}
+
+export type { BrowserChannel };
 
 export interface UnixCdpConnectOptions {
   /** Absolute path to the session-scoped `cdp.sock` Unix domain socket. */
@@ -1088,7 +1111,7 @@ export async function launchIsolatedSandboxedBrowser(
 
   type LaunchCandidate = {
     readonly label: string;
-    readonly channel?: SupportedSandboxChannel;
+    readonly channel?: PlaywrightLaunchChannel;
     readonly executablePath?: string;
   };
 
@@ -1096,7 +1119,10 @@ export async function launchIsolatedSandboxedBrowser(
   if (options.executablePath !== undefined) {
     candidates.push({ label: options.executablePath, executablePath: options.executablePath });
   } else if (options.channel !== undefined) {
-    candidates.push({ label: options.channel, channel: options.channel });
+    candidates.push({
+      label: options.channel,
+      channel: toPlaywrightLaunchChannel(options.channel),
+    });
   } else if (options.autoDetectChannel === true) {
     candidates.push(
       { label: "bundled-chromium" },
