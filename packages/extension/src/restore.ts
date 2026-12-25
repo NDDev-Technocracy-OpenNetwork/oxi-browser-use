@@ -335,6 +335,10 @@ interface Attachment {
   attached: boolean;
   /** True once a strict detach started until Chrome confirms detachment. */
   detaching: boolean;
+  /** True when a strict detach timed out or failed and still awaits confirmation. */
+  detachUnconfirmed: boolean;
+  /** Deduplicates concurrent `detachStrict` calls on the same attachment. */
+  detachInFlight: Promise<void> | undefined;
 }
 
 function childJournal(children: Map<string, SetupJournal>, sessionId: string): SetupJournal {
@@ -378,6 +382,10 @@ export class DebuggerSupervisor {
     return this.attachments.get(tabId)?.attached === true;
   }
 
+  hasAttachment(tabId: number): boolean {
+    return this.attachments.has(tabId);
+  }
+
   attach(tabId: number): Promise<void> {
     const existing = this.attachments.get(tabId);
     if (existing !== undefined) {
@@ -396,6 +404,8 @@ export class DebuggerSupervisor {
       ready: Promise.resolve(),
       attached: false,
       detaching: false,
+      detachUnconfirmed: false,
+      detachInFlight: undefined,
     };
     if (this.listener.isBorrowedTab(tabId)) {
       attachment.journal.interception.guardAllDocuments = true;
@@ -455,25 +465,41 @@ export class DebuggerSupervisor {
     if (attachment === undefined) {
       return;
     }
+    if (attachment.detachInFlight !== undefined) {
+      return attachment.detachInFlight;
+    }
     attachment.attached = false;
     attachment.detaching = true;
-    try {
-      await withTimeout(
-        this.api.debugger.detach({ tabId }),
-        this.detachTimeoutMs,
-        "debugger detach",
-      );
-    } catch (error) {
-      if (!isAlreadyDetachedError(error)) {
-        throw new ExtensionError(
-          "cleanup_unconfirmed",
-          `debugger detach unconfirmed: ${describeError(error)}`,
+    const attempt = (async () => {
+      try {
+        await withTimeout(
+          this.api.debugger.detach({ tabId }),
+          this.detachTimeoutMs,
+          "debugger detach",
         );
+      } catch (error) {
+        if (this.attachments.get(tabId) !== attachment) {
+          // Chrome already confirmed detachment via `chrome.debugger.onDetach` while detach waited.
+          return;
+        }
+        if (!isAlreadyDetachedError(error)) {
+          attachment.detachUnconfirmed = true;
+          throw new ExtensionError(
+            "cleanup_unconfirmed",
+            `debugger detach unconfirmed: ${describeError(error)}`,
+          );
+        }
       }
-    }
-    if (this.attachments.get(tabId) === attachment) {
-      this.attachments.delete(tabId);
-    }
+      if (this.attachments.get(tabId) === attachment) {
+        this.attachments.delete(tabId);
+      }
+    })().finally(() => {
+      if (attachment.detachInFlight === attempt) {
+        attachment.detachInFlight = undefined;
+      }
+    });
+    attachment.detachInFlight = attempt;
+    return attempt;
   }
 
   /** Replace the hosts whose documents wait for the extension. */
@@ -608,7 +634,11 @@ export class DebuggerSupervisor {
   }
 
   async detachAll(): Promise<void> {
-    await Promise.all([...this.attachments.keys()].map((tabId) => this.detach(tabId)));
+    await Promise.all(
+      [...this.attachments.entries()]
+        .filter(([, attachment]) => !attachment.detachUnconfirmed)
+        .map(([tabId]) => this.detach(tabId)),
+    );
   }
 
   /** Handle `chrome.debugger.onDetach`. */
@@ -618,7 +648,11 @@ export class DebuggerSupervisor {
       return;
     }
     if (attachment.detaching) {
+      const unconfirmed = attachment.detachUnconfirmed;
       this.attachments.delete(tabId);
+      if (unconfirmed) {
+        this.listener.onLost(tabId, reason);
+      }
       return;
     }
     if (!attachment.attached) {

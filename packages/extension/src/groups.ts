@@ -878,6 +878,8 @@ export interface BorrowedOwnerTab {
   readonly purpose: string;
   readonly grantedAt: number;
   readonly expiresAt: number;
+  /** Set when strict detach failed with `cleanup_unconfirmed`; awaits retry or `onDetach`. */
+  pendingDetachReason?: string;
 }
 
 /** Metadata-only view of an active borrowed owner tab shown in the extension popup. */
@@ -893,6 +895,11 @@ export interface BorrowedTabSummary {
 }
 
 export interface OwnerBorrowedListener {
+  /**
+   * Synchronously purge planted state and strictly confirm `chrome.debugger.detach`.
+   * Must throw `ExtensionError("cleanup_unconfirmed", ...)` if Chrome does not confirm detachment.
+   */
+  strictIsolate?(tabId: number): Promise<void>;
   /** Runs when a lease ends. Must strictly detach `chrome.debugger` ONLY and NEVER close the tab. */
   onDetached(lease: BorrowedOwnerTab, reason: string, tabPreserved: boolean): Promise<void>;
 }
@@ -992,6 +999,10 @@ export class OwnerBorrowedRegistry {
     return this.byTab(tabId) !== undefined;
   }
 
+  isPendingDetach(tabId: number): boolean {
+    return this.byTab(tabId)?.pendingDetachReason !== undefined;
+  }
+
   sessionOf(tabId: number): string | undefined {
     return this.byTab(tabId)?.sessionId;
   }
@@ -1034,10 +1045,20 @@ export class OwnerBorrowedRegistry {
       const loaded = listOf(session[BORROWED_KEY], isBorrowedOwnerTab);
       const current = this.now();
       for (const lease of loaded) {
-        if (lease.expiresAt <= current) {
-          await this.finalizeDetach(lease, "lease_expired");
+        this.leases.set(lease.leaseId, lease);
+        const dueReason =
+          lease.pendingDetachReason ?? (lease.expiresAt <= current ? "lease_expired" : undefined);
+        if (dueReason !== undefined) {
+          try {
+            await this.runStrictIsolateLocked(lease, dueReason);
+          } catch (error) {
+            if (this.isCleanupUnconfirmed(error)) {
+              continue;
+            }
+            throw error;
+          }
+          await this.finalizeDetach(lease, dueReason);
         } else {
-          this.leases.set(lease.leaseId, lease);
           this.armTimer(lease);
         }
       }
@@ -1056,7 +1077,7 @@ export class OwnerBorrowedRegistry {
     },
   ): Promise<{ lease: BorrowedOwnerTab; tab: ChromeTab }> {
     return this.exclusive(async () => {
-      await this.sweepExpiredLocked();
+      await this.sweepExpiredLocked(false);
       if (request.proof.generation === "" || !(await isConsistent(request.proof))) {
         throw new ExtensionError("unauthorized_caller", "generation does not match its digest");
       }
@@ -1084,6 +1105,21 @@ export class OwnerBorrowedRegistry {
           return false;
         }
         if (request.tabId !== undefined && tab.id !== request.tabId) {
+          return false;
+        }
+        if (tab.status === "loading") {
+          return false;
+        }
+        if (
+          typeof tab.pendingUrl === "string" &&
+          tab.pendingUrl.length > 0 &&
+          !matchesOwnerTabUrl(
+            tab.pendingUrl,
+            canonicalOrigin,
+            normalizedPrefix,
+            options.protectedDomains,
+          )
+        ) {
           return false;
         }
         return matchesOwnerTabUrl(
@@ -1167,9 +1203,7 @@ export class OwnerBorrowedRegistry {
           throw new ExtensionError("unauthorized_caller", "recovery digest mismatch");
         }
       }
-      if (beforeDetach !== undefined) {
-        await beforeDetach(lease);
-      }
+      await this.runStrictIsolateLocked(lease, reason, beforeDetach);
       const tabPreserved = await this.finalizeDetach(lease, reason);
       await this.syncAlarm();
       await this.save();
@@ -1183,7 +1217,26 @@ export class OwnerBorrowedRegistry {
       if (lease === undefined) {
         return false;
       }
+      await this.runStrictIsolateLocked(lease, reason);
       await this.finalizeDetach(lease, reason);
+      await this.syncAlarm();
+      await this.save();
+      return true;
+    });
+  }
+
+  /**
+   * Finalize a borrowed lease whose debugger detachment Chrome just confirmed via
+   * `chrome.debugger.onDetach`, preserving any pending detach reason recorded on timeout.
+   */
+  confirmDetachedByTab(tabId: number, fallbackReason: string): Promise<boolean> {
+    return this.exclusive(async () => {
+      const lease = this.byTab(tabId);
+      if (lease === undefined) {
+        return false;
+      }
+      const effectiveReason = lease.pendingDetachReason ?? fallbackReason;
+      await this.finalizeDetach(lease, effectiveReason);
       await this.syncAlarm();
       await this.save();
       return true;
@@ -1197,7 +1250,16 @@ export class OwnerBorrowedRegistry {
         return;
       }
       for (const lease of active) {
-        await this.finalizeDetach(lease, reason);
+        const effectiveReason = lease.pendingDetachReason ?? reason;
+        try {
+          await this.runStrictIsolateLocked(lease, effectiveReason);
+        } catch (error) {
+          if (this.isCleanupUnconfirmed(error)) {
+            continue;
+          }
+          throw error;
+        }
+        await this.finalizeDetach(lease, effectiveReason);
       }
       await this.syncAlarm();
       await this.save();
@@ -1206,7 +1268,7 @@ export class OwnerBorrowedRegistry {
 
   sweepExpired(): Promise<void> {
     return this.exclusive(async () => {
-      await this.sweepExpiredLocked();
+      await this.sweepExpiredLocked(true);
     });
   }
 
@@ -1228,14 +1290,79 @@ export class OwnerBorrowedRegistry {
     ]);
   }
 
-  private async sweepExpiredLocked(): Promise<void> {
+  private isCleanupUnconfirmed(error: unknown): boolean {
+    return error instanceof ExtensionError && error.code === "cleanup_unconfirmed";
+  }
+
+  private cancelTimer(leaseId: string): void {
+    const timer = this.timers.get(leaseId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.timers.delete(leaseId);
+    }
+  }
+
+  private async markUnconfirmedDetachLocked(
+    lease: BorrowedOwnerTab,
+    reason: string,
+  ): Promise<void> {
+    if (lease.pendingDetachReason === undefined) {
+      lease.pendingDetachReason = reason;
+    }
+    this.cancelTimer(lease.leaseId);
+    await this.clearIndicator(lease.tabId);
+    await this.syncAlarm();
+    await this.save();
+  }
+
+  private async runStrictIsolateLocked(
+    lease: BorrowedOwnerTab,
+    reason: string,
+    beforeDetach?: (lease: BorrowedOwnerTab) => Promise<void>,
+  ): Promise<void> {
+    if (reason === "tab_closed") {
+      return;
+    }
+    const strictIsolate = this.listener.strictIsolate;
+    const isolate =
+      beforeDetach ??
+      (strictIsolate === undefined
+        ? undefined
+        : (target: BorrowedOwnerTab) => strictIsolate(target.tabId));
+    if (isolate === undefined) {
+      return;
+    }
+    try {
+      await isolate(lease);
+    } catch (error) {
+      if (this.isCleanupUnconfirmed(error)) {
+        await this.markUnconfirmedDetachLocked(lease, reason);
+      }
+      throw error;
+    }
+  }
+
+  private async sweepExpiredLocked(retryUnconfirmed = true): Promise<void> {
     const current = this.now();
-    const expired = [...this.leases.values()].filter((lease) => lease.expiresAt <= current);
+    const expired = [...this.leases.values()].filter((lease) =>
+      retryUnconfirmed
+        ? lease.pendingDetachReason !== undefined || lease.expiresAt <= current
+        : lease.pendingDetachReason === undefined && lease.expiresAt <= current,
+    );
     if (expired.length === 0) {
       return;
     }
     for (const lease of expired) {
-      await this.finalizeDetach(lease, "lease_expired");
+      const effectiveReason = lease.pendingDetachReason ?? "lease_expired";
+      try {
+        await this.runStrictIsolateLocked(lease, effectiveReason);
+      } catch (error) {
+        if (this.isCleanupUnconfirmed(error)) {
+          continue;
+        }
+        throw error;
+      }
+      await this.finalizeDetach(lease, effectiveReason);
     }
     await this.syncAlarm();
     await this.save();
@@ -1243,11 +1370,7 @@ export class OwnerBorrowedRegistry {
 
   private async finalizeDetach(lease: BorrowedOwnerTab, reason: string): Promise<boolean> {
     this.leases.delete(lease.leaseId);
-    const timer = this.timers.get(lease.leaseId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      this.timers.delete(lease.leaseId);
-    }
+    this.cancelTimer(lease.leaseId);
     const tabPreserved =
       reason === "tab_closed"
         ? false
