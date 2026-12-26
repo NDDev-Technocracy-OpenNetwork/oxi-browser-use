@@ -797,7 +797,7 @@ impl Inner {
             profile: hello.profile_key.clone(),
             install_id: hello.install_id.clone(),
         };
-        let (link, queue) = ProfileLink::new(self.options.timing.reply_timeout);
+        let (link, queue) = ProfileLink::for_bridge(self.options.timing.reply_timeout);
         let link = Arc::new(link);
         let previous = {
             let mut profiles = lock(&self.profiles);

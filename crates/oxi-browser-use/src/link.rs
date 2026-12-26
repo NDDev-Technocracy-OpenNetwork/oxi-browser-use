@@ -143,7 +143,7 @@ type Pending = HashMap<u64, (u64, mpsc::Sender<RelayInput>)>;
 type Waiters = HashMap<(String, WaitKind), oneshot::Sender<ExtensionMessage>>;
 
 /// Serialized bridge payload, overwritten on drop even if sending or writing is cancelled.
-pub struct OutboundFrame(Vec<u8>);
+pub(crate) struct OutboundFrame(Vec<u8>);
 
 impl std::ops::Deref for OutboundFrame {
     type Target = [u8];
@@ -197,10 +197,31 @@ impl OutboundFrame {
     }
 }
 
+#[derive(Debug)]
+enum Outbound {
+    Bridge(mpsc::Sender<OutboundFrame>),
+    External(mpsc::Sender<Vec<u8>>),
+}
+
+impl Outbound {
+    async fn send(&self, mut frame: OutboundFrame) -> Result<(), Refusal> {
+        let disconnected = |_| unavailable("extension_disconnected");
+        match self {
+            Self::Bridge(tx) => tx.reserve().await.map_err(disconnected)?.send(frame),
+            Self::External(tx) => {
+                // Keep drop ownership until the caller's queue accepts the bytes.
+                let permit = tx.reserve().await.map_err(disconnected)?;
+                permit.send(std::mem::take(&mut frame.0));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Shared handle of a connected profile.
 #[derive(Debug)]
 pub struct ProfileLink {
-    outbound: mpsc::Sender<OutboundFrame>,
+    outbound: Outbound,
     next_id: AtomicU64,
     pending: Mutex<Pending>,
     waiters: Mutex<Waiters>,
@@ -213,19 +234,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl ProfileLink {
-    /// Create a link and the queue its writer has to drain.
+    /// Create a link and the queue its writer has to drain. The caller owns
+    /// the bytes once queued and is responsible for their disposal.
     #[must_use]
-    pub fn new(reply_timeout: Duration) -> (Self, mpsc::Receiver<OutboundFrame>) {
+    pub fn new(reply_timeout: Duration) -> (Self, mpsc::Receiver<Vec<u8>>) {
         let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
-        let link = Self {
+        (
+            Self::with_queue(reply_timeout, Outbound::External(outbound)),
+            queue,
+        )
+    }
+
+    pub(crate) fn for_bridge(reply_timeout: Duration) -> (Self, mpsc::Receiver<OutboundFrame>) {
+        let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
+        (
+            Self::with_queue(reply_timeout, Outbound::Bridge(outbound)),
+            queue,
+        )
+    }
+
+    fn with_queue(reply_timeout: Duration, outbound: Outbound) -> Self {
+        Self {
             outbound,
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
             waiters: Mutex::default(),
             closed: watch::Sender::new(false),
             reply_timeout,
-        };
-        (link, queue)
+        }
     }
 
     /// Queue one message for the extension.
@@ -237,7 +273,7 @@ impl ProfileLink {
             return Err(unavailable("extension_disconnected"));
         }
         tokio::select! {
-            sent = self.outbound.send(frame) => sent.map_err(|_| unavailable("extension_disconnected")),
+            sent = self.outbound.send(frame) => sent,
             _ = closed.changed() => Err(unavailable("extension_disconnected")),
         }
     }
@@ -711,9 +747,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_link_preserves_the_byte_queue_contract() {
+        let (link, mut queue): (_, mpsc::Receiver<Vec<u8>>) = ProfileLink::new(Duration::ZERO);
+        let message = HostMessage::Ping { ts_ms: 11 };
+        link.send(&message).await.expect("send");
+        assert_eq!(
+            queue.recv().await,
+            Some(serde_json::to_vec(&message).expect("encode"))
+        );
+    }
+
+    #[tokio::test]
     async fn bridge_preserves_wire_bytes_and_drops_written_frames() {
         WIPES.set(0);
-        let (link, queue) = ProfileLink::new(Duration::ZERO);
+        let (link, queue) = ProfileLink::for_bridge(Duration::ZERO);
         let mut expected = Vec::new();
         for message in [login(), HostMessage::Ping { ts_ms: 7 }] {
             let bytes = serde_json::to_vec(&message).expect("encode");
@@ -731,9 +778,8 @@ mod tests {
     #[tokio::test]
     async fn cancelled_and_rejected_sends_drop_their_frames() {
         WIPES.set(0);
-        let (mut link, _) = ProfileLink::new(Duration::ZERO);
         let (sender, queue) = mpsc::channel(1);
-        link.outbound = sender;
+        let link = ProfileLink::with_queue(Duration::ZERO, Outbound::Bridge(sender));
         let message = login();
         link.send(&message).await.expect("fill queue");
         {
@@ -754,7 +800,7 @@ mod tests {
     #[tokio::test]
     async fn failed_write_and_disconnected_receiver_drop_their_frames() {
         WIPES.set(0);
-        let (link, queue) = ProfileLink::new(Duration::ZERO);
+        let (link, queue) = ProfileLink::for_bridge(Duration::ZERO);
         let message = login();
         link.send(&message).await.expect("queue");
         let (mut writer, reader) = tokio::io::duplex(5);
@@ -768,7 +814,7 @@ mod tests {
     #[tokio::test]
     async fn interrupted_bridge_drops_partial_and_queued_frames() {
         WIPES.set(0);
-        let (link, queue) = ProfileLink::new(Duration::ZERO);
+        let (link, queue) = ProfileLink::for_bridge(Duration::ZERO);
         let message = login();
         link.send(&message).await.expect("first");
         link.send(&message).await.expect("second");

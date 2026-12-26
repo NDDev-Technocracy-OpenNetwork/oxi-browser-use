@@ -6,7 +6,7 @@ This document describes the threat model and fail-closed security invariants for
 
 When `session_login` runs on an isolated agent session:
 
-1. **Pre-navigation barrier:** Both the daemon and the MV3 extension arm a session-wide blind-login barrier before invoking any resolver or loading `login_url`. Pre-existing agent init scripts, bindings, `Fetch` interceptors, and debugger attachments are purged from every tab in the session.
+1. **Pre-navigation barrier:** The daemon blocks session access before resolver lookup. When a login is dispatched, the MV3 extension arms its own barrier and purges pre-existing agent init scripts, bindings, `Fetch` interceptors and debugger attachments before loading `login_url`.
 2. **Zero CDP / event leakage:** While blind login or a pending login owner handoff is active, all raw agent CDP commands (including `Runtime.evaluate`, `Network.enable`, `Fetch.enable`, `Page.captureScreenshot`, `Accessibility.*`, and `Target.createTarget`) are refused with `unauthorized_caller`, and zero browser/CDP events are forwarded to executors.
 3. **Strict post-auth release gate:** The barrier releases only after confirming canonical `allowed_origin`, `authenticated_url_prefix`, `document.readyState === "complete"`, zero `input[type="password"]` elements across the document, open shadow roots, and same-origin iframes, zero uninspectable cross-origin/opaque iframes, and zero MFA/CAPTCHA/consent/rejection gates.
 4. **Same-URL SPA settle guards:** When `login_url` itself satisfies `allowed_origin` + `authenticated_url_prefix` (for example, a single-page application serving both login and dashboard at `/`), the extension waits a bounded settle window (~1.2 s) before declaring `already_authenticated` on initial load or `authenticated` after submit on an unchanged URL, exiting early as soon as login inputs, `autocomplete="one-time-code"` / MFA prompts, consent gates, or rejection notices mount.
@@ -25,7 +25,7 @@ timeout_ms = 5000
 ### Trust Boundaries & Isolation
 
 - **Unreachable by callers:** `[credential_resolver]` is read exclusively from the operator's `0600` `config.toml`. Public RPC requests (`AuthorizedLoginRequest`, `Request::SessionLogin`), CLI flags, and MCP tool schemas never accept passwords, credentials, or resolver paths.
-- **Executable validation:** Both at config validation time and immediately before spawn (plus in `oxi-browser-use doctor`), `command` must be a non-empty absolute path free of NUL bytes and `..` components, `timeout_ms` must be in `100..=15_000` (default `5_000`), and `std::fs::canonicalize(&command)` must resolve to an executable regular file where neither the canonical file nor its canonical parent directory is world-writable (`mode & 0o002 == 0`). Symlinked release directories are supported via canonicalization.
+- **Executable validation:** Configuration loading checks the absolute path syntax, forbids NUL bytes and `..` components, and validates `timeout_ms` in `100..=15_000` (default `5_000`). The doctor and the daemon before invocation resolve configured release links and inspect the canonical executable and its immediate parent. Both must be non-world-writable and have the expected file type. Operators must maintain a trusted installation path.
 - **Direct execution & clean environment:** The daemon spawns the canonical executable directly via `tokio::process::Command` (never through a shell) with `env_clear()` preserving only `HOME`, `PATH`, and `USER` when present, `stderr(Stdio::null())`, `kill_on_drop(true)`, and a hard timeout that kills hanging child processes.
 - **Zero persistence & memory hygiene:** Resolved secrets are carried strictly inside the internal `WireHostMessage::SessionLogin` frame, never written to disk, `chrome.storage.session`, `chrome.storage.local`, logs, diagnostics, telemetry, or error messages. Rust credential structs and raw stdout buffers overwrite heap memory with zeros in place on `Drop` using safe Rust (`fill(0)` + `compiler_fence(Ordering::SeqCst)`) and redact secret fields to `[REDACTED]` in `Debug`. The MV3 extension clears its ephemeral in-memory credential reference unconditionally in `finally`.
 
@@ -55,6 +55,10 @@ The resolver writes one single-line JSON response (at most `8192` bytes) to stdo
 | `{"status":"not_found"}` | Falls back cleanly to passive Chrome Password Manager native autofill. |
 | `{"status":"ambiguous"}` | Fails closed immediately in the daemon with `owner_handoff_required` (`account_picker_required`) without invoking browser fill or autofill. |
 | `{"status":"denied"}`, non-zero exit, timeout, >8192 B stdout, invalid JSON, or origin mismatch | Fails closed immediately in the daemon with `owner_handoff_required` (`no_saved_credential`) with zero silent fallback and zero secret echo. |
+
+For a resolver refusal, the caller receives the reason and a current owned tab identifier. No login page or browser prompt opens. The session remains blocked until an authorized retry reaches a verified result or the session closes. If no suitable owned tab remains, the daemon returns an error.
+
+The host applies the public login timeout bounds once. Resolver time counts against that budget. The extension receives the remaining milliseconds, and the host reports elapsed wall time including lookup. Transport and cleanup retain their separate response grace period.
 
 ### Isolated Browser UI Fill & Submit Invariants
 

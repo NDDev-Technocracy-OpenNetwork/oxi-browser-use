@@ -315,6 +315,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
+    // A concurrent fork can briefly inherit another test's writable script
+    // descriptor before exec, causing ETXTBSY. Serialize only script fixtures.
+    static SCRIPT_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn stdout_reads_through_the_limit_and_only_one_overflow_byte() {
         for len in [
@@ -366,6 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_valid_credentials_and_verifies_stdin_json_and_debug_redaction() {
+        let _fixture = SCRIPT_FIXTURE.lock().await;
         let dir = scratch("ok");
         let stdin_capture = dir.join("stdin.json");
         let script = write_script(
@@ -461,6 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_not_found_ambiguous_denied_and_fail_closed_error_cases() {
+        let _fixture = SCRIPT_FIXTURE.lock().await;
         let dir = scratch("cases");
         let target = test_target();
         let caller = test_caller();
@@ -590,6 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn clears_parent_environment_except_allowlisted_keys() {
+        let _fixture = SCRIPT_FIXTURE.lock().await;
         let dir = scratch("env");
         // Pick a non-allowlisted environment variable that definitely exists in this test process
         // (e.g. CARGO_PKG_NAME or CARGO_MANIFEST_DIR set by Cargo).
