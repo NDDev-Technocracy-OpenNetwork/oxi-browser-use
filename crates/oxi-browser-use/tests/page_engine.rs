@@ -1337,6 +1337,30 @@ fn secret_input_classifier_blocks_passwords_and_otp_without_false_positives() {
 //    24-Wide Batched Labeled Screenshots
 // ============================================================================
 
+fn assert_fill_commit(server: &MockCdpServer, object: &str, value: &str) {
+    let log = server.log.lock().expect("lock");
+    assert!(
+        log.calls
+            .iter()
+            .all(|call| call.method != "Input.insertText")
+    );
+    let write = log
+        .calls
+        .iter()
+        .rev()
+        .find(|call| call.method == "Runtime.callFunctionOn")
+        .expect("object-bound write");
+    assert_eq!(write.session_id.as_deref(), Some("S-MAIN"));
+    assert_eq!(write.params["objectId"], object);
+    assert_eq!(write.params["arguments"][0]["value"], "commit");
+    assert_eq!(write.params["arguments"][1]["value"]["id"], "display-name");
+    assert_eq!(write.params["arguments"][2]["value"], value);
+    assert_eq!(
+        log.released_objects.last().map(String::as_str),
+        Some(object)
+    );
+}
+
 #[tokio::test]
 async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screenshot() {
     let mut mock_ax_nodes = vec![RawAxNode {
@@ -1471,8 +1495,6 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
 
     let ax_json = serde_json::to_value(&mock_ax_nodes).expect("ax json");
     let dom_json = serde_json::to_value(&mock_dom_root).expect("dom json");
-    let inserted_texts = Arc::new(Mutex::new(Vec::<String>::new()));
-    let inserted_texts_clone = Arc::clone(&inserted_texts);
     let mouse_events = Arc::new(Mutex::new(Vec::<String>::new()));
     let mouse_events_clone = Arc::clone(&mouse_events);
 
@@ -1532,15 +1554,6 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
         "Input.dispatchMouseEvent" => {
             if let Some(ty) = call.params.get("type").and_then(Value::as_str) {
                 mouse_events_clone.lock().expect("lock").push(ty.to_owned());
-            }
-            Ok(json!({}))
-        }
-        "Input.insertText" => {
-            if let Some(txt) = call.params.get("text").and_then(Value::as_str) {
-                inserted_texts_clone
-                    .lock()
-                    .expect("lock")
-                    .push(txt.to_owned());
             }
             Ok(json!({}))
         }
@@ -1659,7 +1672,9 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 .pointer("/arguments/0/value")
                 .and_then(Value::as_str);
             match (oid, stage) {
-                ("no-focus", Some("clear")) | ("lost-focus", Some("verify")) => {
+                ("no-focus", Some("clear"))
+                | ("lost-focus", Some("verify"))
+                | ("late-blur", Some("commit")) => {
                     return Ok(json!({ "result": { "value": false } }));
                 }
                 ("exception", Some("clear")) | ("commit-error", Some("commit")) => {
@@ -1668,6 +1683,9 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 ("missing", Some("verify")) => return Ok(json!({ "result": {} })),
                 ("non-boolean", Some("verify")) => {
                     return Ok(json!({ "result": { "value": "true" } }));
+                }
+                ("commit-cdp-error", Some("commit")) => {
+                    return Err((-32000, "synthetic-echoed-text".to_owned()));
                 }
                 (_, Some("clear" | "verify" | "commit")) => {
                     return Ok(json!({ "result": { "value": true } }));
@@ -1691,7 +1709,12 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                     _ => ("input", Some("text")),
                 };
                 return Ok(json!({ "result": { "value": {
-                    "tagName": tag, "type": ty,
+                    "tagName": tag, "effectiveType": ty,
+                    "type": match oid {
+                        "invalid-type" => Some("unknown-test-type"),
+                        "padded-password" => Some(" password "),
+                        _ => ty,
+                    },
                     "autocomplete": if oid == "otp" { "one-time-code" } else { "name" },
                     "name": "display_name", "id": "display-name", "isContentEditable": oid == "editable",
                     "hidden": oid == "invisible",
@@ -1876,10 +1899,12 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
         .await
         .expect("fill text input");
     assert_eq!(fill_ok.char_count, "Привет Сәлем Hello".chars().count());
-    assert_eq!(
-        *inserted_texts.lock().expect("lock"),
-        vec!["Привет Сәлем Hello".to_owned()]
+    assert!(
+        !serde_json::to_string(&fill_ok)
+            .expect("result")
+            .contains("Привет")
     );
+    assert_fill_commit(&server, "obj-1001", "Привет Сәлем Hello");
 
     // 5. Fill on password input MUST FAIL CLOSED with `PasswordFillRefused` mentioning `session_login`!
     let pw_err = engine
@@ -1888,8 +1913,6 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
         .expect_err("password fill must fail closed");
     assert!(matches!(pw_err, PageError::PasswordFillRefused));
     assert!(pw_err.to_string().contains("session_login"));
-    // Verify `Input.insertText` was NOT invoked for the password input!
-    assert_eq!(inserted_texts.lock().expect("lock").len(), 1);
 
     // Invalid controls must stop at metadata. Focus failures must stop before insertion.
     for (case, expected_calls) in [
@@ -1931,22 +1954,53 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
         engine.fill_selector("#fill-commit-error", "").await,
         Err(PageError::ActionFailed(_))
     ));
-    assert!(matches!(
-        engine.fill_selector("#fill-otp", "blocked").await,
-        Err(PageError::PasswordFillRefused)
-    ));
+    for case in ["otp", "padded-password"] {
+        assert!(matches!(
+            engine
+                .fill_selector(&format!("#fill-{case}"), "blocked")
+                .await,
+            Err(PageError::PasswordFillRefused)
+        ));
+    }
+    {
+        let log = server.log.lock().expect("lock");
+        let mut occurrences = 0;
+        for call in &log.calls {
+            let params = call.params.to_string();
+            assert!(!params.contains("never-type-me") && !params.contains("blocked"));
+            occurrences += params.matches("Привет").count();
+        }
+        assert_eq!(occurrences, 1, "value only belongs in the commit argument");
+    }
+    // Even a successful verify cannot authorize typing into the active window.
+    for case in ["late-blur", "commit-cdp-error"] {
+        let error = engine
+            .fill_selector(&format!("#fill-{case}"), "synthetic-echoed-text")
+            .await
+            .expect_err("commit must fail");
+        assert!(!error.to_string().contains("synthetic-echoed-text"));
+        assert_fill_commit(&server, case, "synthetic-echoed-text");
+    }
     let cleared = engine.fill_ref("e1", "").await.expect("clear text input");
     assert_eq!(cleared.char_count, 0);
-    assert_eq!(inserted_texts.lock().expect("lock").len(), 1);
-    let controls = ["search", "email", "tel", "url", "textarea", "editable"];
+    assert_fill_commit(&server, "obj-1001", "");
+    let controls = [
+        "invalid-type",
+        "search",
+        "email",
+        "tel",
+        "url",
+        "textarea",
+        "editable",
+    ];
     for case in controls {
         let filled = engine
             .fill_selector(&format!("#fill-{case}"), case)
             .await
             .expect("fillable");
         assert_eq!(filled.char_count, case.len());
+        assert_fill_commit(&server, case, case);
     }
-    assert_eq!(inserted_texts.lock().expect("lock")[1..], controls);
 
     // 6. Inspect: normal input scrubs tokens; password input STRICTLY omits `.value`!
     let normal_insp = engine.inspect_ref("e1").await.expect("inspect e1");

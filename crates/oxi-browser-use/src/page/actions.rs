@@ -1556,6 +1556,8 @@ struct FillPrecheckMeta {
     tag_name: String,
     #[serde(rename = "type", default)]
     input_type: Option<String>,
+    #[serde(rename = "effectiveType", default)]
+    effective_type: Option<String>,
     #[serde(default)]
     autocomplete: Option<String>,
     #[serde(default)]
@@ -1578,14 +1580,10 @@ async fn fill_step(
     resolved: &ResolvedObject,
     stage: &str,
     expected: &Value,
+    value: &str,
 ) -> Result<Value, PageError> {
-    let function = r#"function(stage, expected) {
+    let function = r#"function(stage, expected, value) {
   if (!(this instanceof Element) || !this.isConnected) return false;
-  if (stage === "commit") {
-    this.dispatchEvent(new Event("input", { bubbles: true }));
-    this.dispatchEvent(new Event("change", { bubbles: true }));
-    return true;
-  }
 
   const describe = () => {
     const tagName = this.tagName.toLowerCase();
@@ -1593,7 +1591,10 @@ async fn fill_step(
     // Keep the comparison stable without ignoring changed attributes.
     return {
       tagName,
-      type: this.getAttribute("type") || (tagName === "input" ? this.type : ""),
+      // Keep the raw attribute for secret detection and drift checks, but
+      // let the browser determine the effective type of an invalid input.
+      type: this.getAttribute("type") || "",
+      effectiveType: this instanceof HTMLInputElement ? this.type : "",
       autocomplete: this.getAttribute("autocomplete") || "",
       name: this.getAttribute("name") || "",
       id: this.id || "",
@@ -1608,34 +1609,62 @@ async fn fill_step(
   const ready = () => {
     // CDP targets this page even in a background tab. Check the actual
     // control in its document without requiring or changing window focus.
-    if (!this.isConnected) return false;
-    let active = document.activeElement;
-    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
-    if (active !== this) return false;
+    if (!this.isConnected || this.shadowRoot?.activeElement) return false;
+    // A closed root is reachable from its linked descendant, not from its host.
+    let node = this;
+    for (;;) {
+      const root = node.getRootNode();
+      if (root.activeElement !== node) return false;
+      if (root === document) break;
+      if (!(root instanceof ShadowRoot)) return false;
+      node = root.host;
+    }
     const current = describe();
     return Object.keys(current).every(key => current[key] === expected[key]);
   };
   if (stage === "verify") return ready();
-  if (stage !== "clear") return false;
 
-  this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-  this.focus();
-  if (!ready()) return false;
-  if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-    this.value = "";
-    this.dispatchEvent(new Event("input", { bubbles: true }));
-  } else if (this.isContentEditable) {
-    const sel = window.getSelection();
-    if (!sel) return false;
-    this.textContent = "";
-    const range = document.createRange();
-    range.selectNodeContents(this);
-    sel.removeAllRanges();
-    sel.addRange(range);
-  } else {
-    return false;
+  const control = this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement;
+  const setText = text => {
+    if (control) {
+      const proto = this instanceof HTMLInputElement
+        ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      // Use the native setter so input listeners can observe the value change.
+      Object.getOwnPropertyDescriptor(proto, "value").set.call(this, text);
+    } else {
+      if (!this.isContentEditable) return false;
+      const sel = window.getSelection();
+      if (!sel) return false;
+      this.innerText = text;
+      sel.collapse(this, this.childNodes.length);
+    }
+    return true;
+  };
+  if (stage === "clear") {
+    this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    this.focus();
+    if (!ready() || !setText("")) return false;
+    if (control) this.dispatchEvent(new Event("input", { bubbles: true }));
+    return ready();
   }
-  return ready();
+  if (stage !== "commit" || !ready()) return false;
+  if (value !== "") {
+    // The focus owner can change between CDP calls or during beforeinput.
+    // Only ever write to the original object, synchronously after validation.
+    const edit = { data: value, inputType: "insertText", bubbles: true, composed: true };
+    if (!this.dispatchEvent(new InputEvent("beforeinput", { ...edit, cancelable: true }))) return false;
+    if (control && this.maxLength >= 0 && value.length > this.maxLength) {
+      value = value.slice(0, this.maxLength).replace(/[\uD800-\uDBFF]$/, "");
+    }
+    if (!ready() || !setText(value)) return false;
+    this.dispatchEvent(new InputEvent("input", { ...edit, data: value }));
+    if (!ready()) return false;
+  }
+  // Keep the existing commit notifications, including for an empty fill.
+  this.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!ready()) return false;
+  this.dispatchEvent(new Event("change", { bubbles: true }));
+  return true;
 }"#;
     let reply = client
         .send_on_session(
@@ -1644,11 +1673,18 @@ async fn fill_step(
             json!({
                 "objectId": resolved.object_id,
                 "functionDeclaration": function,
-                "arguments": [{ "value": stage }, { "value": expected }],
+                "arguments": [{ "value": stage }, { "value": expected }, { "value": value }],
                 "returnByValue": true,
             }),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // A relay error can echo the command arguments.
+            PageError::CdpCommand { .. } if stage == "commit" => {
+                PageError::ActionFailed("fill commit failed".to_owned())
+            }
+            other => other,
+        })?;
     let result = &reply["result"]["value"];
     let success = if stage == "precheck" {
         result.is_object()
@@ -1666,7 +1702,7 @@ async fn fill_resolved_object(
     resolved: &ResolvedObject,
     value: &str,
 ) -> Result<FillResult, PageError> {
-    let descriptor = fill_step(client, resolved, "precheck", &Value::Null).await?;
+    let descriptor = fill_step(client, resolved, "precheck", &Value::Null, "").await?;
     let meta: FillPrecheckMeta = serde_json::from_value(descriptor.clone())
         .map_err(|_| PageError::Protocol("invalid fill pre-check metadata".to_owned()))?;
 
@@ -1686,10 +1722,7 @@ async fn fill_resolved_object(
     }
     let fillable = match meta.tag_name.as_str() {
         "input" => matches!(
-            meta.input_type
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
+            meta.effective_type.as_deref(),
             Some("text" | "search" | "tel" | "url" | "email")
         ),
         "textarea" => true,
@@ -1701,19 +1734,12 @@ async fn fill_resolved_object(
         ));
     }
 
-    fill_step(client, resolved, "clear", &descriptor).await?;
+    fill_step(client, resolved, "clear", &descriptor, "").await?;
     if !value.is_empty() {
         // Run a fresh check after any queued focus changes from the clear event.
-        fill_step(client, resolved, "verify", &descriptor).await?;
-        client
-            .send_on_session(
-                resolved.session_id.as_deref(),
-                "Input.insertText",
-                json!({ "text": value }),
-            )
-            .await?;
+        fill_step(client, resolved, "verify", &descriptor, "").await?;
     }
-    fill_step(client, resolved, "commit", &Value::Null).await?;
+    fill_step(client, resolved, "commit", &descriptor, value).await?;
 
     Ok(FillResult {
         tag_name: meta.tag_name,
