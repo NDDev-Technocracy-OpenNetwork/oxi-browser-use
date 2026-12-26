@@ -349,6 +349,42 @@ describe("runAuthorizedLogin state machine", () => {
     expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchMouseEvent")).toBe(false);
   });
 
+  test("hands off when material terms appear after username entry and before submit", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    let entered = false;
+    let submits = 0;
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.insertText") entered = true;
+      if (
+        method === "Input.dispatchMouseEvent" &&
+        params.type === "mouseReleased" &&
+        params.y === 160
+      )
+        submits++;
+      if (method !== "Runtime.evaluate") return {};
+      return {
+        result: {
+          value: makeProbe({
+            visibleUsername: { value: "", x: 100, y: 80 },
+            submitButton: entered ? null : { x: 100, y: 160 },
+            consentGate: entered ? { isModal: true, containerText: "payment", buttons: [] } : null,
+          }),
+        },
+      };
+    };
+    const { report } = await runAuthorizedLogin(
+      baseRequest({ accountHint: "synthetic" }),
+      tabId,
+      true,
+      setupRunner(chrome).deps,
+    );
+    expect(entered).toBe(true);
+    expect(submits).toBe(0);
+    expect(report.handoff_reason).toBe("material_consent_required");
+    expect(report.consent_accepted).toBe(false);
+  });
+
   test("completes 2-step username-then-password flow with account_hint and native autofill", async () => {
     const chrome = new FakeChrome();
     const tabId = chrome.openUserTab("about:blank");

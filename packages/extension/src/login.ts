@@ -2544,24 +2544,40 @@ export async function runAuthorizedLogin(
           if (!focusedUser) {
             return await finishHandoff(primaryTabId, "no_saved_credential", guard.url);
           }
-          await dispatchClick(primaryTabId, probe.submitButton);
-          twoStepSubmitted = true;
-          await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
-          await waitForTabLoad(primaryTabId, Math.min(3_000, remainingMs()));
-          continue;
+        } else {
+          if (accountHintMismatch(probe)) {
+            return await finishHandoff(primaryTabId, "account_picker_required", url);
+          }
+          if (accountHint === undefined) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", url);
+          }
+          if (probe.submitButton === null) {
+            return await finishHandoff(primaryTabId, "login_rejected", url);
+          }
+          await enterUsernameStep1(primaryTabId, probe.visibleUsername, accountHint);
         }
 
-        if (accountHintMismatch(probe)) {
-          return await finishHandoff(primaryTabId, "account_picker_required", url);
+        // Input handlers can reveal new terms or replace the original form.
+        const afterEntry = await probeTab(primaryTabId);
+        const afterUrl = currentTabUrl(await getTab(primaryTabId));
+        if (liveCanonicalOrigin(afterUrl) !== liveCanonicalOrigin(url)) {
+          return await finishHandoff(primaryTabId, "wrong_origin", afterUrl);
         }
-        if (accountHint === undefined) {
-          return await finishHandoff(primaryTabId, "no_saved_credential", url);
+        if (afterEntry.mfaDetected) {
+          return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", afterUrl);
         }
-        if (probe.submitButton === null) {
-          return await finishHandoff(primaryTabId, "login_rejected", url);
+        if (afterEntry.consentGate !== null) {
+          return await finishHandoff(primaryTabId, "material_consent_required", afterUrl);
         }
-        await enterUsernameStep1(primaryTabId, probe.visibleUsername, accountHint);
-        await dispatchClick(primaryTabId, probe.submitButton);
+        if (
+          afterEntry.submitButton === null ||
+          afterEntry.visibleUsername === null ||
+          afterEntry.anyPasswordInputCount > 0 ||
+          afterEntry.opaqueIframeCount > 0
+        ) {
+          return await finishHandoff(primaryTabId, "login_rejected", afterUrl);
+        }
+        await dispatchClick(primaryTabId, afterEntry.submitButton);
         twoStepSubmitted = true;
         await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
         await waitForTabLoad(primaryTabId, Math.min(3_000, remainingMs()));
@@ -2688,7 +2704,7 @@ export async function runAuthorizedLogin(
           if (postTypeFocus === null || !postTypeFocus.present || !postTypeFocus.focused) {
             return await finishHandoff(primaryTabId, "no_saved_credential", preSubmitUrl);
           }
-          const postFillProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+          const postFillProbe = await probeTab(primaryTabId);
           if (postFillProbe.mfaDetected) {
             return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", preSubmitUrl);
           }
@@ -2727,6 +2743,9 @@ export async function runAuthorizedLogin(
           currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
           if (currentProbe.mfaDetected) {
             return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", liveUrl);
+          }
+          if (currentProbe.consentGate !== null) {
+            return await finishHandoff(primaryTabId, "material_consent_required", liveUrl);
           }
           if (accountHintMismatch(currentProbe)) {
             return await finishHandoff(primaryTabId, "account_picker_required", liveUrl);
@@ -2773,6 +2792,9 @@ export async function runAuthorizedLogin(
           currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
           if (currentProbe.mfaDetected) {
             return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", url);
+          }
+          if (currentProbe.consentGate !== null) {
+            return await finishHandoff(primaryTabId, "material_consent_required", url);
           }
           if (accountHintMismatch(currentProbe)) {
             return await finishHandoff(primaryTabId, "account_picker_required", url);
@@ -2883,6 +2905,13 @@ export async function runAuthorizedLogin(
 
               // Step E: Commit the unambiguous single saved credential with Enter, then dismiss any
               // transient popup with Escape and verify autofill persisted (or page navigated).
+              const beforeEnter = await probeTab(primaryTabId);
+              if (beforeEnter.mfaDetected) {
+                return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", url);
+              }
+              if (beforeEnter.consentGate !== null) {
+                return await finishHandoff(primaryTabId, "material_consent_required", url);
+              }
               await dispatchKey(primaryTabId, "Enter", "Enter", 13);
               await sleep(Math.min(NATIVE_ENTER_SETTLE_MS, remainingMs()));
               checkAbort();
@@ -2972,6 +3001,9 @@ export async function runAuthorizedLogin(
           return await finishHandoff(primaryTabId, "account_picker_required", url);
         }
 
+        if (currentProbe.consentGate !== null) {
+          return await finishHandoff(primaryTabId, "material_consent_required", url);
+        }
         if (currentProbe.visiblePassword?.autofilled !== true) {
           return await finishHandoff(primaryTabId, "no_saved_credential", url);
         }
