@@ -723,6 +723,73 @@ describe("runAuthorizedLogin state machine", () => {
     expect(accepted).toBe(true);
   });
 
+  describe("inline routine consent across login origins", () => {
+    const idpOrigin = "https://idp.example";
+    const idpGrant = consentGrant({ origin: idpOrigin });
+
+    async function runPrompts(secondOrigin: string, allowedRoutineConsents: RoutineConsentGrant[]) {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      const clickedOrigins: string[] = [];
+      chrome.respondToCommand = (method, params) => {
+        const tab = chrome.tabs.get(tabId);
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased" && tab?.url) {
+          clickedOrigins.push(new URL(tab.url).origin);
+          tab.url = clickedOrigins.length === 1 ? `${secondOrigin}/confirm` : `${ORIGIN}/dashboard`;
+        }
+        if (method === "Runtime.evaluate") {
+          if (String(params.expression ?? "").includes("oxi-consent-hit-test")) {
+            return { result: { value: { ok: true, reason: "ok", label: "Continue" } } };
+          }
+          const consentGate =
+            tab?.url === `${ORIGIN}/dashboard`
+              ? null
+              : {
+                  isModal: false,
+                  containerText: "Keep this browser session active",
+                  buttons: [{ label: "Continue", x: 100, y: 180 }],
+                };
+          return { result: { value: makeProbe({ consentGate }) } };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          loginUrl: `${idpOrigin}/login`,
+          allowedAuthOrigins: [idpOrigin],
+          allowedRoutineConsents,
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      return { report, clickedOrigins };
+    }
+
+    test("clicks identical prompts once per granted origin in the same tab", async () => {
+      const { report, clickedOrigins } = await runPrompts(ORIGIN, [idpGrant, consentGrant()]);
+      expect(clickedOrigins).toEqual([idpOrigin, ORIGIN]);
+      expect(report.outcome).toBe("authenticated");
+      expect(report.consent_accepted).toBe(true);
+    });
+
+    test("hands off a repeated prompt on another path of the same origin", async () => {
+      const { report, clickedOrigins } = await runPrompts(idpOrigin, [idpGrant]);
+      expect(clickedOrigins).toEqual([idpOrigin]);
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+    });
+
+    test("never clicks on an allowed login origin with only another origin's grant", async () => {
+      const { report, clickedOrigins } = await runPrompts(ORIGIN, [consentGrant()]);
+      expect(clickedOrigins).toEqual([]);
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+      expect(report.consent_accepted).toBe(false);
+    });
+  });
+
   test("fails closed on unmatched inline consent on authenticated_url_prefix even without material keywords", async () => {
     const chrome = new FakeChrome();
     const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);

@@ -2261,7 +2261,12 @@ export async function runAuthorizedLogin(
           result: await finishHandoff(tabId, "material_consent_required", url),
         };
       }
-      const key = `${tabId}:${evalResult.grant.scope}:${evalResult.grant.button_label.toLowerCase()}`;
+      const key = JSON.stringify([
+        tabId,
+        evalResult.grant.origin,
+        evalResult.grant.scope,
+        evalResult.grant.button_label.toLowerCase(),
+      ]);
       if (handledConsentKeys.has(key)) {
         return {
           status: "handoff",
