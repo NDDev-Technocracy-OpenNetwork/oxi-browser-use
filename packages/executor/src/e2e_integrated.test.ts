@@ -1898,12 +1898,23 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       await survivorPage.goto(`${fixtures.url}/app`);
 
       // 1. Trigger a same-window blank popup (`window.open("", "_blank")`) -> adopted into victim.
-      const observed: string[] = [];
-      victimPage.on("popup", (child) => observed.push(child.url()));
-      const [blank] = await Promise.all([
-        victimPage.waitForEvent("popup", { timeout: 4_000 }),
-        victimPage.locator("#open-blank").click(),
-      ]);
+      // Background tabs can spend several seconds waiting for click actionability. Observe
+      // before the click, and measure delivery separately from the time to send the input.
+      const observed: (typeof victimPage)[] = [];
+      victimPage.on("popup", (child) => observed.push(child));
+      const openPopup = async (selector: string) => {
+        const index = observed.length;
+        const start = performance.now();
+        await victimPage.locator(selector).click();
+        const clicked = performance.now();
+        console.info(`[oxi-popup-click] ${selector} ${(clicked - start).toFixed(1)}ms`);
+        const child = await waitFor(`opener event for ${selector}`, () => observed[index], 4_000);
+        console.info(
+          `[oxi-popup-after-click] ${selector} ${(performance.now() - clicked).toFixed(1)}ms`,
+        );
+        return child;
+      };
+      const blank = await openPopup("#open-blank");
       expect(await blank.opener()).toBe(victimPage);
       expect(blank.url()).toBe("about:blank");
       const blankPopupId = await waitFor("blank popup adoption", async () => {
@@ -1914,10 +1925,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       expect((await chrome.tabs()).some(({ id }) => id === blankPopupId)).toBe(true);
 
       // 2. Trigger a separate blank popup window (`window.open("", "", "popup=yes")`) -> adopted via tabs.onCreated.
-      const [separate] = await Promise.all([
-        victimPage.waitForEvent("popup", { timeout: 4_000 }),
-        victimPage.locator("#open-blank-window").click(),
-      ]);
+      const separate = await openPopup("#open-blank-window");
       expect(await separate.opener()).toBe(victimPage);
       expect(separate).not.toBe(blank);
       expect(observed).toHaveLength(2);
