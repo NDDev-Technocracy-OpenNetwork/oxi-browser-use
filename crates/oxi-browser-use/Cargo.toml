@@ -15,7 +15,7 @@ clap = { workspace = true }
 futures-util = "0.3.34"
 getrandom = { workspace = true }
 hex = { workspace = true }
-oxi-browser-use-client = { version = "0.1.12", path = "../oxi-browser-use-client" }
+oxi-browser-use-client = { version = "0.1.13", path = "../oxi-browser-use-client" }
 oxi-browser-use-contract = { workspace = true }
 oxi-browser-use-transport = { workspace = true }
 regex = "1.13.2"
