@@ -1361,8 +1361,47 @@ async fn resolve_ref_to_object(
     client: &CdpClient,
     target: &SnapshotRefTarget,
 ) -> Result<ResolvedObject, PageError> {
+    // Only a connected snapshot can vouch for a nested frame with no entry
+    // ID. A reconnected client must use the history-bound export instead.
+    let connected = target.session_root_frame_id.is_some() && target.history_entry_id.is_none();
+    let still_live = || {
+        target
+            .frame_id
+            .as_deref()
+            .is_some_and(|id| client.frame_is_current(id))
+    };
+    if connected && !still_live() {
+        return Err(stale_ref());
+    }
+    let obj = resolve_ref_node(client, target).await?;
+    if connected && !still_live() {
+        release_remote_object(client, obj.session_id.as_deref(), &obj.object_id).await;
+        return Err(stale_ref());
+    }
+    Ok(obj)
+}
+
+async fn resolve_ref_node(
+    client: &CdpClient,
+    target: &SnapshotRefTarget,
+) -> Result<ResolvedObject, PageError> {
     let (id, url, backend_id) = ref_identity(target).ok_or_else(stale_ref)?;
-    let session_id = if target.session_id.is_some() {
+    let session_id = if let Some(root) = target.session_root_frame_id.as_deref() {
+        // The flat session routes the command, but the nested document owns
+        // the reference. Never trust a previous connection's session name.
+        if target.session_id.is_none() || root == id {
+            return Err(stale_ref());
+        }
+        let child = client.child_target_for_ref(root).ok_or_else(stale_ref)?;
+        let (live, tree) = client
+            .refresh_child_frame_tree(&child)
+            .await
+            .ok_or_else(stale_ref)?;
+        if !frame_matches(&tree["frameTree"], id, url) {
+            return Err(stale_ref());
+        }
+        live.session_id
+    } else if target.session_id.is_some() {
         // A child session ID from a refs file can already name a different frame.
         client
             .child_session_for_ref(id, url)
@@ -1407,7 +1446,7 @@ async fn probe_history(
     client: &CdpClient,
     target: &SnapshotRefTarget,
 ) -> Result<Option<String>, PageError> {
-    let obj = resolve_ref_to_object(client, target).await?;
+    let obj = resolve_ref_node(client, target).await?;
     let sid = obj.session_id.as_deref();
     let entry = history_entry(client, sid, &obj.object_id).await;
     release_remote_object(client, sid, &obj.object_id).await;
@@ -1418,12 +1457,13 @@ impl SnapshotResult {
     /// Probe one node per frame, with one alternate if the first node vanished
     /// or produced no binding. Never retry a user action.
     pub(super) async fn bind_saved_refs(&mut self, client: &CdpClient) -> Result<(), PageError> {
-        let mut frames = BTreeMap::<String, Vec<&mut SnapshotRefTarget>>::new();
+        let mut frames = BTreeMap::<_, Vec<&mut SnapshotRefTarget>>::new();
         for target in self.refs.values_mut() {
             // Incomplete identities cannot be used for actions. They must not
             // prevent other, independently identified frames from being saved.
             if let Some((frame, _, _)) = ref_identity(target) {
-                frames.entry(frame.to_owned()).or_default().push(target);
+                let key = (target.session_root_frame_id.clone(), frame.to_owned());
+                frames.entry(key).or_default().push(target);
             }
         }
         for targets in frames.into_values() {
@@ -1448,6 +1488,11 @@ impl SnapshotResult {
                 return Err(stale_ref());
             }
             for target in targets {
+                // Without an entry ID the outer target cannot prove that a
+                // nested document kept its history across CLI connections.
+                if target.session_root_frame_id.is_some() && entry.is_none() {
+                    target.backend_dom_node_id = None;
+                }
                 target.history_entry_id.clone_from(&entry);
             }
         }
