@@ -1632,6 +1632,11 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 }));
             }
             if expr.contains("document.querySelector") {
+                if let Some((_, suffix)) = expr.split_once("#fill-")
+                    && let Some((case, _)) = suffix.split_once('"')
+                {
+                    return Ok(json!({ "result": { "objectId": case } }));
+                }
                 return Ok(json!({ "result": { "objectId": "obj-1002" } }));
             }
             Ok(json!({ "result": { "value": {} } }))
@@ -1648,19 +1653,49 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 .and_then(Value::as_str)
                 .unwrap_or_default();
 
+            // Model focus refusal, a later focus change, and invalid JavaScript replies.
+            let stage = call
+                .params
+                .pointer("/arguments/0/value")
+                .and_then(Value::as_str);
+            match (oid, stage) {
+                ("no-focus", Some("clear")) | ("lost-focus", Some("verify")) => {
+                    return Ok(json!({ "result": { "value": false } }));
+                }
+                ("exception", Some("clear")) | ("commit-error", Some("commit")) => {
+                    return Ok(json!({ "result": { "value": true }, "exceptionDetails": {} }));
+                }
+                ("missing", Some("verify")) => return Ok(json!({ "result": {} })),
+                ("non-boolean", Some("verify")) => {
+                    return Ok(json!({ "result": { "value": "true" } }));
+                }
+                (_, Some("clear" | "verify" | "commit")) => {
+                    return Ok(json!({ "result": { "value": true } }));
+                }
+                _ => {}
+            }
             // Fill metadata pre-check.
             if decl.contains("isContentEditable") {
                 if oid == "obj-1002" {
                     return Ok(json!({ "result": { "value": {
                         "tagName": "input", "type": "password", "autocomplete": "current-password",
                         "name": "password", "id": "secret-pw", "isContentEditable": false,
-                        "disabled": false, "readOnly": false
+                        "disabled": false, "readOnly": false, "hidden": false
                     }}}));
                 }
+                let (tag, ty) = match oid {
+                    "textarea" => ("textarea", None),
+                    "editable" => ("div", None),
+                    "hidden" | "checkbox" | "file" | "radio" | "number" | "date" | "search"
+                    | "email" | "tel" | "url" => ("input", Some(oid)),
+                    _ => ("input", Some("text")),
+                };
                 return Ok(json!({ "result": { "value": {
-                    "tagName": "input", "type": "text", "autocomplete": "name",
-                    "name": "display_name", "id": "display-name", "isContentEditable": false,
-                    "disabled": false, "readOnly": false
+                    "tagName": tag, "type": ty,
+                    "autocomplete": if oid == "otp" { "one-time-code" } else { "name" },
+                    "name": "display_name", "id": "display-name", "isContentEditable": oid == "editable",
+                    "hidden": oid == "invisible",
+                    "disabled": oid == "disabled", "readOnly": oid == "readonly"
                 }}}));
             }
             // Select option.
@@ -1855,6 +1890,63 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
     assert!(pw_err.to_string().contains("session_login"));
     // Verify `Input.insertText` was NOT invoked for the password input!
     assert_eq!(inserted_texts.lock().expect("lock").len(), 1);
+
+    // Invalid controls must stop at metadata. Focus failures must stop before insertion.
+    for (case, expected_calls) in [
+        ("hidden", 1),
+        ("invisible", 1),
+        ("disabled", 1),
+        ("readonly", 1),
+        ("checkbox", 1),
+        ("file", 1),
+        ("radio", 1),
+        ("number", 1),
+        ("date", 1),
+        ("no-focus", 2),
+        ("exception", 2),
+        ("lost-focus", 3),
+        ("missing", 3),
+        ("non-boolean", 3),
+    ] {
+        let result = engine
+            .fill_selector(&format!("#fill-{case}"), "blocked")
+            .await;
+        assert!(
+            matches!(result, Err(PageError::ActionFailed(_))),
+            "{case}: {result:?}"
+        );
+        let log = server.log.lock().expect("lock");
+        assert_eq!(log.released_objects.last().map(String::as_str), Some(case));
+        assert_eq!(
+            log.calls
+                .iter()
+                .filter(|call| call.method == "Runtime.callFunctionOn"
+                    && call.params["objectId"] == case)
+                .count(),
+            expected_calls,
+            "{case}"
+        );
+    }
+    assert!(matches!(
+        engine.fill_selector("#fill-commit-error", "").await,
+        Err(PageError::ActionFailed(_))
+    ));
+    assert!(matches!(
+        engine.fill_selector("#fill-otp", "blocked").await,
+        Err(PageError::PasswordFillRefused)
+    ));
+    let cleared = engine.fill_ref("e1", "").await.expect("clear text input");
+    assert_eq!(cleared.char_count, 0);
+    assert_eq!(inserted_texts.lock().expect("lock").len(), 1);
+    let controls = ["search", "email", "tel", "url", "textarea", "editable"];
+    for case in controls {
+        let filled = engine
+            .fill_selector(&format!("#fill-{case}"), case)
+            .await
+            .expect("fillable");
+        assert_eq!(filled.char_count, case.len());
+    }
+    assert_eq!(inserted_texts.lock().expect("lock")[1..], controls);
 
     // 6. Inspect: normal input scrubs tokens; password input STRICTLY omits `.value`!
     let normal_insp = engine.inspect_ref("e1").await.expect("inspect e1");
@@ -2109,10 +2201,164 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
     assert!(matches!(pw_sel_err, PageError::PasswordFillRefused));
     assert!(server.log.lock().expect("lock").released_objects.len() > rel_before_pw_sel);
 
+    // The labeled screenshot also populated the ref cache. Even a reload at
+    // the same URL invalidates actions, while the text remains useful for diff.
+    assert!(engine.resolve_ref("e3").is_ok());
+    engine
+        .navigate(
+            "https://app.example.org/dashboard",
+            WaitForPageLoadOptions {
+                network_idle_ms: 10,
+                timeout_ms: 2_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reload");
+    let calls = server.log.lock().expect("lock").calls.len();
+    assert!(matches!(
+        engine.click_ref("e3").await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    assert_eq!(server.log.lock().expect("lock").calls.len(), calls);
+    let refreshed = engine
+        .snapshot_diff(SnapshotOptions::default())
+        .await
+        .expect("refresh");
+    assert!(refreshed.diff.is_some());
+    assert!(engine.resolve_ref("e3").is_ok());
+    // A page can navigate independently of a page_navigate command.
+    server
+        .event_tx
+        .send(json!({
+            "sessionId": "S-MAIN", "method":"Page.frameNavigated",
+            "params":{"frame":{"id":"F-MAIN","url":"https://app.example.org/next"}}
+        }))
+        .expect("navigation event");
+    engine
+        .client()
+        .send("Page.getFrameTree", json!({}))
+        .await
+        .expect("event barrier");
+    assert!(matches!(
+        engine.resolve_ref("e3"),
+        Err(PageError::TargetNotFound(_))
+    ));
+
     engine
         .close(false, Some("test_complete"))
         .await
         .expect("close");
+}
+
+#[tokio::test]
+async fn serialized_child_ref_requires_unique_live_frame_and_backend_node() {
+    use oxi_browser_use::page::{SnapshotRefTarget, click_ref};
+    let handler: MockHandler = Arc::new(|call, _, events| {
+        match call.method.as_str() {
+            "Target.setAutoAttach" if call.session_id.is_none() => {
+                events.send(json!({"method":"Target.attachedToTarget","params":{
+                    "sessionId":"main", "targetInfo":{"targetId":"page","type":"page","url":"https://app.example/"}
+                }})).expect("attach page");
+            }
+            "Target.setAutoAttach" => {
+                for (sid, id) in [("new", "frame"), ("old", "other")] {
+                    events.send(json!({"sessionId":"main","method":"Target.attachedToTarget","params":{
+                        "sessionId":sid, "targetInfo":{"targetId":id,"type":"iframe","url":"https://widget.example/"}
+                    }})).expect("attach child");
+                }
+            }
+            "DOM.resolveNode" if call.params["backendNodeId"] == 42 => {
+                return Ok(json!({"object":{"objectId":"button"}}));
+            }
+            "Runtime.callFunctionOn" => return Ok(json!({"result":{"value":{"x":5,"y":6}}})),
+            "Runtime.evaluate" => return Ok(json!({"result":{"objectId":"lookalike"}})),
+            _ => {}
+        }
+        Ok(json!({}))
+    });
+    let server = MockCdpServer::start(SAMPLE_TOKEN, handler);
+    let engine = PageEngine::connect_unix(
+        &server.socket_path,
+        SAMPLE_TOKEN,
+        CdpClientConfig::default(),
+    )
+    .await
+    .expect("connect");
+    let client = engine.client();
+    // The old connection's session ID now belongs to another frame at the same URL.
+    let target: SnapshotRefTarget = serde_json::from_value(json!({
+        "ref_id":"e1","role":"button","name":"Save","session_id":"old",
+        "frame_id":"frame","frame_url":"https://widget.example/","backend_dom_node_id":42,
+        "css_selector":"button","is_unique_id":false,"is_unique_test_id":false,
+        "in_shadow_dom":false,"nth_index":0
+    }))
+    .expect("serialized ref");
+    click_ref(client, &target).await.expect("rebind");
+    {
+        let log = server.log.lock().expect("lock");
+        let clicks: Vec<_> = log
+            .calls
+            .iter()
+            .filter(|c| c.method == "Input.dispatchMouseEvent")
+            .collect();
+        assert_eq!(clicks.len(), 3);
+        assert!(
+            clicks
+                .iter()
+                .all(|c| c.session_id.as_deref() == Some("new"))
+        );
+    }
+    for invalid in [
+        SnapshotRefTarget {
+            frame_id: None,
+            ..target.clone()
+        },
+        SnapshotRefTarget {
+            frame_url: Some("https://widget.example/other".into()),
+            ..target.clone()
+        },
+        SnapshotRefTarget {
+            backend_dom_node_id: Some(43),
+            ..target.clone()
+        },
+        SnapshotRefTarget {
+            backend_dom_node_id: None,
+            ..target.clone()
+        },
+    ] {
+        assert!(matches!(
+            click_ref(client, &invalid).await,
+            Err(PageError::TargetNotFound(_))
+        ));
+    }
+    server
+        .event_tx
+        .send(
+            json!({"sessionId":"main","method":"Target.detachedFromTarget",
+        "params":{"sessionId":"new"}}),
+        )
+        .expect("detach");
+    client
+        .send("Page.getFrameTree", json!({}))
+        .await
+        .expect("event barrier");
+    assert!(matches!(
+        click_ref(client, &target).await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    assert_eq!(
+        server
+            .log
+            .lock()
+            .expect("lock")
+            .calls
+            .iter()
+            .filter(|c| c.method == "Input.dispatchMouseEvent")
+            .count(),
+        3
+    );
+    engine.close(false, Some("done")).await.expect("close");
 }
 
 #[tokio::test]

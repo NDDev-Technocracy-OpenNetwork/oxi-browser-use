@@ -131,7 +131,13 @@ pub enum PageError {
 #[derive(Debug)]
 pub struct PageEngine {
     client: CdpClient,
-    last_snapshot: Mutex<Option<SnapshotResult>>,
+    last_snapshot: Mutex<Option<CachedSnapshot>>,
+}
+
+#[derive(Debug)]
+struct CachedSnapshot {
+    epoch: u64,
+    snapshot: SnapshotResult,
 }
 
 impl PageEngine {
@@ -165,38 +171,63 @@ impl PageEngine {
         &self.client
     }
 
-    fn lock_snapshot(&self) -> MutexGuard<'_, Option<SnapshotResult>> {
+    fn lock_snapshot(&self) -> MutexGuard<'_, Option<CachedSnapshot>> {
         self.last_snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Return a clone of the most recently captured [`SnapshotResult`], if any.
+    /// Return the last snapshot only if its document is still current.
     #[must_use]
     pub fn last_snapshot(&self) -> Option<SnapshotResult> {
-        self.lock_snapshot().clone()
+        self.lock_snapshot()
+            .as_ref()
+            .filter(|entry| entry.epoch == self.client.navigation_epoch())
+            .map(|entry| entry.snapshot.clone())
     }
 
     /// Resolve a ref token (`"e3"`, `"@e3"`, `"[ref=e3]"`) against the cached snapshot.
     pub fn resolve_ref(&self, raw_ref: &str) -> Result<SnapshotRefTarget, PageError> {
         let key = normalize_snapshot_ref(raw_ref)?;
         let guard = self.lock_snapshot();
-        let snapshot = guard.as_ref().ok_or_else(|| {
+        let entry = guard.as_ref().ok_or_else(|| {
             PageError::TargetNotFound(format!(
                 "snapshot ref {key:?} not found (capture a snapshot first)"
             ))
         })?;
-        snapshot.refs.get(&key).cloned().ok_or_else(|| {
+        if entry.epoch != self.client.navigation_epoch() {
+            return Err(PageError::TargetNotFound(
+                "stale snapshot after navigation (capture a fresh snapshot)".to_owned(),
+            ));
+        }
+        entry.snapshot.refs.get(&key).cloned().ok_or_else(|| {
             PageError::TargetNotFound(format!(
                 "snapshot ref {key:?} not found in latest snapshot (capture a fresh snapshot)"
             ))
         })
     }
 
+    // Keep the previous text for smart diffs, but never label an in-flight
+    // capture with the epoch of a different document.
+    fn cache_snapshot(&self, epoch: u64, snapshot: &SnapshotResult) -> Result<(), PageError> {
+        let mut cache = self.lock_snapshot();
+        if epoch != self.client.navigation_epoch() {
+            return Err(PageError::TargetNotFound(
+                "document changed during capture (capture a fresh snapshot)".to_owned(),
+            ));
+        }
+        *cache = Some(CachedSnapshot {
+            epoch,
+            snapshot: snapshot.clone(),
+        });
+        Ok(())
+    }
+
     /// Capture an accessibility snapshot and cache it for subsequent ref actions and smart diffs.
     pub async fn snapshot(&self, options: SnapshotOptions) -> Result<SnapshotResult, PageError> {
+        let epoch = self.client.navigation_epoch();
         let result = capture_accessibility_snapshot(&self.client, &options).await?;
-        *self.lock_snapshot() = Some(result.clone());
+        self.cache_snapshot(epoch, &result)?;
         Ok(result)
     }
 
@@ -210,7 +241,7 @@ impl PageEngine {
             options.previous_snapshot = self
                 .lock_snapshot()
                 .as_ref()
-                .map(|prev| prev.full_text.clone());
+                .map(|prev| prev.snapshot.full_text.clone());
         }
         self.snapshot(options).await
     }
@@ -325,9 +356,10 @@ impl PageEngine {
         &self,
         options: ScreenshotOptions,
     ) -> Result<ScreenshotResult, PageError> {
+        let epoch = self.client.navigation_epoch();
         let res = capture_screenshot(&self.client, &options).await?;
         if let Some(snap) = &res.snapshot {
-            *self.lock_snapshot() = Some(snap.clone());
+            self.cache_snapshot(epoch, snap)?;
         }
         Ok(res)
     }

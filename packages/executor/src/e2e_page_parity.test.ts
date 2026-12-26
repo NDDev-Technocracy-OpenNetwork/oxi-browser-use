@@ -181,6 +181,8 @@ export const orderId = 42;</code></pre>
       <label for="secret-pass">Account Password</label>
       <input id="secret-pass" aria-label="Account Password" type="password" value="${SYNTHETIC_PASSWORD_INITIAL}">
       <button id="apply-btn" type="button">Apply Order</button>
+      <input id="hidden-note" type="hidden">
+      <input id="redirect-focus" aria-label="Redirect focus" type="text">
     </form>
     <div id="form-status" role="status">idle</div>
     <div id="key-status" role="status">no-key</div>
@@ -190,6 +192,7 @@ export const orderId = 42;</code></pre>
   </footer>
   <script>
     const nameEl = document.getElementById("customer-name");
+    document.getElementById("redirect-focus").addEventListener("focus", () => nameEl.focus());
     const expEl = document.getElementById("expedite");
     const regEl = document.getElementById("region");
     const statusEl = document.getElementById("form-status");
@@ -891,14 +894,15 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(rustApplyRef).toBeDefined();
 
         // Execute identical interactive sequence on Rust CLI (using --stdin for fill!).
+        const customerName = "Айдар Алматы";
         const rustFill = await runRustPageCli(
           stack,
           rustSession,
           ["fill", "--ref-id", rustNameRef ?? "", "--refs-file", refsPath, "--stdin"],
-          "Айдар Алматы",
+          customerName,
         );
         expect(rustFill.exitCode).toBe(0);
-        expect(rustFill.stdout).not.toContain("Айдар Алматы");
+        expect(rustFill.stdout).not.toContain(customerName);
         telemetry.coldCliMs.fill = roundMs(rustFill.wallMs);
         trackRustRss(rustFill.maxRssKiB);
 
@@ -975,6 +979,23 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(rustKeyStatus.json?.text_preview).toBe("enter:1");
         expect(tsKeyStatus.textPreview).toBe("enter:1");
 
+        for (const selector of ["#hidden-note", "#expedite", "#redirect-focus"]) {
+          const refused = await runRustPageCli(
+            stack,
+            rustSession,
+            ["fill", "--selector", selector, "--stdin"],
+            "unused",
+          );
+          expect(refused.exitCode).not.toBe(0);
+        }
+        const unchanged = await runRustPageCli(stack, rustSession, [
+          "inspect",
+          "--selector",
+          "#customer-name",
+        ]);
+        const customer = unchanged.json?.input_state;
+        expect(isObject(customer) && customer.value).toBe(customerName);
+
         // Blind-credential refusal: pure-Rust `page fill` MUST refuse password inputs cleanly
         // without typing or echoing the attempted secret (both by selector and by ref).
         const pwBySelector = await runRustPageCli(
@@ -1015,6 +1036,34 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(rustPwInputState.is_form_control).toBe(true);
         expect(rustPwInputState.type).toBe("password");
         expect(rustPwInputState.value).toBeUndefined();
+
+        // A second CLI process must resolve the same iframe on its own connection.
+        const frameNav = await runRustPageCli(stack, rustSession, [
+          "navigate",
+          `${fixtures.origin}/shadow-iframe`,
+        ]);
+        expect(frameNav.exitCode).toBe(0);
+        const frameRefs = join(stack.root, "widget-refs.json");
+        const widgetSnapshot = await runRustPageCli(stack, rustSession, [
+          "snapshot",
+          "--refs-out",
+          frameRefs,
+        ]);
+        expect(widgetSnapshot.exitCode).toBe(0);
+        const targets = isObject(widgetSnapshot.json?.refs) ? widgetSnapshot.json.refs : {};
+        const widget = findRefByName(targets, "button", "Remote Widget Action");
+        expect(widget).toBeDefined();
+        const saved = targets[widget ?? ""];
+        expect(isObject(saved) && typeof saved.session_id === "string").toBe(true);
+        const widgetInspection = await runRustPageCli(stack, rustSession, [
+          "inspect",
+          "--ref-id",
+          widget ?? "",
+          "--refs-file",
+          frameRefs,
+        ]);
+        expect(widgetInspection.exitCode).toBe(0);
+        expect(widgetInspection.json?.id).toBe("widget-btn");
 
         telemetry.matrix.complex_markdown_html_form_password = "pass";
       } finally {
@@ -1242,6 +1291,18 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(tsLogsSerialized).toContain("ok=1");
         expect(mcpLogsSerialized).toContain("[REDACTED]");
         expect(tsLogsSerialized).toContain("[REDACTED]");
+
+        const reload = await mcp.callTool("page_navigate", {
+          session_id: mcpSessionId,
+          url: shadowUrl,
+        });
+        expect(reload.isError).toBe(false);
+        const stale = await mcp.callTool("page_inspect", {
+          session_id: mcpSessionId,
+          ref_id: shadowBtnRef ?? "",
+        });
+        expect(stale.isError).toBe(true);
+        expect(JSON.stringify(stale.structured)).toContain("fresh snapshot");
 
         // Close MCP session cleanly and confirm zero leaked sessions.
         const closed = await mcp.callTool("session_close", {

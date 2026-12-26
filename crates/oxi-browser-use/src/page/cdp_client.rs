@@ -464,7 +464,45 @@ impl CdpClient {
 
     /// Set the active default page `sessionId`.
     pub fn set_default_session_id(&self, session_id: String) {
-        self.lock_state().default_session_id = Some(session_id);
+        let mut state = self.lock_state();
+        if state.default_session_id.as_ref() != Some(&session_id) {
+            state.nav_epoch = state.nav_epoch.saturating_add(1);
+            state.default_session_id = Some(session_id);
+        }
+    }
+
+    pub(crate) fn navigation_epoch(&self) -> u64 {
+        self.lock_state().nav_epoch
+    }
+
+    // Flat session IDs belong to one connection. A persisted child ref can
+    // only be rebound to the same unique target under our active page.
+    pub(crate) fn child_session_for_ref(&self, frame_id: &str, url: &str) -> Option<String> {
+        if frame_id.is_empty() || url.is_empty() {
+            return None;
+        }
+        let state = self.lock_state();
+        let main = state.default_session_id.as_deref()?;
+        let mut matches = state
+            .attached_targets
+            .values()
+            .filter(|target| target.target_type == "iframe" && target.target_id == frame_id);
+        let child = matches.next()?;
+        if matches.next().is_some() || child.url != url {
+            return None;
+        }
+        let mut parent = child.parent_session_id.as_deref()?;
+        for _ in 0..state.attached_targets.len() {
+            if parent == main {
+                return Some(child.session_id.clone());
+            }
+            parent = state
+                .attached_targets
+                .get(parent)?
+                .parent_session_id
+                .as_deref()?;
+        }
+        None
     }
 
     /// Return all currently attached target sessions tracked by this client.
@@ -535,6 +573,9 @@ impl CdpClient {
     /// Reset load flags ahead of an explicit navigation so `wait_for_load` observes the new load.
     pub(crate) fn prepare_for_navigation(&self) -> u64 {
         let mut guard = self.lock_state();
+        // Invalidate refs even if the command times out before the frame event.
+        // The load waiter still requires a subsequent event beyond this baseline.
+        guard.nav_epoch = guard.nav_epoch.saturating_add(1);
         guard.dom_content_loaded = false;
         guard.load_event_fired = false;
         guard.nav_epoch
@@ -1048,6 +1089,7 @@ fn handle_cdp_event(
             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
                 state.attached_targets.remove(sid);
                 if state.default_session_id.as_deref() == Some(sid) {
+                    state.nav_epoch = state.nav_epoch.saturating_add(1);
                     state.default_session_id = None;
                 }
             }
