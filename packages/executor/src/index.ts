@@ -153,6 +153,7 @@ export {
 import type { Readable, Writable } from "node:stream";
 import { createDaemonSessionBridge, type DaemonControlTarget } from "./devtools.ts";
 import {
+  cleanupConfirmed,
   type ExecutionRequestMessage,
   type ExecutionResponse,
   ExecutorEngine,
@@ -164,6 +165,7 @@ import {
   connectSessionOverUnixSocket,
   type ExecutorSession,
   type ExecutorSessionCloseOptions,
+  hasUnconfirmedCleanup,
   type SessionBridge,
   type UnixCdpConnectOptions,
   type UrlCdpConnectOptions,
@@ -509,7 +511,16 @@ export async function runCliMain(options: CliMainOptions = {}): Promise<number> 
               ? { abnormal: false, reason: "session_kept" }
               : { abnormal: true, reason: "executor_exit" };
       try {
-        await session.close(closeOptions);
+        if (hasUnconfirmedCleanup(session)) {
+          // A scoped close has already started. Avoid an unbounded EOF wait
+          // and never fall back to closing a shared browser.
+          if (!session.isClosed() || !(await cleanupConfirmed(session.close().then(() => true)))) {
+            closeFailure = new Error("cleanup_unconfirmed: session close not confirmed");
+            hasCloseFailure = true;
+          }
+        } else {
+          await session.close(closeOptions);
+        }
       } catch (closeError) {
         if (!loopThrew && receivedSignal === null) {
           closeFailure = closeError;

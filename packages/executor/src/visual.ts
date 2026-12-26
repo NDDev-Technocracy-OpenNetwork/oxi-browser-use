@@ -2,7 +2,11 @@
 
 import {
   closeSync,
+  fchmodSync,
   constants as fsConstants,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
@@ -595,15 +599,40 @@ async function withInspectorStyleSheet<T>(
 }
 
 /**
- * Persist artifact bytes to `filePath` with `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW`
- * (mode `0o600`) when `fs.constants.O_NOFOLLOW` is supported on the platform, closing
- * leaf-symlink TOCTOU windows.
+ * Create exclusively or overwrite the same single-link regular file. On POSIX,
+ * verify ownership and make the descriptor private before replacing any bytes.
  */
 export function writeFileNoFollow(filePath: string, buffer: Uint8Array): void {
-  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow;
+  const existing = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (existing !== undefined && !existing.isFile()) {
+    throw new Error("artifact target must be a regular file");
+  }
+  // Avoid blocking if a FIFO is substituted between lstat and open.
+  const flags =
+    fsConstants.O_WRONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0) |
+    (existing === undefined ? fsConstants.O_CREAT | fsConstants.O_EXCL : 0);
   const fd = openSync(filePath, flags, 0o600);
   try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      (existing !== undefined && (opened.dev !== existing.dev || opened.ino !== existing.ino))
+    ) {
+      throw new Error("artifact target must be the same single-link regular file");
+    }
+    if (process.platform !== "win32") {
+      if (process.geteuid === undefined || opened.uid !== BigInt(process.geteuid())) {
+        throw new Error("artifact target must be owned by the executor");
+      }
+      fchmodSync(fd, 0o600);
+      if ((fstatSync(fd).mode & 0o7777) !== 0o600) {
+        throw new Error("artifact target permissions must be private");
+      }
+    }
+    ftruncateSync(fd, 0);
     let offset = 0;
     while (offset < buffer.length) {
       const written = writeSync(fd, buffer, offset, buffer.length - offset);
@@ -666,8 +695,20 @@ function writeArtifactIfRequested(
     options.outputPath,
   );
   const contained = resolveContainedArtifactPath(options.artifactsDir, normalizedOutputPath);
+  // The containment resolver follows even in-root leaf links. Reject them
+  // before creating directories or handing a resolved referent to the writer.
+  const requested = resolve(realpathSync(options.artifactsDir), normalizedOutputPath);
+  if (
+    requested !== contained ||
+    lstatSync(requested, { throwIfNoEntry: false })?.isSymbolicLink()
+  ) {
+    throw new Error("artifact output must not use symlinks");
+  }
   mkdirSync(dirname(contained), { recursive: true });
   const verified = resolveContainedArtifactPath(options.artifactsDir, normalizedOutputPath);
+  if (verified !== contained) {
+    throw new Error("artifact path changed during resolution");
+  }
   writeFileNoFollow(verified, buffer);
   return verified;
 }

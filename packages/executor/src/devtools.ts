@@ -43,6 +43,27 @@ export async function getCDPSession(
   return created;
 }
 
+// Setup may still be awaiting CDP when the execution is cancelled.
+async function enableHelperDomains(
+  cdp: CDPSession,
+  domains: readonly ("DOM.enable" | "CSS.enable" | "Runtime.enable" | "Debugger.enable")[],
+  removeListeners: () => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.addEventListener("abort", removeListeners, { once: true });
+  try {
+    for (const method of domains) {
+      signal?.throwIfAborted();
+      await cdp.send(method);
+    }
+  } catch (error) {
+    removeListeners();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", removeListeners);
+  }
+}
+
 export interface ParsedScriptInfo {
   readonly scriptId: string;
   readonly url: string;
@@ -107,6 +128,17 @@ export async function createDebugger(
   page: Page,
   options: { readonly cdpSessions?: WeakMap<Page, CDPSession> } = {},
 ): Promise<PageDebugger> {
+  return createExecutionDebugger(page, options);
+}
+
+export async function createExecutionDebugger(
+  page: Page,
+  options: {
+    readonly cdpSessions?: WeakMap<Page, CDPSession>;
+    readonly onDisposeFailure?: () => void;
+    readonly signal?: AbortSignal;
+  },
+): Promise<PageDebugger> {
   const cdp = await getCDPSession(page, options.cdpSessions);
   const scripts = new Map<string, ParsedScriptInfo>();
   const breakpoints = new Map<string, StoredBreakpoint>();
@@ -161,8 +193,17 @@ export async function createDebugger(
   cdp.on("Debugger.paused", onPaused);
   cdp.on("Debugger.resumed", onResumed);
 
-  await cdp.send("Runtime.enable");
-  await cdp.send("Debugger.enable");
+  const removeListeners = (): void => {
+    cdp.off("Debugger.scriptParsed", onScriptParsed);
+    cdp.off("Debugger.paused", onPaused);
+    cdp.off("Debugger.resumed", onResumed);
+  };
+  await enableHelperDomains(
+    cdp,
+    ["Runtime.enable", "Debugger.enable"],
+    removeListeners,
+    options.signal,
+  );
 
   const applyBreakpoint = async (
     urlOrRegex: string | RegExp,
@@ -279,10 +320,8 @@ export async function createDebugger(
     },
 
     async dispose(): Promise<void> {
-      cdp.off("Debugger.scriptParsed", onScriptParsed);
-      cdp.off("Debugger.paused", onPaused);
-      cdp.off("Debugger.resumed", onResumed);
-      await cdp.send("Debugger.disable").catch(() => {});
+      removeListeners();
+      await cdp.send("Debugger.disable").catch(() => options.onDisposeFailure?.());
     },
   };
 }
@@ -335,6 +374,13 @@ export async function createEditor(
   page: Page,
   options: { readonly cdpSessions?: WeakMap<Page, CDPSession> } = {},
 ): Promise<PageEditor> {
+  return createExecutionEditor(page, options);
+}
+
+export async function createExecutionEditor(
+  page: Page,
+  options: { readonly cdpSessions?: WeakMap<Page, CDPSession>; readonly signal?: AbortSignal },
+): Promise<PageEditor> {
   const cdp = await getCDPSession(page, options.cdpSessions);
   const scripts = new Map<string, ParsedScriptInfo>();
   const styleSheets = new Map<string, StyleSheetInfo>();
@@ -379,9 +425,16 @@ export async function createEditor(
   cdp.on("Debugger.scriptParsed", onScriptParsed);
   cdp.on("CSS.styleSheetAdded", onStyleSheetAdded);
 
-  await cdp.send("DOM.enable");
-  await cdp.send("CSS.enable");
-  await cdp.send("Debugger.enable");
+  const removeListeners = (): void => {
+    cdp.off("Debugger.scriptParsed", onScriptParsed);
+    cdp.off("CSS.styleSheetAdded", onStyleSheetAdded);
+  };
+  await enableHelperDomains(
+    cdp,
+    ["DOM.enable", "CSS.enable", "Debugger.enable"],
+    removeListeners,
+    options.signal,
+  );
 
   const resolveScript = (scriptIdOrUrl: string): ParsedScriptInfo => {
     const byId = scripts.get(scriptIdOrUrl);
@@ -491,8 +544,7 @@ export async function createEditor(
     },
 
     async dispose(): Promise<void> {
-      cdp.off("Debugger.scriptParsed", onScriptParsed);
-      cdp.off("CSS.styleSheetAdded", onStyleSheetAdded);
+      removeListeners();
     },
   };
 }
