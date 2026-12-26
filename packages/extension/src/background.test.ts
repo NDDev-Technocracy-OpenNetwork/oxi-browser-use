@@ -1053,6 +1053,60 @@ describe("owner controls", () => {
     expect(answered).toEqual([false]);
   });
 
+  test("stalled handoff card removal cannot block verified cleanup or the next close", async () => {
+    const { chrome } = await start();
+    const first = await openSession(chrome, "s1");
+    const second = await openSession(chrome, "s2");
+    await host(chrome, {
+      type: "handoff_request",
+      session_id: "s1",
+      tab_id: first.tabId,
+      message: "Sign in",
+    });
+
+    let release!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const execute = chrome.api.scripting.executeScript;
+    chrome.api.scripting.executeScript = async (injection) => {
+      await execute(injection);
+      await stalled;
+    };
+    // Chrome accepts remove but still lists the first tab on read-back.
+    chrome.stuckTabs.add(first.tabId);
+    try {
+      await host(chrome, { type: "session_close", ...first.proof, reason: "normal" });
+      expect(chrome.scripts.at(-1)?.name).toBe("removeHandoffCard");
+      await host(chrome, { type: "session_close", ...second.proof, reason: "normal" });
+      await settle(1_500);
+
+      const reports = chrome.port.ofType("cleanup_report");
+      expect(reports).toHaveLength(2);
+      expect(reports[0]).toMatchObject({
+        ...first.proof,
+        closed_tabs: [],
+        surviving_tabs: [first.tabId],
+      });
+      expect(reports[1]).toMatchObject({
+        ...second.proof,
+        closed_tabs: [second.tabId],
+        surviving_tabs: [],
+      });
+      expect(chrome.log).toContain(`remove:${first.tabId}`);
+      expect(chrome.liveTabIds()).toEqual([first.tabId]);
+      expect(chrome.session.data.ownedGroups).toMatchObject([
+        { sessionId: "s1", reclaimDigest: first.proof.reclaim_digest, closing: true },
+      ]);
+      expect(chrome.port.ofType("handoff_state")).toEqual([]);
+      await host(chrome, { type: "reclaim_verify", ...first.proof });
+      expect(chrome.port.ofType("cleanup_report").at(-1)?.surviving_tabs).toEqual([first.tabId]);
+    } finally {
+      release();
+      chrome.stuckTabs.clear();
+    }
+  });
+
   test("a handoff finishes when the owner presses Done in the right tab", async () => {
     const { chrome } = await start();
     const { tabId } = await openSession(chrome);
