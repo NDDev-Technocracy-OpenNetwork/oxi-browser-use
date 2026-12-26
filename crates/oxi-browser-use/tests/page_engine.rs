@@ -2306,6 +2306,67 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
 }
 
 #[tokio::test]
+async fn serialized_refs_require_current_frame_before_node_lookup() {
+    use oxi_browser_use::page::{SnapshotRefTarget, inspect_ref};
+    let handler: MockHandler = Arc::new(|call, _, events| {
+        match call.method.as_str() {
+            "Target.setAutoAttach" if call.session_id.is_none() => {
+                events.send(json!({"method":"Target.attachedToTarget","params":{
+                    "sessionId":"main", "targetInfo":{"targetId":"page","type":"page","url":"https://app.example/old"}
+                }})).expect("attach");
+            }
+            "Page.getFrameTree" => {
+                return Ok(json!({"frameTree":{
+                    "frame":{"id":"page","url":"https://app.example/new"},
+                    "childFrames":[{"frame":{"id":"nested","url":"https://app.example/frame","urlFragment":"#next"}}]
+                }}));
+            }
+            "DOM.resolveNode" => return Ok(json!({"object":{"objectId":"surviving-node"}})),
+            _ => {}
+        }
+        Ok(json!({}))
+    });
+    let server = MockCdpServer::start(SAMPLE_TOKEN, handler);
+    let engine = PageEngine::connect_unix(
+        &server.socket_path,
+        SAMPLE_TOKEN,
+        CdpClientConfig::default(),
+    )
+    .await
+    .expect("connect");
+    for (frame, url) in [
+        ("page", "https://app.example/old"),
+        ("nested", "https://app.example/frame#old"),
+        ("missing", "https://app.example/new"),
+        ("nested", "https://app.example/new"),
+    ] {
+        let target: SnapshotRefTarget = serde_json::from_value(json!({
+            "ref_id":"e1","role":"button","name":"Save","frame_id":frame,"frame_url":url,
+            "backend_dom_node_id":42,"css_selector":"button","is_unique_id":false,
+            "is_unique_test_id":false,"in_shadow_dom":false,"nth_index":0
+        }))
+        .expect("saved ref");
+        assert!(matches!(
+            inspect_ref(engine.client(), &target).await,
+            Err(PageError::TargetNotFound(_))
+        ));
+    }
+    assert!(
+        !server
+            .log
+            .lock()
+            .expect("log")
+            .calls
+            .iter()
+            .any(|call| matches!(
+                call.method.as_str(),
+                "DOM.resolveNode" | "Runtime.callFunctionOn"
+            ))
+    );
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+#[tokio::test]
 async fn serialized_child_ref_requires_unique_live_frame_and_backend_node() {
     use oxi_browser_use::page::{SnapshotRefTarget, click_ref};
     let handler: MockHandler = Arc::new(|call, _, events| {

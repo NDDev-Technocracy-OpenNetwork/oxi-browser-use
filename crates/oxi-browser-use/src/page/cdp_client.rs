@@ -1724,7 +1724,9 @@ mod navigation_tests {
                         assert!(subscribed);
                         json!({"frameTree":{"frame":{"id":"widget","url":CHILD,"urlFragment":"#ready"}}})
                     }
-                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root","url":MAIN}}}),
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root","url":MAIN},
+                        "childFrames":[{"frame":{"id":"local","url":"https://app.example/frame"}}]
+                    }}),
                     "Accessibility.getFullAXTree" => json!({"nodes":[{
                         "nodeId":"1","role":{"value":"button"},"name":{"value":"Save"},"backendDOMNodeId":42
                     }]}),
@@ -1738,7 +1740,18 @@ mod navigation_tests {
             () = respond => return Err(PageError::Closed("test channel closed".into())),
         };
         assert!(subscribed);
-        assert_eq!(snapshot.refs["e2"].frame_url.as_deref(), Some(fresh));
+        assert_eq!(snapshot.refs["e2"].frame_id.as_deref(), Some("local"));
+        assert_eq!(snapshot.refs["e3"].frame_url.as_deref(), Some(fresh));
+        assert!(engine.resolve_ref("e2").is_ok());
+        handle_cdp_event(
+            &mut engine.client().lock_state(),
+            Some("main"),
+            "Page.navigatedWithinDocument",
+            &json!({"frameId":"local","url":"https://app.example/frame?next"}),
+        );
+        assert!(engine.resolve_ref("e1").is_ok());
+        assert!(engine.resolve_ref("e3").is_ok());
+        let local_expired = engine.resolve_ref("e2").is_err();
         assert_eq!(
             engine
                 .client()
@@ -1750,12 +1763,16 @@ mod navigation_tests {
             &mut engine.client().lock_state(),
             Some("child"),
             "Page.navigatedWithinDocument",
-            &json!({"frameId":"widget","url":"https://widget.example/changed"}),
+            &json!({"frameId":"widget","url":fresh}),
         );
         assert!(engine.resolve_ref("e1").is_ok());
+        assert_eq!(
+            (local_expired, engine.resolve_ref("e3").is_err()),
+            (true, true)
+        );
         // A stale child must fail before even trying DOM.resolveNode.
         tokio::select! {
-            result = engine.inspect_ref("e2") => assert!(matches!(result, Err(PageError::TargetNotFound(_)))),
+            result = engine.inspect_ref("e3") => assert!(matches!(result, Err(PageError::TargetNotFound(_)))),
             _ = rx.recv() => return Err(PageError::Protocol("unexpected child command".into())),
         }
         let route = "https://app.example/route";
