@@ -1016,6 +1016,34 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(rustPwInputState.type).toBe("password");
         expect(rustPwInputState.value).toBeUndefined();
 
+        // A second CLI process must resolve the same iframe on its own connection.
+        const frameNav = await runRustPageCli(stack, rustSession, [
+          "navigate",
+          `${fixtures.origin}/shadow-iframe`,
+        ]);
+        expect(frameNav.exitCode).toBe(0);
+        const frameRefs = join(stack.root, "widget-refs.json");
+        const widgetSnapshot = await runRustPageCli(stack, rustSession, [
+          "snapshot",
+          "--refs-out",
+          frameRefs,
+        ]);
+        expect(widgetSnapshot.exitCode).toBe(0);
+        const targets = isObject(widgetSnapshot.json?.refs) ? widgetSnapshot.json.refs : {};
+        const widget = findRefByName(targets, "button", "Remote Widget Action");
+        expect(widget).toBeDefined();
+        const saved = targets[widget ?? ""];
+        expect(isObject(saved) && typeof saved.session_id === "string").toBe(true);
+        const widgetInspection = await runRustPageCli(stack, rustSession, [
+          "inspect",
+          "--ref-id",
+          widget ?? "",
+          "--refs-file",
+          frameRefs,
+        ]);
+        expect(widgetInspection.exitCode).toBe(0);
+        expect(widgetInspection.json?.id).toBe("widget-btn");
+
         telemetry.matrix.complex_markdown_html_form_password = "pass";
       } finally {
         await tsExec.close({ abnormal: false, reason: "parity_done" });
@@ -1242,6 +1270,18 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(tsLogsSerialized).toContain("ok=1");
         expect(mcpLogsSerialized).toContain("[REDACTED]");
         expect(tsLogsSerialized).toContain("[REDACTED]");
+
+        const reload = await mcp.callTool("page_navigate", {
+          session_id: mcpSessionId,
+          url: shadowUrl,
+        });
+        expect(reload.isError).toBe(false);
+        const stale = await mcp.callTool("page_inspect", {
+          session_id: mcpSessionId,
+          ref_id: shadowBtnRef ?? "",
+        });
+        expect(stale.isError).toBe(true);
+        expect(JSON.stringify(stale.structured)).toContain("fresh snapshot");
 
         // Close MCP session cleanly and confirm zero leaked sessions.
         const closed = await mcp.callTool("session_close", {

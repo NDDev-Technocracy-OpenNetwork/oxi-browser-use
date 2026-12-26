@@ -2109,10 +2109,164 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
     assert!(matches!(pw_sel_err, PageError::PasswordFillRefused));
     assert!(server.log.lock().expect("lock").released_objects.len() > rel_before_pw_sel);
 
+    // The labeled screenshot also populated the ref cache. Even a reload at
+    // the same URL invalidates actions, while the text remains useful for diff.
+    assert!(engine.resolve_ref("e3").is_ok());
+    engine
+        .navigate(
+            "https://app.example.org/dashboard",
+            WaitForPageLoadOptions {
+                network_idle_ms: 10,
+                timeout_ms: 2_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reload");
+    let calls = server.log.lock().expect("lock").calls.len();
+    assert!(matches!(
+        engine.click_ref("e3").await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    assert_eq!(server.log.lock().expect("lock").calls.len(), calls);
+    let refreshed = engine
+        .snapshot_diff(SnapshotOptions::default())
+        .await
+        .expect("refresh");
+    assert!(refreshed.diff.is_some());
+    assert!(engine.resolve_ref("e3").is_ok());
+    // A page can navigate independently of a page_navigate command.
+    server
+        .event_tx
+        .send(json!({
+            "sessionId": "S-MAIN", "method":"Page.frameNavigated",
+            "params":{"frame":{"id":"F-MAIN","url":"https://app.example.org/next"}}
+        }))
+        .expect("navigation event");
+    engine
+        .client()
+        .send("Page.getFrameTree", json!({}))
+        .await
+        .expect("event barrier");
+    assert!(matches!(
+        engine.resolve_ref("e3"),
+        Err(PageError::TargetNotFound(_))
+    ));
+
     engine
         .close(false, Some("test_complete"))
         .await
         .expect("close");
+}
+
+#[tokio::test]
+async fn serialized_child_ref_requires_unique_live_frame_and_backend_node() {
+    use oxi_browser_use::page::{SnapshotRefTarget, click_ref};
+    let handler: MockHandler = Arc::new(|call, _, events| {
+        match call.method.as_str() {
+            "Target.setAutoAttach" if call.session_id.is_none() => {
+                events.send(json!({"method":"Target.attachedToTarget","params":{
+                    "sessionId":"main", "targetInfo":{"targetId":"page","type":"page","url":"https://app.example/"}
+                }})).expect("attach page");
+            }
+            "Target.setAutoAttach" => {
+                for (sid, id) in [("new", "frame"), ("old", "other")] {
+                    events.send(json!({"sessionId":"main","method":"Target.attachedToTarget","params":{
+                        "sessionId":sid, "targetInfo":{"targetId":id,"type":"iframe","url":"https://widget.example/"}
+                    }})).expect("attach child");
+                }
+            }
+            "DOM.resolveNode" if call.params["backendNodeId"] == 42 => {
+                return Ok(json!({"object":{"objectId":"button"}}));
+            }
+            "Runtime.callFunctionOn" => return Ok(json!({"result":{"value":{"x":5,"y":6}}})),
+            "Runtime.evaluate" => return Ok(json!({"result":{"objectId":"lookalike"}})),
+            _ => {}
+        }
+        Ok(json!({}))
+    });
+    let server = MockCdpServer::start(SAMPLE_TOKEN, handler);
+    let engine = PageEngine::connect_unix(
+        &server.socket_path,
+        SAMPLE_TOKEN,
+        CdpClientConfig::default(),
+    )
+    .await
+    .expect("connect");
+    let client = engine.client();
+    // The old connection's session ID now belongs to another frame at the same URL.
+    let target: SnapshotRefTarget = serde_json::from_value(json!({
+        "ref_id":"e1","role":"button","name":"Save","session_id":"old",
+        "frame_id":"frame","frame_url":"https://widget.example/","backend_dom_node_id":42,
+        "css_selector":"button","is_unique_id":false,"is_unique_test_id":false,
+        "in_shadow_dom":false,"nth_index":0
+    }))
+    .expect("serialized ref");
+    click_ref(client, &target).await.expect("rebind");
+    {
+        let log = server.log.lock().expect("lock");
+        let clicks: Vec<_> = log
+            .calls
+            .iter()
+            .filter(|c| c.method == "Input.dispatchMouseEvent")
+            .collect();
+        assert_eq!(clicks.len(), 3);
+        assert!(
+            clicks
+                .iter()
+                .all(|c| c.session_id.as_deref() == Some("new"))
+        );
+    }
+    for invalid in [
+        SnapshotRefTarget {
+            frame_id: None,
+            ..target.clone()
+        },
+        SnapshotRefTarget {
+            frame_url: Some("https://widget.example/other".into()),
+            ..target.clone()
+        },
+        SnapshotRefTarget {
+            backend_dom_node_id: Some(43),
+            ..target.clone()
+        },
+        SnapshotRefTarget {
+            backend_dom_node_id: None,
+            ..target.clone()
+        },
+    ] {
+        assert!(matches!(
+            click_ref(client, &invalid).await,
+            Err(PageError::TargetNotFound(_))
+        ));
+    }
+    server
+        .event_tx
+        .send(
+            json!({"sessionId":"main","method":"Target.detachedFromTarget",
+        "params":{"sessionId":"new"}}),
+        )
+        .expect("detach");
+    client
+        .send("Page.getFrameTree", json!({}))
+        .await
+        .expect("event barrier");
+    assert!(matches!(
+        click_ref(client, &target).await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    assert_eq!(
+        server
+            .log
+            .lock()
+            .expect("lock")
+            .calls
+            .iter()
+            .filter(|c| c.method == "Input.dispatchMouseEvent")
+            .count(),
+        3
+    );
+    engine.close(false, Some("done")).await.expect("close");
 }
 
 #[tokio::test]

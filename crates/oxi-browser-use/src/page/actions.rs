@@ -1290,8 +1290,25 @@ async fn resolve_ref_to_object(
     client: &CdpClient,
     target: &SnapshotRefTarget,
 ) -> Result<ResolvedObject, PageError> {
-    let default_sid = client.default_session_id();
-    let session_id = target.session_id.clone().or(default_sid);
+    let stale =
+        || PageError::TargetNotFound("stale snapshot target (capture a fresh snapshot)".to_owned());
+    let session_id = if target.session_id.is_some() {
+        // A child session ID from a refs file can already name a different frame.
+        // Never guess from a URL or selector when the original node cannot be proven.
+        if target.backend_dom_node_id.is_none() {
+            return Err(stale());
+        }
+        Some(
+            client
+                .child_session_for_ref(
+                    target.frame_id.as_deref().ok_or_else(stale)?,
+                    target.frame_url.as_deref().ok_or_else(stale)?,
+                )
+                .ok_or_else(stale)?,
+        )
+    } else {
+        client.default_session_id()
+    };
 
     if let Some(backend_id) = target.backend_dom_node_id
         && let Ok(resolved) = client
@@ -1313,6 +1330,10 @@ async fn resolve_ref_to_object(
         });
     }
 
+    // Do not silently substitute a different node matching an old CSS path.
+    if target.backend_dom_node_id.is_some() {
+        return Err(stale());
+    }
     if let Some(selector) = &target.css_selector {
         return resolve_selector_to_object(client, session_id.as_deref(), selector).await;
     }
