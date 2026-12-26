@@ -1632,6 +1632,11 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 }));
             }
             if expr.contains("document.querySelector") {
+                if let Some((_, suffix)) = expr.split_once("#fill-")
+                    && let Some((case, _)) = suffix.split_once('"')
+                {
+                    return Ok(json!({ "result": { "objectId": case } }));
+                }
                 return Ok(json!({ "result": { "objectId": "obj-1002" } }));
             }
             Ok(json!({ "result": { "value": {} } }))
@@ -1648,19 +1653,49 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 .and_then(Value::as_str)
                 .unwrap_or_default();
 
+            // Model focus refusal, a later focus change, and invalid JavaScript replies.
+            let stage = call
+                .params
+                .pointer("/arguments/0/value")
+                .and_then(Value::as_str);
+            match (oid, stage) {
+                ("no-focus", Some("clear")) | ("lost-focus", Some("verify")) => {
+                    return Ok(json!({ "result": { "value": false } }));
+                }
+                ("exception", Some("clear")) | ("commit-error", Some("commit")) => {
+                    return Ok(json!({ "result": { "value": true }, "exceptionDetails": {} }));
+                }
+                ("missing", Some("verify")) => return Ok(json!({ "result": {} })),
+                ("non-boolean", Some("verify")) => {
+                    return Ok(json!({ "result": { "value": "true" } }));
+                }
+                (_, Some("clear" | "verify" | "commit")) => {
+                    return Ok(json!({ "result": { "value": true } }));
+                }
+                _ => {}
+            }
             // Fill metadata pre-check.
             if decl.contains("isContentEditable") {
                 if oid == "obj-1002" {
                     return Ok(json!({ "result": { "value": {
                         "tagName": "input", "type": "password", "autocomplete": "current-password",
                         "name": "password", "id": "secret-pw", "isContentEditable": false,
-                        "disabled": false, "readOnly": false
+                        "disabled": false, "readOnly": false, "hidden": false
                     }}}));
                 }
+                let (tag, ty) = match oid {
+                    "textarea" => ("textarea", None),
+                    "editable" => ("div", None),
+                    "hidden" | "checkbox" | "file" | "radio" | "number" | "date" | "search"
+                    | "email" | "tel" | "url" => ("input", Some(oid)),
+                    _ => ("input", Some("text")),
+                };
                 return Ok(json!({ "result": { "value": {
-                    "tagName": "input", "type": "text", "autocomplete": "name",
-                    "name": "display_name", "id": "display-name", "isContentEditable": false,
-                    "disabled": false, "readOnly": false
+                    "tagName": tag, "type": ty,
+                    "autocomplete": if oid == "otp" { "one-time-code" } else { "name" },
+                    "name": "display_name", "id": "display-name", "isContentEditable": oid == "editable",
+                    "hidden": oid == "invisible",
+                    "disabled": oid == "disabled", "readOnly": oid == "readonly"
                 }}}));
             }
             // Select option.
@@ -1855,6 +1890,63 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
     assert!(pw_err.to_string().contains("session_login"));
     // Verify `Input.insertText` was NOT invoked for the password input!
     assert_eq!(inserted_texts.lock().expect("lock").len(), 1);
+
+    // Invalid controls must stop at metadata. Focus failures must stop before insertion.
+    for (case, expected_calls) in [
+        ("hidden", 1),
+        ("invisible", 1),
+        ("disabled", 1),
+        ("readonly", 1),
+        ("checkbox", 1),
+        ("file", 1),
+        ("radio", 1),
+        ("number", 1),
+        ("date", 1),
+        ("no-focus", 2),
+        ("exception", 2),
+        ("lost-focus", 3),
+        ("missing", 3),
+        ("non-boolean", 3),
+    ] {
+        let result = engine
+            .fill_selector(&format!("#fill-{case}"), "blocked")
+            .await;
+        assert!(
+            matches!(result, Err(PageError::ActionFailed(_))),
+            "{case}: {result:?}"
+        );
+        let log = server.log.lock().expect("lock");
+        assert_eq!(log.released_objects.last().map(String::as_str), Some(case));
+        assert_eq!(
+            log.calls
+                .iter()
+                .filter(|call| call.method == "Runtime.callFunctionOn"
+                    && call.params["objectId"] == case)
+                .count(),
+            expected_calls,
+            "{case}"
+        );
+    }
+    assert!(matches!(
+        engine.fill_selector("#fill-commit-error", "").await,
+        Err(PageError::ActionFailed(_))
+    ));
+    assert!(matches!(
+        engine.fill_selector("#fill-otp", "blocked").await,
+        Err(PageError::PasswordFillRefused)
+    ));
+    let cleared = engine.fill_ref("e1", "").await.expect("clear text input");
+    assert_eq!(cleared.char_count, 0);
+    assert_eq!(inserted_texts.lock().expect("lock").len(), 1);
+    let controls = ["search", "email", "tel", "url", "textarea", "editable"];
+    for case in controls {
+        let filled = engine
+            .fill_selector(&format!("#fill-{case}"), case)
+            .await
+            .expect("fillable");
+        assert_eq!(filled.char_count, case.len());
+    }
+    assert_eq!(inserted_texts.lock().expect("lock")[1..], controls);
 
     // 6. Inspect: normal input scrubs tokens; password input STRICTLY omits `.value`!
     let normal_insp = engine.inspect_ref("e1").await.expect("inspect e1");

@@ -1547,6 +1547,93 @@ struct FillPrecheckMeta {
     disabled: bool,
     #[serde(default, alias = "readOnly")]
     read_only: bool,
+    hidden: bool,
+}
+
+// Reuse the same descriptor across calls so a focus or input handler cannot silently
+// turn the checked control into a different kind of field. Never read its contents.
+async fn fill_step(
+    client: &CdpClient,
+    resolved: &ResolvedObject,
+    stage: &str,
+    expected: &Value,
+) -> Result<Value, PageError> {
+    let function = r#"function(stage, expected) {
+  if (!(this instanceof Element) || !this.isConnected) return false;
+  if (stage === "commit") {
+    this.dispatchEvent(new Event("input", { bubbles: true }));
+    this.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  const describe = () => {
+    const tagName = this.tagName.toLowerCase();
+    return {
+      tagName,
+      type: this.getAttribute("type") || (tagName === "input" ? this.type : null),
+      autocomplete: this.getAttribute("autocomplete") || null,
+      name: this.getAttribute("name") || null,
+      id: this.id || null,
+      isContentEditable: Boolean(this.isContentEditable),
+      disabled: Boolean(this.disabled) || this.matches(":disabled"),
+      readOnly: Boolean(this.readOnly),
+      hidden: Boolean(this.hidden) || !this.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    };
+  };
+  if (stage === "precheck") return describe();
+
+  const ready = () => {
+    if (!this.isConnected || !document.hasFocus()) return false;
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    if (active !== this) return false;
+    const current = describe();
+    return Object.keys(current).every(key => current[key] === expected[key]);
+  };
+  if (stage === "verify") return ready();
+  if (stage !== "clear") return false;
+
+  this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  this.focus();
+  if (!ready()) return false;
+  if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+    this.value = "";
+    this.dispatchEvent(new Event("input", { bubbles: true }));
+  } else if (this.isContentEditable) {
+    const sel = window.getSelection();
+    if (!sel) return false;
+    this.textContent = "";
+    const range = document.createRange();
+    range.selectNodeContents(this);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } else {
+    return false;
+  }
+  return ready();
+}"#;
+    let reply = client
+        .send_on_session(
+            resolved.session_id.as_deref(),
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": resolved.object_id,
+                "functionDeclaration": function,
+                "arguments": [{ "value": stage }, { "value": expected }],
+                "returnByValue": true,
+            }),
+        )
+        .await?;
+    let result = &reply["result"]["value"];
+    let success = if stage == "precheck" {
+        result.is_object()
+    } else {
+        result.as_bool() == Some(true)
+    };
+    if reply.get("exceptionDetails").is_some() || !success {
+        return Err(PageError::ActionFailed(format!("fill {stage} failed")));
+    }
+    Ok(result.clone())
 }
 
 async fn fill_resolved_object(
@@ -1554,42 +1641,9 @@ async fn fill_resolved_object(
     resolved: &ResolvedObject,
     value: &str,
 ) -> Result<FillResult, PageError> {
-    let sid = resolved.session_id.as_deref();
-
-    // Step 1: Mandatory fail-closed secret-input metadata pre-check (NEVER reads `.value`).
-    let precheck_fn = r#"function() {
-  if (!(this instanceof Element)) return null;
-  const tagName = this.tagName.toLowerCase();
-  const typeAttr = this.getAttribute("type") || (tagName === "input" ? this.type : null);
-  return {
-    tagName,
-    type: typeAttr || null,
-    autocomplete: this.getAttribute("autocomplete") || null,
-    name: this.getAttribute("name") || null,
-    id: this.id || null,
-    isContentEditable: Boolean(this.isContentEditable),
-    disabled: Boolean(this.disabled),
-    readOnly: Boolean(this.readOnly)
-  };
-}"#;
-
-    let precheck_reply = client
-        .send_on_session(
-            sid,
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": resolved.object_id,
-                "functionDeclaration": precheck_fn,
-                "returnByValue": true,
-            }),
-        )
-        .await?;
-    let meta_val = precheck_reply
-        .pointer("/result/value")
-        .cloned()
-        .ok_or_else(|| PageError::ActionFailed("fill target is not a DOM element".to_owned()))?;
-    let meta: FillPrecheckMeta = serde_json::from_value(meta_val)
-        .map_err(|err| PageError::Protocol(format!("invalid fill pre-check metadata: {err}")))?;
+    let descriptor = fill_step(client, resolved, "precheck", &Value::Null).await?;
+    let meta: FillPrecheckMeta = serde_json::from_value(descriptor.clone())
+        .map_err(|_| PageError::Protocol("invalid fill pre-check metadata".to_owned()))?;
 
     if is_secret_input_descriptor(
         &meta.tag_name,
@@ -1600,77 +1654,41 @@ async fn fill_resolved_object(
     ) {
         return Err(PageError::PasswordFillRefused);
     }
-    if meta.disabled || meta.read_only {
+    if meta.disabled || meta.read_only || meta.hidden {
         return Err(PageError::ActionFailed(
-            "target input is disabled or read-only".to_owned(),
+            "target input is hidden, disabled or read-only".to_owned(),
         ));
     }
-    if !matches!(meta.tag_name.as_str(), "input" | "textarea") && !meta.is_content_editable {
-        return Err(PageError::ActionFailed(format!(
-            "target element <{}> is not a fillable text control",
-            meta.tag_name
-        )));
+    let fillable = match meta.tag_name.as_str() {
+        "input" => matches!(
+            meta.input_type
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("text" | "search" | "tel" | "url" | "email")
+        ),
+        "textarea" => true,
+        _ => meta.is_content_editable,
+    };
+    if !fillable {
+        return Err(PageError::ActionFailed(
+            "target element is not a fillable text control".to_owned(),
+        ));
     }
 
-    // Step 2: Focus and clear existing non-secret text cleanly without reading/returning values.
-    let focus_clear_fn = r#"function() {
-  if (typeof this.scrollIntoView === "function") {
-    this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-  }
-  if (typeof this.focus === "function") {
-    this.focus();
-  }
-  if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-    this.value = "";
-    this.dispatchEvent(new Event("input", { bubbles: true }));
-  } else if (this.isContentEditable) {
-    this.textContent = "";
-    const range = document.createRange();
-    range.selectNodeContents(this);
-    const sel = window.getSelection();
-    if (sel) {
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-  }
-  return true;
-}"#;
-    client
-        .send_on_session(
-            sid,
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": resolved.object_id,
-                "functionDeclaration": focus_clear_fn,
-                "returnByValue": true,
-            }),
-        )
-        .await?;
-
-    // Step 3: Insert full Unicode text via `Input.insertText` (never logged).
+    fill_step(client, resolved, "clear", &descriptor).await?;
     if !value.is_empty() {
+        // Run a fresh check after any queued focus changes from the clear event.
+        fill_step(client, resolved, "verify", &descriptor).await?;
         client
-            .send_on_session(sid, "Input.insertText", json!({ "text": value }))
+            .send_on_session(
+                resolved.session_id.as_deref(),
+                "Input.insertText",
+                json!({ "text": value }),
+            )
             .await?;
     }
-
-    // Step 4: Dispatch `input` and `change` events cleanly without echoing value.
-    let commit_fn = r#"function() {
-  this.dispatchEvent(new Event("input", { bubbles: true }));
-  this.dispatchEvent(new Event("change", { bubbles: true }));
-  return true;
-}"#;
-    client
-        .send_on_session(
-            sid,
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": resolved.object_id,
-                "functionDeclaration": commit_fn,
-                "returnByValue": true,
-            }),
-        )
-        .await?;
+    fill_step(client, resolved, "commit", &Value::Null).await?;
 
     Ok(FillResult {
         tag_name: meta.tag_name,
