@@ -196,3 +196,17 @@ jobs:
             echo "FAIL: forbidden OpenSSL shared library linkage detected" >&2
             exit 1
           fi
+
+      - name: Setup Bun for sandboxed popup checks
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Check popup events and isolated cleanup with the release binary
+        env:
+          OXI_E2E: "1"
+          OXI_E2E_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/oxi-browser-use
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          xvfb-run -a -s "-screen 0 1600x1200x24" bun test packages/executor/src/e2e_integrated.test.ts -t 'delivers seeded T10|closes blank window'

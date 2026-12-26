@@ -948,6 +948,10 @@ tab_id: number,
  */
 target_id: string,
 /**
+ * Verified opener in this session, never authority to adopt a tab.
+ */
+opener_target_id?: string | null,
+/**
  * Current URL.
  */
 url: string,

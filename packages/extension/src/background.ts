@@ -10,7 +10,7 @@ import type {
   AuthorizedLoginReport,
 } from "./contract.generated.ts";
 import { NATIVE_HOST_NAME, PROTOCOL_VERSION } from "./contract.generated.ts";
-import type { BorrowedOwnerTab, SessionTitle } from "./groups.ts";
+import type { BorrowedOwnerTab, PopupSource, SessionTitle } from "./groups.ts";
 import {
   GroupRegistry,
   isBrowserInternalTab,
@@ -324,6 +324,7 @@ export class ExtensionController {
   private readonly assembler = new PartAssembler();
   private readonly pageUrls = new Map<number, string>();
   private readonly targetIds = new Map<number, string>();
+  private readonly pendingPopups = new Map<number, PopupSource>();
   private readonly children = new Map<string, ChildTarget>();
   /** Host of each frame as last committed, by tab and by the frame ID of `webNavigation`. */
   private readonly frameHosts = new Map<number, Map<number, string>>();
@@ -369,7 +370,7 @@ export class ExtensionController {
     this.api = api;
     this.settings = overlaySettings(this.owner, this.managed, undefined);
     this.groups = new GroupRegistry(api, {
-      onAdopted: (sessionId, tab) => {
+      onAdopted: (sessionId, tab, source) => {
         const tabId = tab.id ?? -1;
         if (this.blindLoginSessions.has(sessionId)) {
           if (tabId > 0) {
@@ -379,8 +380,8 @@ export class ExtensionController {
           }
           return;
         }
-        this.reportTab(sessionId, "created", tab);
-        this.isolateIfHidden(tabId, tab.url, tab.pendingUrl);
+        this.isolateIfHidden(tabId, tab.url, tab.pendingUrl, source.destination);
+        if (!this.isolated.has(tabId)) this.reportTab(sessionId, "created", tab, source);
       },
       onReleased: (sessionId, tabId) => {
         this.tabReleased(sessionId, tabId);
@@ -557,7 +558,7 @@ export class ExtensionController {
     });
     api.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId, url }) => {
       later(async () => {
-        await this.groups.adopt(sourceTabId, tabId);
+        await this.groups.adopt(sourceTabId, tabId, url);
         if (this.groups.hasCleanupBacklog()) {
           await this.syncCleanupRetryAlarm();
         }
@@ -2597,6 +2598,7 @@ export class ExtensionController {
       return;
     }
     const known = this.isolated.has(tabId);
+    this.pendingPopups.delete(tabId);
     this.isolated.add(tabId);
     this.forgetChildren(tabId);
     this.supervisor.isolate(tabId).catch(logFailure);
@@ -2701,9 +2703,60 @@ export class ExtensionController {
     };
   }
 
+  /** Recheck both endpoints after debugger lookup. A missing opener never grants ownership. */
+  private async describePopup(
+    sessionId: string,
+    tabId: number,
+    source: PopupSource,
+  ): Promise<TabInfo | undefined> {
+    if (!source.childCurrent()) return undefined;
+    const targets = await this.call(this.api.debugger.getTargets());
+    const [child, opener] = await Promise.all([
+      this.call(this.api.tabs.get(tabId)),
+      this.call(this.api.tabs.get(source.tabId)).catch(() => undefined),
+    ]);
+    const visible = (tab: ChromeTab) =>
+      this.groups.ownsLiveTab(sessionId, tab) &&
+      !this.isolated.has(tab.id ?? -1) &&
+      !this.isHidden(tab.url ?? "") &&
+      !this.isHidden(tab.pendingUrl ?? "");
+    if (this.pendingPopups.get(tabId) !== source || !source.childCurrent() || !visible(child))
+      return undefined;
+    const target = (id: number) => {
+      const matches = targets.filter((item) => item.tabId === id);
+      return matches.length === 1 ? (matches[0]?.id ?? "") : "";
+    };
+    const targetId = target(tabId);
+    const openerId = target(source.tabId);
+    const url = child.url || child.pendingUrl || "about:blank";
+    this.pageUrls.set(tabId, url);
+    if (targetId) this.targetIds.set(tabId, targetId);
+    const info: TabInfo = { tab_id: tabId, target_id: targetId, url, title: child.title ?? "" };
+    if (
+      opener !== undefined &&
+      source.openerCurrent() &&
+      visible(opener) &&
+      (child.openerTabId === undefined || child.openerTabId === source.tabId) &&
+      targetId !== "" &&
+      openerId !== "" &&
+      openerId !== targetId &&
+      this.targetIds.get(source.tabId) === openerId
+    ) {
+      info.opener_target_id = openerId;
+    }
+    return info;
+  }
+
   /** Tab events wait for target IDs, so a queue keeps them in the order Chrome reported them. */
-  private reportTab(sessionId: string, event: "created" | "updated", tab: ChromeTab): void {
+  private reportTab(
+    sessionId: string,
+    event: "created" | "updated",
+    tab: ChromeTab,
+    source?: PopupSource,
+  ): void {
     const tabId = tab.id ?? -1;
+    const port = this.port;
+    if (event === "updated" && this.groups.isAdopting(tabId)) return;
     if (
       this.blindLoginSessions.has(sessionId) ||
       this.blindLoginTabs.has(tabId) ||
@@ -2711,6 +2764,7 @@ export class ExtensionController {
     ) {
       return;
     }
+    if (source !== undefined) this.pendingPopups.set(tabId, source);
     this.tabEvents = this.tabEvents
       .then(async () => {
         if (
@@ -2720,12 +2774,40 @@ export class ExtensionController {
         ) {
           return;
         }
-        const info = await this.describeTab(tabId, tab);
+        const info =
+          source === undefined
+            ? await this.describeTab(tabId, tab)
+            : await this.describePopup(sessionId, tabId, source);
+        if (
+          info === undefined ||
+          (source !== undefined &&
+            (port !== this.port ||
+              !source.childCurrent() ||
+              this.pendingPopups.get(tabId) !== source ||
+              this.blindLoginSessions.has(sessionId) ||
+              this.blindLoginTabs.has(tabId) ||
+              this.pendingLoginHandoffTabs.has(tabId)))
+        ) {
+          return;
+        }
+        if (
+          source !== undefined &&
+          (!source.openerCurrent() ||
+            this.isolated.has(source.tabId) ||
+            this.isBlindProtected(sessionId, source.tabId))
+        ) {
+          delete info.opener_target_id;
+        }
         // For the host an isolated tab is closed until its return is announced.
         if (this.isolated.has(info.tab_id)) {
           return;
         }
         this.send({ type: "tab_event", session_id: sessionId, event, tab: info });
+      })
+      .finally(() => {
+        if (source !== undefined && this.pendingPopups.get(tabId) === source) {
+          this.pendingPopups.delete(tabId);
+        }
       })
       .catch(logFailure);
   }
@@ -2764,6 +2846,7 @@ export class ExtensionController {
   }
 
   private forgetTab(tabId: number): void {
+    this.pendingPopups.delete(tabId);
     this.pageUrls.delete(tabId);
     this.targetIds.delete(tabId);
     this.stopped.delete(tabId);

@@ -180,7 +180,7 @@ impl RelayEngine {
                 (tab.info.tab_id, tab)
             })
             .collect();
-        Self {
+        let mut engine = Self {
             options,
             tabs,
             sessions: BTreeMap::new(),
@@ -192,7 +192,9 @@ impl RelayEngine {
             next_tag: 1,
             next_session: 1,
             auto_attach: BTreeSet::new(),
-        }
+        };
+        engine.validate_openers();
+        engine
     }
 
     /// Process one message of the executor.
@@ -328,15 +330,11 @@ impl RelayEngine {
                         .filter(|(_, parent)| *parent == command.session.as_ref())
                         .map(|(tab_id, _)| tab_id)
                         .collect();
-                    let missing: Vec<_> = self
-                        .tabs
-                        .values()
-                        .filter(|tab| !tab.info.target_id.is_empty())
-                        .map(|tab| tab.info.tab_id)
-                        .filter(|id| !attached.contains(id))
-                        .collect();
-                    for tab_id in missing {
-                        self.attach(tab_id, command.session.as_deref(), out);
+                    // Playwright resolves openerId only at the first attachment.
+                    for tab_id in self.attachment_order() {
+                        if !attached.contains(&tab_id) {
+                            self.attach(tab_id, command.session.as_deref(), out);
+                        }
                     }
                 } else {
                     self.auto_attach.remove(&command.session);
@@ -801,7 +799,9 @@ impl RelayEngine {
         });
         tab.shared |= shared;
         tab.info = merge_tab(&tab.info, info);
-        if tab.info.target_id.is_empty() || self.auto_attach.is_empty() {
+        let pending = tab.info.target_id.is_empty();
+        self.validate_openers();
+        if pending || self.auto_attach.is_empty() {
             return;
         }
         let attached: BTreeSet<_> = self
@@ -832,6 +832,7 @@ impl RelayEngine {
         let Some(tab) = self.tabs.remove(&tab_id) else {
             return;
         };
+        self.validate_openers();
         self.runtime.retain(|upstream, _| upstream.tab_id != tab_id);
         self.children.retain(|_, child| child.tab_id != tab_id);
         let gone: Vec<String> = self
@@ -1217,6 +1218,7 @@ impl RelayEngine {
                     }
                 } else if is_main && let Some(tab) = self.tabs.get_mut(&source.tab_id) {
                     url.clone_into(&mut tab.info.url);
+                    self.validate_openers();
                 }
             }
             _ => {}
@@ -1389,6 +1391,76 @@ impl RelayEngine {
             .map(|tab| tab.info.tab_id)
     }
 
+    /// Resolve only existing owned pages. Never use a link to discover or adopt a target.
+    fn opener(&self, tab: &RelayTab) -> Option<i64> {
+        let target = tab.info.opener_target_id.as_deref()?;
+        if target.is_empty() || self.options.borrowed_origin.is_some() {
+            return None;
+        }
+        let mut matching = self.tabs.values().filter(|t| t.info.target_id == target);
+        let parent = matching.next()?;
+        if matching.next().is_some() || parent.info.tab_id == tab.info.tab_id {
+            return None;
+        }
+        for page in [parent, tab] {
+            if page.shared
+                || check_navigation_url(&page.info.url, &self.options.protected_domains).is_err()
+            {
+                return None;
+            }
+        }
+        Some(parent.info.tab_id)
+    }
+
+    /// Permanently discard stale links before a later tab can reuse an identifier.
+    fn validate_openers(&mut self) {
+        let mut invalid = Vec::new();
+        for tab in self
+            .tabs
+            .values()
+            .filter(|t| t.info.opener_target_id.is_some())
+        {
+            let mut seen = BTreeSet::from([tab.info.tab_id]);
+            let mut current = tab;
+            while current.info.opener_target_id.is_some() {
+                let Some(id) = self.opener(current) else {
+                    if current.info.tab_id == tab.info.tab_id {
+                        invalid.push(tab.info.tab_id);
+                    }
+                    break;
+                };
+                if !seen.insert(id) {
+                    invalid.push(tab.info.tab_id);
+                    break;
+                }
+                current = &self.tabs[&id];
+            }
+        }
+        for id in invalid {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.info.opener_target_id = None;
+            }
+        }
+    }
+
+    fn attachment_order(&self) -> Vec<i64> {
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for tab in self.tabs.values().filter(|t| !t.info.target_id.is_empty()) {
+            let start = order.len();
+            let mut page = tab;
+            while seen.insert(page.info.tab_id) {
+                order.push(page.info.tab_id);
+                let Some(parent) = self.opener(page) else {
+                    break;
+                };
+                page = &self.tabs[&parent];
+            }
+            order[start..].reverse();
+        }
+        order
+    }
+
     fn target_info(&self, tab_id: i64) -> Option<Value> {
         let tab = self.tabs.get(&tab_id)?;
         let hidden = is_protected_page(&tab.info.url, &self.options.protected_domains);
@@ -1397,11 +1469,15 @@ impl RelayEngine {
         } else {
             (tab.info.url.as_str(), tab.info.title.as_str())
         };
-        Some(json!({
+        let mut info = json!({
             "targetId": tab.info.target_id, "type": "page", "title": title, "url": url,
             "attached": true, "canAccessOpener": false,
             "browserContextId": format!("context-{}", self.options.session_id),
-        }))
+        });
+        if let Some(opener) = &tab.info.opener_target_id {
+            info["openerId"] = json!(opener);
+        }
+        Some(info)
     }
 
     fn child_info(&self, child: &ChildTarget) -> Value {
@@ -1523,6 +1599,15 @@ fn browser_version() -> Value {
 
 fn merge_tab(known: &TabInfo, update: TabInfo) -> TabInfo {
     TabInfo {
+        // Bind once. A sparse update may supply the child's first target but cannot reparent it.
+        opener_target_id: if known.target_id.is_empty()
+            || update.target_id.is_empty()
+            || known.target_id == update.target_id
+        {
+            known.opener_target_id.clone()
+        } else {
+            None
+        },
         // A lifecycle update may arrive without the debugger's target identifier.
         target_id: if update.target_id.is_empty() {
             known.target_id.clone()
@@ -1887,6 +1972,7 @@ mod tests {
         TabInfo {
             tab_id,
             target_id: format!("T{tab_id}"),
+            opener_target_id: None,
             url: "https://a.example/".into(),
             title: "A".into(),
         }
@@ -2006,6 +2092,122 @@ mod tests {
             tab,
             shared: false,
         }))
+    }
+
+    #[test]
+    fn popup_first_attachment_identifies_its_owned_opener() {
+        let mut engine = engine();
+        set_auto_attach(&mut engine, None, true);
+        let child: TabInfo = serde_json::from_value(json!({
+            "tab_id": 3, "target_id": "T3", "opener_target_id": "T1", "url": "about:blank"
+        }))
+        .expect("popup metadata");
+        let events = tab_event(&mut engine, TabEventKind::Created, child);
+        assert_eq!(events.len(), 1);
+        let info = &events[0]["params"]["targetInfo"];
+        assert_eq!(info["openerId"], "T1");
+        assert_eq!(info["canAccessOpener"], false);
+    }
+
+    #[test]
+    fn popup_snapshot_orders_openers_once_per_subscriber_and_rejects_cycles() {
+        let mut child = tab(1);
+        child.opener_target_id = Some("T3".into());
+        let mut engine = RelayEngine::new(
+            engine().options,
+            vec![(child.clone(), false), (tab(3), false)],
+        );
+        let browser = open_browser(&mut engine);
+        for parent in [None, Some(browser.as_str())] {
+            let pages = set_auto_attach(&mut engine, parent, true);
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0]["params"]["targetInfo"]["targetId"], "T3");
+            assert_eq!(pages[1]["params"]["targetInfo"]["openerId"], "T3");
+            assert!(set_auto_attach(&mut engine, parent, true).is_empty());
+        }
+        let mut cycle = tab(3);
+        cycle.opener_target_id = Some("T1".into());
+        let mut cyclic = RelayEngine::new(engine.options, vec![(child, false), (cycle, false)]);
+        for page in set_auto_attach(&mut cyclic, None, true) {
+            assert!(page["params"]["targetInfo"].get("openerId").is_none());
+        }
+    }
+
+    #[test]
+    fn popup_link_cannot_be_injected_or_revived() {
+        for invalid in ["", "T2", "T3", "foreign"] {
+            let mut engine = engine();
+            let mut child = tab(3);
+            child.opener_target_id = Some(invalid.into());
+            tab_event(&mut engine, TabEventKind::Created, child.clone());
+            child.opener_target_id = Some("T1".into());
+            tab_event(&mut engine, TabEventKind::Updated, child);
+            assert!(
+                engine
+                    .target_info(3)
+                    .expect("child")
+                    .get("openerId")
+                    .is_none()
+            );
+        }
+        let mut engine = engine();
+        let mut child = tab(3);
+        child.opener_target_id = Some("T1".into());
+        child.target_id.clear();
+        set_auto_attach(&mut engine, None, true);
+        assert!(tab_event(&mut engine, TabEventKind::Created, child).is_empty());
+        let attached = tab_event(&mut engine, TabEventKind::Updated, tab(3));
+        assert_eq!(attached[0]["params"]["targetInfo"]["openerId"], "T1");
+        assert!(tab_event(&mut engine, TabEventKind::Created, tab(3)).is_empty());
+        tab_event(&mut engine, TabEventKind::Removed, tab(1));
+        tab_event(&mut engine, TabEventKind::Created, tab(1));
+        let reply = send(
+            &mut engine,
+            json!({"id":4,"method":"Target.getTargetInfo","params":{"targetId":"T3"}}),
+        );
+        let info = &executor_messages(&reply)[0]["result"]["targetInfo"];
+        assert_eq!(info["targetId"], "T3");
+        assert!(info.get("openerId").is_none());
+    }
+
+    #[test]
+    fn popup_loses_link_when_either_page_becomes_protected_or_changes_identity() {
+        for id in [1, 3] {
+            for navigate in [true, false] {
+                let mut engine = engine();
+                let mut child = tab(3);
+                child.opener_target_id = Some("T1".into());
+                tab_event(&mut engine, TabEventKind::Created, child);
+                assert_eq!(engine.target_info(3).expect("child")["openerId"], "T1");
+                if navigate {
+                    engine.on_browser_input(RelayInput::Event {
+                        tab_id: id,
+                        child: None,
+                        method: "Page.frameNavigated".into(),
+                        params: json!({"frame":{"url":"https://bank.example/"}}),
+                    });
+                } else {
+                    let mut replacement = tab(id);
+                    replacement.target_id = "new".into();
+                    tab_event(&mut engine, TabEventKind::Updated, replacement);
+                }
+                assert!(
+                    engine
+                        .target_info(3)
+                        .expect("child")
+                        .get("openerId")
+                        .is_none()
+                );
+                tab_event(&mut engine, TabEventKind::Updated, tab(id));
+                assert!(
+                    engine
+                        .target_info(3)
+                        .expect("child")
+                        .get("openerId")
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[test]
@@ -3194,6 +3396,7 @@ mod tests {
         let popup = TabInfo {
             tab_id: 99,
             target_id: "T99".into(),
+            opener_target_id: None,
             url: "https://a.example/dashboard".into(),
             title: "Dashboard".into(),
         };

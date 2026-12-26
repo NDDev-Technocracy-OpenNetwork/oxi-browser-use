@@ -174,9 +174,17 @@ type UngroupOwnedAttempt =
   | { readonly status: "released_or_gone"; readonly live: boolean }
   | { readonly status: "failed"; readonly error: unknown };
 
+/** Ephemeral evidence from adoption. Never persist it or use it to claim another tab. */
+export interface PopupSource {
+  readonly tabId: number;
+  readonly destination: string;
+  childCurrent(): boolean;
+  openerCurrent(): boolean;
+}
+
 export interface GroupListener {
   /** A page in an owned tab opened another tab, which now belongs to the same session. */
-  onAdopted(sessionId: string, tab: ChromeTab): void;
+  onAdopted(sessionId: string, tab: ChromeTab, source: PopupSource): void;
   /** An owned tab was closed, or the owner moved it out of the group. */
   onReleased(sessionId: string, tabId: number): void;
   /** A pin or group change took a tab out of session ownership. */
@@ -271,6 +279,12 @@ export class GroupRegistry {
    * Stored strictly in `storage.session` (never `storage.local`) so browser restarts clear it.
    */
   private readonly pendingDiscards = new Map<number, number>();
+  private readonly adopting = new WeakSet<OwnedTab>();
+
+  isAdopting(tabId: number): boolean {
+    const tab = this.sessions.get(this.sessionOf(tabId) ?? "")?.tabs.find((t) => t.id === tabId);
+    return tab !== undefined && this.adopting.has(tab);
+  }
 
   constructor(api: ChromeApi, listener: GroupListener, now: () => number = Date.now) {
     this.api = api;
@@ -656,7 +670,7 @@ export class GroupRegistry {
   }
 
   /** A page in `sourceTabId` opened `tabId`. Chrome reports only page-initiated tabs this way. */
-  adopt(sourceTabId: number, tabId: number): Promise<void> {
+  adopt(sourceTabId: number, tabId: number, destination = ""): Promise<void> {
     return this.exclusive(async () => {
       if (this.sessionOf(tabId) !== undefined) {
         return;
@@ -670,7 +684,7 @@ export class GroupRegistry {
         }
         return;
       }
-      await this.adoptLocked(session, tabId);
+      await this.adoptLocked(session, tabId, sourceTabId, destination);
     });
   }
 
@@ -735,11 +749,17 @@ export class GroupRegistry {
           return;
         }
       }
-      await this.adoptLocked(session, tabId);
+      await this.adoptLocked(session, tabId, openerTabId, tab.pendingUrl || tab.url || "");
     });
   }
 
-  private async adoptLocked(session: SessionGroup, tabId: number): Promise<void> {
+  private async adoptLocked(
+    session: SessionGroup,
+    tabId: number,
+    sourceTabId: number,
+    destination: string,
+  ): Promise<void> {
+    const opener = session.tabs.find((owned) => owned.id === sourceTabId);
     if (session.closing) {
       await this.discard(tabId, session, session.groupId);
       return;
@@ -760,6 +780,7 @@ export class GroupRegistry {
       return;
     }
     const entry: OwnedTab = { id: tabId, grouped: false };
+    this.adopting.add(entry);
     session.tabs.push(entry);
     await this.save();
     if (session.useTabGroups) {
@@ -775,7 +796,17 @@ export class GroupRegistry {
       await this.drop(session, tabId);
       return;
     }
-    this.listener.onAdopted(session.sessionId, refreshed);
+    this.adopting.delete(entry);
+    const current = (owned: OwnedTab) =>
+      this.sessions.get(session.sessionId) === session &&
+      !session.closing &&
+      session.tabs.includes(owned);
+    this.listener.onAdopted(session.sessionId, refreshed, {
+      tabId: sourceTabId,
+      destination,
+      childCurrent: () => current(entry),
+      openerCurrent: () => opener !== undefined && current(opener),
+    });
   }
 
   /** Release a tab that the owner dragged out of its group (or moved into an owner group). */
