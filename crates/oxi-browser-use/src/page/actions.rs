@@ -1589,12 +1589,14 @@ async fn fill_step(
 
   const describe = () => {
     const tagName = this.tagName.toLowerCase();
+    // Optional null fields may be dropped on the debugger round trip.
+    // Keep the comparison stable without ignoring changed attributes.
     return {
       tagName,
-      type: this.getAttribute("type") || (tagName === "input" ? this.type : null),
-      autocomplete: this.getAttribute("autocomplete") || null,
-      name: this.getAttribute("name") || null,
-      id: this.id || null,
+      type: this.getAttribute("type") || (tagName === "input" ? this.type : ""),
+      autocomplete: this.getAttribute("autocomplete") || "",
+      name: this.getAttribute("name") || "",
+      id: this.id || "",
       isContentEditable: Boolean(this.isContentEditable),
       disabled: Boolean(this.disabled) || this.matches(":disabled"),
       readOnly: Boolean(this.readOnly),
@@ -1604,7 +1606,9 @@ async fn fill_step(
   if (stage === "precheck") return describe();
 
   const ready = () => {
-    if (!this.isConnected || !document.hasFocus()) return false;
+    // CDP targets this page even in a background tab. Check the actual
+    // control in its document without requiring or changing window focus.
+    if (!this.isConnected) return false;
     let active = document.activeElement;
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
     if (active !== this) return false;
