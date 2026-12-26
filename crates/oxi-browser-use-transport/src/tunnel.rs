@@ -19,11 +19,27 @@ use crate::{
     is_daemon_stopped_hint, read_json_line, write_json_line,
 };
 
-/// Default per-RPC transport deadline.
+/// Default transport deadline for ordinary RPCs.
 pub const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default OpenSSH `ConnectTimeout` in seconds.
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u16 = 10;
+
+/// Control socket budget for verified cleanup, including retries.
+pub const CLEANUP_CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Default end-to-end cleanup budget, allowing the default SSH connect interval
+/// and five seconds for command startup, reply delivery and exit.
+#[must_use]
+pub fn cleanup_transport_timeout(request: &Request) -> Option<Duration> {
+    match request {
+        Request::CloseSession { .. } | Request::Revoke { .. } => Some(
+            CLEANUP_CONTROL_TIMEOUT
+                + Duration::from_secs(u64::from(DEFAULT_SSH_CONNECT_TIMEOUT_SECS) + 5),
+        ),
+        _ => None,
+    }
+}
 
 /// Default remote CLI binary invoked over OpenSSH stdio tunnels.
 pub const DEFAULT_REMOTE_CLI: &str = "oxi-browser-use";
@@ -587,7 +603,7 @@ impl SshStdioConfig {
 pub struct SshStdioTransport {
     device_id: String,
     config: SshStdioConfig,
-    timeout: Duration,
+    timeout: Option<Duration>,
     intermittent: bool,
 }
 
@@ -603,16 +619,22 @@ impl SshStdioTransport {
         Ok(Self {
             device_id,
             config,
-            timeout: DEFAULT_TRANSPORT_TIMEOUT,
+            timeout: None,
             intermittent: false,
         })
     }
 
-    /// Override the end-to-end RPC deadline.
+    /// Override the end-to-end RPC deadline, including cleanup.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
         self
+    }
+
+    fn request_timeout(&self, request: &Request) -> Duration {
+        self.timeout
+            .or_else(|| cleanup_transport_timeout(request))
+            .unwrap_or(DEFAULT_TRANSPORT_TIMEOUT)
     }
 
     /// Mark whether the target host is intermittent (mapping SSH unreachable errors to sleeping).
@@ -759,13 +781,14 @@ impl RemoteTransport for SshStdioTransport {
                 }
             };
 
-            match tokio::time::timeout(self.timeout, exchange).await {
+            let timeout = self.request_timeout(request);
+            match tokio::time::timeout(timeout, exchange).await {
                 Ok(res) => res,
                 Err(_) if self.intermittent => Err(TransportError::DeviceSleeping {
                     device: self.device_id.clone(),
                 }),
                 Err(_) => Err(TransportError::Timeout {
-                    timeout_ms: timeout_ms_u32(self.timeout),
+                    timeout_ms: timeout_ms_u32(timeout),
                 }),
             }
         })
@@ -882,6 +905,8 @@ pub struct FleetDeviceConfig {
     #[serde(default)]
     pub sleeping: bool,
     /// Per-device RPC timeout in milliseconds (default `20_000`).
+    /// For SSH, `20_000` and omission are equivalent and use the extended
+    /// cleanup deadline. Other values override all SSH request deadlines.
     #[serde(default = "default_device_timeout_ms")]
     pub timeout_ms: u32,
     /// Optional declared browser profiles used to report offline/sleeping target entries.
@@ -960,12 +985,18 @@ impl FleetDeviceConfig {
                     .with_timeout(timeout)
                     .with_intermittent(self.intermittent),
             )),
-            DeviceTransportConfig::SshStdio(ssh) => Ok(Box::new(
-                SshStdioTransport::new(self.device_id.clone(), ssh.clone())?
-                    .with_timeout(timeout)
-                    .with_intermittent(self.intermittent),
-            )),
+            DeviceTransportConfig::SshStdio(ssh) => Ok(Box::new(self.ssh_transport(ssh)?)),
         }
+    }
+
+    fn ssh_transport(&self, ssh: &SshStdioConfig) -> Result<SshStdioTransport, TransportError> {
+        let transport = SshStdioTransport::new(self.device_id.clone(), ssh.clone())?
+            .with_intermittent(self.intermittent);
+        Ok(if self.timeout_ms == default_device_timeout_ms() {
+            transport
+        } else {
+            transport.with_timeout(Duration::from_millis(u64::from(self.timeout_ms)))
+        })
     }
 }
 
@@ -1062,6 +1093,61 @@ const fn default_device_timeout_ms() -> u32 {
 mod tests {
     use super::*;
     use oxi_browser_use_contract::{PROTOCOL_VERSION, Refusal};
+
+    #[test]
+    fn cleanup_deadline_covers_control_and_delivery() -> Result<(), Box<dyn std::error::Error>> {
+        let mut device: FleetDeviceConfig = toml::from_str(
+            r#"
+            device_id = "fixture"
+            [transport]
+            kind = "ssh_stdio"
+            ssh_alias = "fixture"
+            "#,
+        )?;
+        let DeviceTransportConfig::SshStdio(config) = &device.transport else {
+            return Err("expected ssh_stdio".into());
+        };
+        let direct = SshStdioTransport::new("fixture", config.clone())?;
+        assert_eq!(device.timeout_ms, 20_000);
+        let fleet = device.ssh_transport(config)?;
+        let ordinary = Request::ListTargets;
+        assert_eq!(fleet.request_timeout(&ordinary), Duration::from_secs(20));
+        let target = oxi_browser_use_contract::TargetRef {
+            device: "fixture".into(),
+            browser: BrowserChannel::Chromium,
+            profile: "Default".into(),
+        };
+        for request in [
+            Request::CloseSession {
+                target: target.clone(),
+                session_id: "fixture".into(),
+                recovery_digest: "0".repeat(64),
+                keep_tabs: false,
+            },
+            Request::Revoke {
+                target,
+                reason: "fixture".into(),
+            },
+        ] {
+            assert_eq!(direct.request_timeout(&request), Duration::from_secs(60));
+            assert_eq!(fleet.request_timeout(&request), Duration::from_secs(60));
+            for ms in [19_999, 20_000, 20_001, 90_000] {
+                device.timeout_ms = ms;
+                let timeout = Duration::from_millis(u64::from(ms));
+                let explicit = direct.clone().with_timeout(timeout);
+                assert_eq!(explicit.request_timeout(&request), timeout);
+                let configured = device.ssh_transport(config)?;
+                assert_eq!(configured.request_timeout(&ordinary), timeout);
+                let expected = if ms == 20_000 {
+                    Duration::from_secs(60)
+                } else {
+                    timeout
+                };
+                assert_eq!(configured.request_timeout(&request), expected);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn shell_single_quote_escapes_quotes_and_rejects_nul() {

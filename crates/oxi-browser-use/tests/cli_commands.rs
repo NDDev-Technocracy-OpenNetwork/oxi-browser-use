@@ -478,6 +478,142 @@ fn unusable_route_flags_are_rejected() {
 }
 
 #[test]
+fn router_socket_refuses_cdp_before_opening_a_session() {
+    let home = Home::new("router-cdp");
+    let fleet = home.fleet();
+    let socket = home.root.join("hub/router.sock");
+    let path = socket.to_str().expect("path");
+    let _router = home.serve(
+        &["router", "--fleet", &fleet, "--socket", path],
+        &["status", "--socket", path],
+    );
+    let args = [
+        "--json",
+        "--socket",
+        path,
+        "session",
+        "new",
+        "--browser",
+        "chrome-beta",
+        "--profile",
+        "p",
+        "--device",
+        "spoke",
+        "--cdp",
+    ];
+    // The router would return unauthorized_caller if an open ever reached it.
+    let reply = home.json(&args);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("local daemon"))
+    );
+    assert!(reply.get("recovery_digest").is_none());
+}
+
+#[test]
+fn session_cdp_checks_the_endpoint_and_compensates_only_its_own_open() {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    for (name, endpoint, survivors) in [
+        ("ok", "cdp_endpoint", 0),
+        ("unexpected", "registered", 0),
+        ("interrupted", "eof", 0),
+        ("unconfirmed", "eof", 1),
+        ("mismatch", "eof", 0),
+    ] {
+        let home = Home::new(name);
+        let path = home.root.join("control.sock");
+        let listener = UnixListener::bind(&path).expect("bind fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let peer = std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            let mut target = None;
+            let digest = "a".repeat(64);
+            for incoming in listener.incoming() {
+                let mut stream = incoming.expect("connection");
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).expect("line") == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(&line).expect("request");
+                let kind = request["type"].as_str().expect("type");
+                calls.push(kind.to_owned());
+                let reply = match kind {
+                    "daemon_info" => json!({
+                        "type":"daemon_info", "version":"test", "protocol_version":1,
+                        "pid":1, "telemetry_mode":"off", "sessions":0, "binary_replaced":false
+                    }),
+                    "open_session" => {
+                        target = Some(request["target"].clone());
+                        json!({"type":"session_opened","session_id":"fixture","recovery_digest":digest})
+                    }
+                    "cdp_endpoint" if endpoint == "eof" => continue,
+                    "cdp_endpoint" if endpoint == "registered" => json!({"type":"registered"}),
+                    "cdp_endpoint" => json!({
+                        "type":"cdp_endpoint","socket_path":"/fixture/cdp.sock","path":"/session/fixture"
+                    }),
+                    "close_session" => {
+                        assert_eq!(target.as_ref(), request.get("target"));
+                        assert_eq!(request["session_id"], "fixture");
+                        assert!(request["recovery_digest"] == digest);
+                        assert_eq!(request["keep_tabs"], false);
+                        let closed_id = if name == "mismatch" {
+                            "other"
+                        } else {
+                            "fixture"
+                        };
+                        json!({"type":"session_closed","session_id":closed_id,"closed_tabs":1-survivors,
+                               "surviving_tabs":survivors,"preserved_tabs":0})
+                    }
+                    _ => panic!("unexpected request type"),
+                };
+                writeln!(stream, "{reply}").expect("response");
+            }
+            calls
+        });
+        let output = home.run(&[
+            "--json",
+            "--socket",
+            path.to_str().expect("path"),
+            "session",
+            "new",
+            "--browser",
+            "chrome-beta",
+            "--profile",
+            "p",
+            "--cdp",
+        ]);
+        drop(UnixStream::connect(&path).expect("stop fixture"));
+        let calls = peer.join().expect("peer");
+        let reply: Value = serde_json::from_slice(&output.stdout).expect("CLI JSON");
+        let mut expected = vec!["daemon_info", "open_session", "cdp_endpoint"];
+        if endpoint == "cdp_endpoint" {
+            assert!(output.status.success());
+            assert_eq!(reply["session_id"], "fixture");
+            assert!(reply["cdp"].is_object());
+        } else {
+            expected.push("close_session");
+            assert!(!output.status.success());
+            assert!(reply.get("recovery_digest").is_none());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(&"a".repeat(64)));
+            if survivors != 0 {
+                assert_eq!(reply["error"]["code"], "cleanup_unconfirmed");
+            } else if name == "mismatch" {
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("cleanup unconfirmed"))
+                );
+            }
+        }
+        assert_eq!(calls, expected);
+    }
+}
+
+#[test]
 fn router_serves_the_fleet_on_a_private_socket() {
     let home = Home::new("rtr");
     let fleet = home.fleet();

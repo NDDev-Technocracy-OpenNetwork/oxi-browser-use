@@ -176,6 +176,13 @@ Default `fleet.toml` location (overridable via `--fleet <path>`):
 
 ### Declarative `fleet.toml` (`RouterConfig`) Example
 
+For `ssh_stdio`, omitting `timeout_ms` or setting it to `20000` selects the default.
+Ordinary requests keep the 20-second deadline. Close and revoke have 60 seconds
+for the SSH exchange, including the remote daemon's 45-second cleanup budget.
+The default client allows 65 seconds for the router reply. Other per-device
+values override the SSH timeout even for cleanup. A timeout leaves the outcome
+unconfirmed. Check session status before taking further action.
+
 ```toml
 max_concurrency = 32
 
@@ -308,7 +315,7 @@ ignore are rejected fail-closed.
 | `oxi-browser-use --local [--socket <path>]` | Answer one public-contract JSON request line on stdio (invoked by remote `ssh_stdio` routers). | Spoke host |
 | `oxi-browser-use status [--device <id>]` | Show daemon health and connected/offline browser profiles. | Local or `--fleet` |
 | `oxi-browser-use targets list [--device <id>]` | List known `(device, browser, profile)` targets and states. | Local or `--fleet` |
-| `oxi-browser-use session new --browser <ch> --profile <prof> [--device <id>] [--label <text>] [--agent-id <id>] [--task-id <id>] [--cdp]` | Open an isolated tab group and return `session_id` + `recovery_digest`. `--cdp` prints the private `AF_UNIX` CDP endpoint (local-only). | Local or `--fleet` (without `--cdp`) |
+| `oxi-browser-use session new --browser <ch> --profile <prof> [--device <id>] [--label <text>] [--agent-id <id>] [--task-id <id>] [--cdp]` | Open an isolated session and return `session_id` + `recovery_digest`. `--cdp` checks for a local daemon before opening. If endpoint lookup fails after opening, the CLI requests verified cleanup of that session. | Local daemon with `--cdp`. Router or `--fleet` without it. |
 | `oxi-browser-use session list` | List active sessions on the local daemon. | Local only |
 | `oxi-browser-use session ownership <session_id>` | Print owned tab details for a local session. | Local only |
 | `oxi-browser-use session close <session_id> --digest <recovery_digest> --browser <ch> --profile <prof> [--device <id>] [--keep-tabs]` | Close an agent session and verify `surviving_tabs == 0` (`--keep-tabs` releases tabs to the owner without closing them). | Local or `--fleet` |

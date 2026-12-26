@@ -161,7 +161,8 @@ pub struct RelayEngine {
     pending: HashMap<u64, PendingCommand>,
     next_tag: u64,
     next_session: u64,
-    auto_attach: bool,
+    /// Browser sessions subscribed to page targets, with None for the root.
+    auto_attach: BTreeSet<Option<String>>,
 }
 
 impl RelayEngine {
@@ -190,7 +191,7 @@ impl RelayEngine {
             pending: HashMap::new(),
             next_tag: 1,
             next_session: 1,
-            auto_attach: false,
+            auto_attach: BTreeSet::new(),
         }
     }
 
@@ -320,13 +321,25 @@ impl RelayEngine {
             "Browser.setDownloadBehavior" => out.push(command.reply(json!({}))),
             "Browser.getWindowForTarget" => out.push(self.window_for_target(&command, None)),
             "Target.setAutoAttach" => {
-                self.auto_attach = command
-                    .params
-                    .get("autoAttach")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                for tab_id in self.tabs.keys().copied().collect::<Vec<_>>() {
-                    self.auto_attach_tab(tab_id, out);
+                if command.params["autoAttach"] == true {
+                    self.auto_attach.insert(command.session.clone());
+                    let attached: BTreeSet<_> = self
+                        .page_attachments()
+                        .filter(|(_, parent)| *parent == command.session.as_ref())
+                        .map(|(tab_id, _)| tab_id)
+                        .collect();
+                    let missing: Vec<_> = self
+                        .tabs
+                        .values()
+                        .filter(|tab| !tab.info.target_id.is_empty())
+                        .map(|tab| tab.info.tab_id)
+                        .filter(|id| !attached.contains(id))
+                        .collect();
+                    for tab_id in missing {
+                        self.attach(tab_id, command.session.as_deref(), out);
+                    }
+                } else {
+                    self.auto_attach.remove(&command.session);
                 }
                 out.push(command.reply(json!({})));
             }
@@ -550,6 +563,7 @@ impl RelayEngine {
                     .to_owned();
                 if self.browser_sessions.remove(&sid) {
                     self.detach_children(&sid, out);
+                    self.auto_attach.remove(&Some(sid));
                     out.push(command.reply(json!({})));
                     return;
                 }
@@ -787,22 +801,31 @@ impl RelayEngine {
         });
         tab.shared |= shared;
         tab.info = merge_tab(&tab.info, info);
-        self.auto_attach_tab(tab_id, out);
+        if tab.info.target_id.is_empty() || self.auto_attach.is_empty() {
+            return;
+        }
+        let attached: BTreeSet<_> = self
+            .page_attachments()
+            .filter(|(id, _)| *id == tab_id)
+            .map(|(_, parent)| parent)
+            .collect();
+        let missing: Vec<_> = self
+            .auto_attach
+            .iter()
+            .filter(|parent| !attached.contains(&parent.as_ref()))
+            .cloned()
+            .collect();
+        for parent in missing {
+            self.attach(tab_id, parent.as_deref(), out);
+        }
     }
 
-    /// Announce a tab once, as soon as its CDP target is known.
-    fn auto_attach_tab(&mut self, tab_id: i64, out: &mut Vec<RelayOutput>) {
-        let known = self
-            .tabs
-            .get(&tab_id)
-            .is_some_and(|tab| !tab.info.target_id.is_empty());
-        let attached = self
-            .sessions
-            .values()
-            .any(|upstream| upstream.tab_id == tab_id);
-        if self.auto_attach && known && !attached {
-            self.attach(tab_id, None, out);
-        }
+    /// Explicit and automatic page sessions both count, but flat child targets do not.
+    fn page_attachments(&self) -> impl Iterator<Item = (i64, Option<&String>)> {
+        self.sessions
+            .iter()
+            .filter(|(_, upstream)| upstream.child.is_none())
+            .map(|(sid, upstream)| (upstream.tab_id, self.parents.get(sid)))
     }
 
     fn remove_tab(&mut self, tab_id: i64, out: &mut Vec<RelayOutput>) {
@@ -1943,6 +1966,162 @@ mod tests {
             .pointer("/error/data")?
             .as_str()
             .map(str::to_owned)
+    }
+
+    fn open_browser(engine: &mut RelayEngine) -> String {
+        let outputs = send(
+            engine,
+            json!({"id": 1, "method": "Target.attachToBrowserTarget"}),
+        );
+        executor_messages(&outputs)[0]["result"]["sessionId"]
+            .as_str()
+            .expect("browser session")
+            .to_owned()
+    }
+
+    fn set_auto_attach(
+        engine: &mut RelayEngine,
+        parent: Option<&str>,
+        enabled: bool,
+    ) -> Vec<Value> {
+        let mut command = json!({
+            "id": 2, "method": "Target.setAutoAttach",
+            "params": {"autoAttach": enabled, "flatten": true}
+        });
+        let mut reply = json!({"id": 2, "result": {}});
+        if let Some(parent) = parent {
+            command["sessionId"] = json!(parent);
+            reply["sessionId"] = json!(parent);
+        }
+        let outputs = send(engine, command);
+        assert!(browser_commands(&outputs).is_empty());
+        let mut messages = executor_messages(&outputs);
+        assert_eq!(messages.pop(), Some(reply));
+        messages
+    }
+
+    fn tab_event(engine: &mut RelayEngine, event: TabEventKind, tab: TabInfo) -> Vec<Value> {
+        executor_messages(&engine.on_browser_input(RelayInput::Tab {
+            event,
+            tab,
+            shared: false,
+        }))
+    }
+
+    #[test]
+    fn auto_attach_existing_tabs_is_scoped_to_each_browser_session() {
+        let mut engine = engine();
+        let first = open_browser(&mut engine);
+        let second = open_browser(&mut engine);
+        let mut pages = BTreeSet::new();
+        for parent in [Some(first.as_str()), None, Some(second.as_str())] {
+            let events = set_auto_attach(&mut engine, parent, true);
+            assert_eq!(events.len(), 2);
+            for (event, target) in events.iter().zip(["T1", "T2"]) {
+                assert_eq!(event["method"], "Target.attachedToTarget");
+                assert_eq!(event.get("sessionId"), parent.map(|id| json!(id)).as_ref());
+                assert_eq!(event["params"]["targetInfo"]["targetId"], target);
+                let page = event["params"]["sessionId"].as_str().expect("page");
+                assert!(pages.insert(page.to_owned()));
+            }
+            assert!(set_auto_attach(&mut engine, parent, true).is_empty());
+        }
+
+        let mut protected = tab(3);
+        protected.url = "https://bank.example/".into();
+        let announcements = tab_event(&mut engine, TabEventKind::Created, protected);
+        assert_eq!(announcements.len(), 3);
+        for event in announcements {
+            let info = &event["params"]["targetInfo"];
+            assert_eq!(info["url"], "about:blank");
+            assert_eq!(info["title"], "");
+        }
+    }
+
+    #[test]
+    fn auto_attach_new_tabs_follows_each_browser_subscription() {
+        let mut engine = engine();
+        let first = open_browser(&mut engine);
+        let second = open_browser(&mut engine);
+        let parents = [None, Some(first.as_str()), Some(second.as_str())];
+        for parent in parents {
+            set_auto_attach(&mut engine, parent, true);
+        }
+        let created = tab_event(&mut engine, TabEventKind::Created, tab(3));
+        assert_eq!(created.len(), 3);
+        for parent in parents {
+            assert!(created.iter().any(|event| {
+                event["method"] == "Target.attachedToTarget"
+                    && event["sessionId"] == json!(parent)
+                    && event["params"]["targetInfo"]["targetId"] == "T3"
+            }));
+        }
+        assert!(tab_event(&mut engine, TabEventKind::Updated, tab(3)).is_empty());
+        assert!(tab_event(&mut engine, TabEventKind::Created, tab(3)).is_empty());
+
+        let removed = tab_event(&mut engine, TabEventKind::Removed, tab(3));
+        assert_eq!(removed.len(), 3);
+        for page in created {
+            assert!(removed.iter().any(|event| {
+                event["method"] == "Target.detachedFromTarget"
+                    && event["sessionId"] == page["sessionId"]
+                    && event["params"]["sessionId"] == page["params"]["sessionId"]
+            }));
+        }
+        assert!(tab_event(&mut engine, TabEventKind::Removed, tab(3)).is_empty());
+        let mut pending = tab(3);
+        pending.target_id.clear();
+        assert!(tab_event(&mut engine, TabEventKind::Created, pending).is_empty());
+        let restored = tab_event(&mut engine, TabEventKind::Updated, tab(3));
+        assert_eq!(restored.len(), 3);
+    }
+
+    #[test]
+    fn auto_attach_disable_and_browser_detach_leave_other_subscribers_intact() {
+        let mut engine = engine();
+        let first = open_browser(&mut engine);
+        let second = open_browser(&mut engine);
+        set_auto_attach(&mut engine, None, true);
+        set_auto_attach(&mut engine, Some(&first), true);
+        set_auto_attach(&mut engine, Some(&second), true);
+
+        assert!(set_auto_attach(&mut engine, None, false).is_empty());
+        assert!(set_auto_attach(&mut engine, Some(&first), false).is_empty());
+        let created = tab_event(&mut engine, TabEventKind::Created, tab(3));
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["sessionId"], second);
+        let resumed = set_auto_attach(&mut engine, Some(&first), true);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0]["params"]["targetInfo"]["targetId"], "T3");
+
+        let close = json!({
+            "id": 3, "method": "Target.detachFromTarget", "params": {"sessionId": second}
+        });
+        let mut detached = executor_messages(&send(&mut engine, close));
+        assert_eq!(detached.pop(), Some(json!({"id": 3, "result": {}})));
+        assert_eq!(detached.len(), 3);
+        assert!(detached.iter().all(|event| {
+            event["method"] == "Target.detachedFromTarget" && event["sessionId"] == second
+        }));
+        let created = tab_event(&mut engine, TabEventKind::Created, tab(4));
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["sessionId"], first);
+    }
+
+    #[test]
+    fn auto_attach_counts_explicit_pages_only_for_the_same_parent() {
+        let mut engine = engine();
+        let browser = open_browser(&mut engine);
+        let explicit = attach(&mut engine, "T1");
+        let root = set_auto_attach(&mut engine, None, true);
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0]["params"]["targetInfo"]["targetId"], "T2");
+        let reset = engine.reset_browser_state();
+        let pages = set_auto_attach(&mut engine, Some(&browser), true);
+        assert_eq!(pages.len(), 2);
+        assert_ne!(attach(&mut engine, "T1"), explicit);
+        assert!(tab_event(&mut engine, TabEventKind::Updated, tab(1)).is_empty());
+        assert_eq!(engine.reset_browser_state(), reset);
     }
 
     #[test]
