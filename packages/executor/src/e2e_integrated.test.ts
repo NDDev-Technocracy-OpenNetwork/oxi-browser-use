@@ -3053,6 +3053,18 @@ document.addEventListener("keydown", (ev) => {
           soloPosts.push(password);
           return authHtml("Reauth Failed", '<p role="alert">Incorrect password</p>');
         }
+        if (pathname === "/reauth-material" && request.method === "GET") {
+          return authHtml(
+            "Synthetic confirmation",
+            `<section role="dialog">
+  <p>Continue to accept the new Terms of Service</p>
+  <form onsubmit="event.preventDefault();fetch('/decoy-clicked',{method:'POST'})">
+    <input type="password" autocomplete="current-password">
+    <button type="submit">Continue</button>
+  </form>
+</section>`,
+          );
+        }
         if (pathname === "/reauth-modal-kk" && request.method === "GET") {
           return authHtml(
             "Құпия сөзді растау",
@@ -3409,6 +3421,38 @@ document.addEventListener("keydown", (ev) => {
           });
           expect(decoyClicks).toBe(0);
           expect(modalKkPosts).toEqual(["SynthReauthSolo!5001"]);
+        } finally {
+          await closeAndVerify(session);
+        }
+      }
+
+      // Material text outside the form still belongs to the enclosing login dialog.
+      {
+        const session = await stack.open(chrome, "reauth-material");
+        try {
+          const reply = await stack.cli(
+            "session",
+            "login",
+            session.sessionId,
+            "--digest",
+            session.digest,
+            "--origin",
+            reauthSoloOrigin,
+            "--login-url",
+            `${reauthSoloOrigin}/reauth-material`,
+            "--authenticated-prefix",
+            "/reauth-ok",
+            "--purpose",
+            "Synthetic material prompt handoff",
+            ...stack.targetArgs(chrome),
+          );
+          recordedReports.push(reply);
+          expect(reply).toMatchObject({
+            outcome: "owner_handoff_required",
+            handoff_reason: "material_consent_required",
+            consent_accepted: false,
+          });
+          expect(decoyClicks).toBe(0);
         } finally {
           await closeAndVerify(session);
         }

@@ -3512,6 +3512,65 @@ describe("secret-isolated authorized login barrier", () => {
     }
   }, 10_000);
 
+  for (const change of ["pin", "regroup"]) {
+    test(`claiming a login tab by ${change} cancels the pending probe without further input`, async () => {
+      const { chrome } = await start();
+      const { proof, tabId } = await openSession(chrome);
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const send = chrome.api.debugger.sendCommand;
+      chrome.api.debugger.sendCommand = async (target, method, params) => {
+        if (method !== "Runtime.evaluate") return send(target, method, params);
+        started();
+        await pending;
+        return {
+          result: {
+            value: {
+              readyState: "complete",
+              anyPasswordInputCount: 1,
+              opaqueIframeCount: 0,
+              visiblePassword: { autofilled: true, x: 90, y: 90 },
+              visibleUsername: null,
+              submitButton: { x: 90, y: 180 },
+              consentGate: null,
+              mfaDetected: false,
+              loginRejected: false,
+            },
+          },
+        };
+      };
+      chrome.port.onMessage.emit({
+        type: "session_login",
+        request_id: "claim",
+        ...proof,
+        tab_id: tabId,
+        allowed_origin: "https://app.example",
+        login_url: "https://app.example/login",
+        authenticated_url_prefix: "/dashboard",
+        purpose: "Test ownership change",
+        timeout_ms: 5000,
+      });
+      await ready;
+      if (change === "pin") await chrome.api.tabs.update(tabId, { pinned: true });
+      else await chrome.api.tabs.group({ tabIds: [tabId] });
+      await settle();
+      release();
+      await settle();
+      expect(chrome.attached.has(tabId)).toBe(false);
+      expect(chrome.commands.some(({ method }) => method.startsWith("Input."))).toBe(false);
+      expect(chrome.port.ofType("session_login_result").at(-1)?.error).toBeDefined();
+      await host(chrome, { type: "session_close", ...proof, reason: "normal" });
+      expect(chrome.tabs.get(tabId)?.url).toBe("https://app.example/login");
+      expect(chrome.liveTabIds()).toContain(tabId);
+    });
+  }
+
   test("keeps zero-gap blind barrier during abort cleanup, preserves shield on surviving stuck close tabs, and aborts active login on host policy disable", async () => {
     // 4a. Zero-gap barrier while abortSessionLogin cleanup (debugger.detach) is in flight on host policy disable
     {

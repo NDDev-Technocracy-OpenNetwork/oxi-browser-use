@@ -69,3 +69,7 @@ When the extension receives an ephemeral host-resolved credential:
 3. **Hit-tested focus & `Input.insertText` only:** The extension clicks the center of visible inputs, confirms unoccluded active focus via non-secret hit-test and `deepActiveElement` checks, selects/clears via non-secret DOM selection + `Backspace`, and types via CDP `Input.insertText`. Passwords are never embedded in `Runtime.evaluate` JS source, and `input[type="password"].value` / `.value.length` are never read.
 4. **No security control bypass:** MFA, OTP (`autocomplete="one-time-code"`), WebAuthn/passkey, biometric, CAPTCHA, and material consent prompts always fail closed to `owner_handoff_required` while keeping the blind CDP barrier armed. Submission is attempted at most once per step to prevent credential-spam loops.
 5. **Metadata-only reporting:** `AuthorizedLoginReport` adds only optional non-secret `credential_source` (`"resolver"` | `"native_autofill"` | `"none"`) and `credential_id` metadata fields.
+
+During login, visible material terms in a form, its dialog or the selected submit control require owner handoff. A routine grant is specific to its approved origin, scope and label. A second origin needs its own grant.
+
+Temporary tab activation is limited to verified tabs of the same session in the already focused window. The extension restores the previous session tab only after a confirmed change and only while the selection and ownership still match. A later tab or window choice takes precedence.

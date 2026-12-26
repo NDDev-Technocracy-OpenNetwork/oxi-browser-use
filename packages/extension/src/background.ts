@@ -385,6 +385,12 @@ export class ExtensionController {
       onReleased: (sessionId, tabId) => {
         this.tabReleased(sessionId, tabId);
       },
+      onClaimed: (sessionId, tabId) => {
+        if (!this.activeLogins.has(sessionId)) return;
+        this.abortSessionLogin(sessionId);
+        // Login attaches directly, so a tracked attachment may not exist.
+        this.supervisor.detachStrict(tabId).catch(logFailure);
+      },
       onReplaced: (sessionId, oldTabId, newTabId) => {
         this.tabReleased(sessionId, oldTabId);
         if (this.blindLoginSessions.has(sessionId)) {
@@ -1706,6 +1712,8 @@ export class ExtensionController {
 
       const result = await runAuthorizedLogin(request, targetTabId, createdForLogin, {
         api: this.api,
+        ownedTabIds: () => this.groups.tabIds(sessionId),
+        ownsLiveTab: (tab) => this.groups.ownsLiveTab(sessionId, tab),
         protectedDomains: this.settings.protectedDomains,
         signal: abort.signal,
         detachStrict: (id) => this.supervisor.detachStrict(id),
@@ -1718,6 +1726,9 @@ export class ExtensionController {
       });
 
       const { report } = result;
+      if (abort.signal.aborted || !this.groups.owns(sessionId, report.tab_id)) {
+        throw new ExtensionError("browser_unavailable", "login tab released");
+      }
       if (report.outcome === "owner_handoff_required") {
         // Shield ALL auth-involved tabs (report.tab_id, targetTabId, and any remaining live
         // spawned popups) in pendingLoginHandoffTabs BEFORE clearing blindLoginTabs.
@@ -1837,10 +1848,15 @@ export class ExtensionController {
             this.pendingLoginHandoffTabs.set(cleanupTabId, handoffScope);
           }
         } else {
-          const updated = await this.api.tabs
-            .update(cleanupTabId, { url: "about:blank" })
-            .then(() => true)
-            .catch(() => false);
+          // A pin or move can already be visible before the ownership queue has drained.
+          const live = await this.call(this.api.tabs.get(cleanupTabId)).catch(() => undefined);
+          const updated =
+            live !== undefined &&
+            this.groups.ownsLiveTab(sessionId, live) &&
+            (await this.api.tabs
+              .update(cleanupTabId, { url: "about:blank" })
+              .then(() => true)
+              .catch(() => false));
           const committed = updated ? await this.waitForBlankCommit(cleanupTabId) : false;
           if (!committed && this.groups.owns(sessionId, cleanupTabId)) {
             await this.groups.closeTab(sessionId, cleanupTabId).catch(() => undefined);

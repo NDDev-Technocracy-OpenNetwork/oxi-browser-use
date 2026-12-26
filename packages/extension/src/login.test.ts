@@ -177,6 +177,12 @@ describe("evaluateConsentGate", () => {
 });
 
 function setupRunner(chrome: FakeChrome, popups: number[] = []) {
+  // Model a foreground fixture unless a test supplied its own selection.
+  const first = chrome.liveTabIds()[0];
+  if (first !== undefined && ![...chrome.tabs.values()].some((tab) => tab.active)) {
+    const tab = chrome.tabs.get(first);
+    if (tab !== undefined) tab.active = true;
+  }
   const closedTabs: number[] = [];
   const detachedTabs: number[] = [];
   return {
@@ -184,6 +190,9 @@ function setupRunner(chrome: FakeChrome, popups: number[] = []) {
     detachedTabs,
     deps: {
       api: chrome.api,
+      ownedTabIds: () => chrome.liveTabIds(),
+      ownsLiveTab: (tab: { id?: number; pinned?: boolean }) =>
+        tab.id !== undefined && !tab.pinned && chrome.tabs.has(tab.id),
       protectedDomains: ["bank.example"],
       signal: new AbortController().signal,
       detachStrict: async (tabId: number) => {
@@ -338,6 +347,42 @@ describe("runAuthorizedLogin state machine", () => {
     expect(report.handoff_reason).toBe("account_picker_required");
     expect(report.autofill_used).toBe(false);
     expect(chrome.commands.some((cmd) => cmd.method === "Input.dispatchMouseEvent")).toBe(false);
+  });
+
+  test("hands off when material terms appear after username entry and before submit", async () => {
+    const chrome = new FakeChrome();
+    const tabId = chrome.openUserTab("about:blank");
+    let entered = false;
+    let submits = 0;
+    chrome.respondToCommand = (method, params) => {
+      if (method === "Input.insertText") entered = true;
+      if (
+        method === "Input.dispatchMouseEvent" &&
+        params.type === "mouseReleased" &&
+        params.y === 160
+      )
+        submits++;
+      if (method !== "Runtime.evaluate") return {};
+      return {
+        result: {
+          value: makeProbe({
+            visibleUsername: { value: "", x: 100, y: 80 },
+            submitButton: entered ? null : { x: 100, y: 160 },
+            consentGate: entered ? { isModal: true, containerText: "payment", buttons: [] } : null,
+          }),
+        },
+      };
+    };
+    const { report } = await runAuthorizedLogin(
+      baseRequest({ accountHint: "synthetic" }),
+      tabId,
+      true,
+      setupRunner(chrome).deps,
+    );
+    expect(entered).toBe(true);
+    expect(submits).toBe(0);
+    expect(report.handoff_reason).toBe("material_consent_required");
+    expect(report.consent_accepted).toBe(false);
   });
 
   test("completes 2-step username-then-password flow with account_hint and native autofill", async () => {
@@ -723,6 +768,73 @@ describe("runAuthorizedLogin state machine", () => {
     expect(accepted).toBe(true);
   });
 
+  describe("inline routine consent across login origins", () => {
+    const idpOrigin = "https://idp.example";
+    const idpGrant = consentGrant({ origin: idpOrigin });
+
+    async function runPrompts(secondOrigin: string, allowedRoutineConsents: RoutineConsentGrant[]) {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      const clickedOrigins: string[] = [];
+      chrome.respondToCommand = (method, params) => {
+        const tab = chrome.tabs.get(tabId);
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased" && tab?.url) {
+          clickedOrigins.push(new URL(tab.url).origin);
+          tab.url = clickedOrigins.length === 1 ? `${secondOrigin}/confirm` : `${ORIGIN}/dashboard`;
+        }
+        if (method === "Runtime.evaluate") {
+          if (String(params.expression ?? "").includes("oxi-consent-hit-test")) {
+            return { result: { value: { ok: true, reason: "ok", label: "Continue" } } };
+          }
+          const consentGate =
+            tab?.url === `${ORIGIN}/dashboard`
+              ? null
+              : {
+                  isModal: false,
+                  containerText: "Keep this browser session active",
+                  buttons: [{ label: "Continue", x: 100, y: 180 }],
+                };
+          return { result: { value: makeProbe({ consentGate }) } };
+        }
+        return {};
+      };
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({
+          loginUrl: `${idpOrigin}/login`,
+          allowedAuthOrigins: [idpOrigin],
+          allowedRoutineConsents,
+        }),
+        tabId,
+        true,
+        deps,
+      );
+      return { report, clickedOrigins };
+    }
+
+    test("clicks identical prompts once per granted origin in the same tab", async () => {
+      const { report, clickedOrigins } = await runPrompts(ORIGIN, [idpGrant, consentGrant()]);
+      expect(clickedOrigins).toEqual([idpOrigin, ORIGIN]);
+      expect(report.outcome).toBe("authenticated");
+      expect(report.consent_accepted).toBe(true);
+    });
+
+    test("hands off a repeated prompt on another path of the same origin", async () => {
+      const { report, clickedOrigins } = await runPrompts(idpOrigin, [idpGrant]);
+      expect(clickedOrigins).toEqual([idpOrigin]);
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+    });
+
+    test("never clicks on an allowed login origin with only another origin's grant", async () => {
+      const { report, clickedOrigins } = await runPrompts(ORIGIN, [consentGrant()]);
+      expect(clickedOrigins).toEqual([]);
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+      expect(report.consent_accepted).toBe(false);
+    });
+  });
+
   test("fails closed on unmatched inline consent on authenticated_url_prefix even without material keywords", async () => {
     const chrome = new FakeChrome();
     const tabId = chrome.openUserTab(`${ORIGIN}/dashboard`);
@@ -821,6 +933,89 @@ describe("runAuthorizedLogin state machine", () => {
     expect(report.handoff_reason).toBe("login_rejected");
     expect(chrome.attached.size).toBe(0);
   });
+
+  for (const scenario of [
+    "restore",
+    "user tab",
+    "user window",
+    "switch away",
+    "switch away and back",
+    "switch windows",
+    "activation rejected",
+    "prior pinned",
+  ]) {
+    test(`login focus ownership: ${scenario}`, async () => {
+      const chrome = new FakeChrome();
+      const primary = chrome.openUserTab("about:blank");
+      const prior = chrome.openUserTab("about:blank");
+      const later = chrome.openUserTab("about:blank");
+      await chrome.api.tabs.update(prior, { active: true });
+      if (scenario === "user window") chrome.focusedWindowId = 2;
+      const owned = scenario === "user tab" ? [primary] : [primary, prior];
+      const { deps } = setupRunner(chrome);
+      const update = chrome.api.tabs.update;
+      const get = chrome.api.tabs.get;
+      const reads: number[] = [];
+      chrome.api.tabs.get = async (id) => {
+        reads.push(id);
+        return get(id);
+      };
+      const changes: number[] = [];
+      const query = chrome.api.tabs.query;
+      let globalQueries = 0;
+      chrome.api.tabs.query = async (filter) => {
+        globalQueries++;
+        return query(filter);
+      };
+      chrome.api.tabs.update = async (id, options) => {
+        if (options.active) {
+          changes.push(id);
+          if (scenario === "activation rejected") throw new Error("activation refused");
+        }
+        await update(id, options);
+      };
+      let nowMs = 0;
+      chrome.respondToCommand = (method) => {
+        if (method !== "Runtime.evaluate") return {};
+        nowMs += 5;
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: false, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      };
+      const { report } = await runAuthorizedLogin(baseRequest(), primary, false, {
+        ...deps,
+        now: () => nowMs,
+        ownedTabIds: () => owned,
+        ownsLiveTab: (tab) => tab.id !== undefined && owned.includes(tab.id) && !tab.pinned,
+        detachStrict: async (id) => {
+          await deps.detachStrict(id);
+          if (scenario.startsWith("switch away")) await update(later, { active: true });
+          if (scenario === "switch away and back") await update(primary, { active: true });
+          if (scenario === "switch windows") await chrome.api.windows.update(2, { focused: true });
+          if (scenario === "prior pinned") await update(prior, { pinned: true });
+        },
+      });
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(globalQueries).toBe(0);
+      expect(reads.every((id) => owned.includes(id))).toBe(true);
+      const untouched = scenario === "user tab" || scenario === "user window";
+      expect(changes).toEqual(
+        scenario === "restore" ? [primary, prior] : untouched ? [] : [primary],
+      );
+      expect(chrome.focusedWindowId).toBe(
+        scenario === "user window" || scenario === "switch windows" ? 2 : 1,
+      );
+      expect(chrome.commands.some((cmd) => cmd.method === "Page.bringToFront")).toBe(false);
+      expect(chrome.focusEvents.tabActivated.listenerCount).toBe(0);
+      expect(chrome.focusEvents.windowFocusChanged.listenerCount).toBe(0);
+    });
+  }
 
   test("selects single saved credential via native Views popup sequence without reading password", async () => {
     const chrome = new FakeChrome();
@@ -1477,7 +1672,122 @@ function runProbeExpression(expression: string, doc: object): Record<string, unk
   }) as Record<string, unknown>;
 }
 
+function probeLoginContainer(
+  modal: boolean,
+  text: string,
+  { label = "Continue", aria = "", usernameOnly = false, hidden = false, adjacent = false } = {},
+) {
+  const submit = makeMockHitEl("BUTTON", {
+    text: label,
+    attrs: { type: "submit", "aria-label": aria },
+  });
+  const input = {
+    ...makeMockHitEl("INPUT"),
+    type: usernameOnly ? "email" : "password",
+    form: null as object | null,
+    matches: (selector: string) => selector === ":-webkit-autofill",
+    closest: () => null,
+    get value(): never {
+      throw new Error("Login value accessed");
+    },
+  };
+  const lockedUsername = {
+    ...makeMockHitEl("INPUT", { attrs: { name: "username" } }),
+    type: "hidden",
+    get value(): never {
+      throw new Error("Locked username accessed");
+    },
+  };
+  const hiddenButton = makeMockHitEl("BUTTON", { text: "Accept terms", opacity: "0" });
+  const container = {
+    ...makeMockHitEl(modal ? "DIALOG" : "FORM", { text }),
+    textContent: hidden ? "Accept terms" : text,
+    contains: (node: unknown) => node === input || node === submit,
+    querySelectorAll: (sel: string) => {
+      if (sel === "input") return [input];
+      if (!adjacent && sel.includes("button")) return hidden ? [hiddenButton, submit] : [submit];
+      return [];
+    },
+  };
+  if (!modal) input.form = container;
+  return runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, {
+    readyState: "complete",
+    body: { innerText: "Unrelated billing information" },
+    elementFromPoint: () => submit,
+    querySelector: (sel: string) => (sel === "form" ? input.form : null),
+    querySelectorAll: (sel: string) => {
+      if (sel === "input") return usernameOnly ? [lockedUsername, input] : [input];
+      if (modal && sel.includes("dialog[open]")) return [container];
+      if (sel.includes('button[type="submit"]')) return [submit];
+      return [];
+    },
+  });
+}
+
 describe("non-secret DOM probe expressions", () => {
+  test("material login form submit outside the form also blocks submission", () => {
+    const probe = probeLoginContainer(false, "Sign in", {
+      label: "Continue and grant new permissions",
+      adjacent: true,
+    });
+    expect(probe.consentGate).toEqual({
+      isModal: false,
+      containerText: "new permission",
+      buttons: [],
+    });
+    expect(probe.submitButton).toBeNull();
+  });
+
+  for (const modal of [true, false]) {
+    const kind = modal ? "dialog" : "form";
+    test(`material login ${kind} text overrides a routine grant without exposing the prompt`, async () => {
+      const text = `Keep this browser session active ${".".repeat(2000)} New TERMS_of-Service private-marker`;
+      const probe = probeLoginContainer(modal, text);
+      expect(probe.consentGate).toEqual({
+        isModal: modal,
+        containerText: "terms of service",
+        buttons: [],
+      });
+      expect(probe.submitButton).toBeNull();
+      expect(JSON.stringify(probe)).not.toContain("private-marker");
+
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate" ? { result: { value: probe } } : {};
+      const { report } = await runAuthorizedLogin(
+        baseRequest({ allowedRoutineConsents: [consentGrant()] }),
+        tabId,
+        true,
+        setupRunner(chrome).deps,
+      );
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+      expect(report.consent_accepted).toBe(false);
+      expect(chrome.commands.some((cmd) => cmd.method.startsWith("Input."))).toBe(false);
+    });
+
+    test(`material login ${kind} button blocks even without visible prompt text`, () => {
+      for (const button of [
+        { aria: "Continue and grant_admin private-marker" },
+        { label: "Continue and accept terms private-marker" },
+      ]) {
+        const probe = probeLoginContainer(modal, "", { usernameOnly: true, ...button });
+        expect(probe.consentGate).toMatchObject({ isModal: modal, buttons: [] });
+        expect(probe.submitButton).toBeNull();
+        expect(JSON.stringify(probe)).not.toContain("private-marker");
+      }
+    });
+
+    test(`ordinary login ${kind} ignores hidden and unrelated material terms`, () => {
+      for (const text of ["", "Sign in to Coffee Feedback. Stay signed in?"]) {
+        const probe = probeLoginContainer(modal, text, { hidden: true });
+        expect(probe.consentGate).toBeNull();
+        expect(probe.submitButton).toEqual({ x: 150, y: 220 });
+      }
+    });
+  }
+
   test("treats password-toggled autocomplete=current-password/new-password inputs as password inputs and never reads their values", () => {
     const form = { querySelectorAll: () => [] };
     const doc = makeMockDomDocument([
