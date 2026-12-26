@@ -179,7 +179,10 @@ struct SharedState {
     logs: VecDeque<CapturedPageLog>,
     attached_targets: BTreeMap<String, AttachedTargetInfo>,
     default_session_id: Option<String>,
+    main_frame_id: Option<String>,
     current_url: String,
+    // Same-document navigations let load waiters query readiness without expiring refs.
+    load_epoch: u64,
     nav_epoch: u64,
     dom_content_loaded: bool,
     load_event_fired: bool,
@@ -194,12 +197,75 @@ impl SharedState {
             logs: VecDeque::with_capacity(log_capacity.max(10)),
             attached_targets: BTreeMap::new(),
             default_session_id: None,
+            main_frame_id: None,
             current_url: String::new(),
+            load_epoch: 0,
             nav_epoch: 0,
             dom_content_loaded: false,
             load_event_fired: false,
             inflight: HashMap::new(),
             last_network_activity: Instant::now(),
+        }
+    }
+
+    fn is_page_child(&self, child: &AttachedTargetInfo) -> bool {
+        let Some(main) = self.default_session_id.as_deref() else {
+            return false;
+        };
+        let mut parent = child.parent_session_id.as_deref();
+        for _ in 0..self.attached_targets.len() {
+            let Some(sid) = parent else { return false };
+            if sid == main {
+                return true;
+            }
+            parent = self
+                .attached_targets
+                .get(sid)
+                .and_then(|t| t.parent_session_id.as_deref());
+        }
+        false
+    }
+
+    fn observe_navigation(
+        &mut self,
+        session: Option<&str>,
+        frame: Option<&str>,
+        url: &str,
+        same_document: bool,
+    ) {
+        let default = self.default_session_id.as_deref();
+        if let Some(sid) = session
+            && Some(sid) != default
+        {
+            // An OOPIF root may include parentId. Nested frames in that session must
+            // not overwrite its URL, which is part of the persisted ref identity.
+            if let Some(target) = self.attached_targets.get_mut(sid)
+                && target.target_type == "iframe"
+                && frame == Some(target.target_id.as_str())
+            {
+                url.clone_into(&mut target.url);
+            }
+            return;
+        }
+
+        let target = default.and_then(|sid| self.attached_targets.get_mut(sid));
+        if same_document {
+            // Unlike frameNavigated, navigatedWithinDocument has no parentId.
+            let root = self
+                .main_frame_id
+                .as_deref()
+                .or_else(|| target.as_ref().map(|t| t.target_id.as_str()));
+            if frame.is_none() || frame != root {
+                return;
+            }
+        } else {
+            self.main_frame_id = frame.map(str::to_owned);
+            self.nav_epoch = self.nav_epoch.saturating_add(1);
+        }
+        self.load_epoch = self.load_epoch.saturating_add(1);
+        url.clone_into(&mut self.current_url);
+        if let Some(target) = target {
+            url.clone_into(&mut target.url);
         }
     }
 
@@ -467,12 +533,25 @@ impl CdpClient {
         let mut state = self.lock_state();
         if state.default_session_id.as_ref() != Some(&session_id) {
             state.nav_epoch = state.nav_epoch.saturating_add(1);
+            state.main_frame_id = None;
             state.default_session_id = Some(session_id);
         }
     }
 
     pub(crate) fn navigation_epoch(&self) -> u64 {
         self.lock_state().nav_epoch
+    }
+
+    // Already-loaded pages need not emit frameNavigated after attachment.
+    pub(crate) fn remember_main_frame(&self, session: Option<&str>, frame: &Value) {
+        let mut state = self.lock_state();
+        if state.default_session_id.as_deref() == session && state.main_frame_id.is_none() {
+            state.main_frame_id = frame
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+        }
     }
 
     // Flat session IDs belong to one connection. A persisted child ref can
@@ -482,7 +561,6 @@ impl CdpClient {
             return None;
         }
         let state = self.lock_state();
-        let main = state.default_session_id.as_deref()?;
         let mut matches = state
             .attached_targets
             .values()
@@ -491,18 +569,7 @@ impl CdpClient {
         if matches.next().is_some() || child.url != url {
             return None;
         }
-        let mut parent = child.parent_session_id.as_deref()?;
-        for _ in 0..state.attached_targets.len() {
-            if parent == main {
-                return Some(child.session_id.clone());
-            }
-            parent = state
-                .attached_targets
-                .get(parent)?
-                .parent_session_id
-                .as_deref()?;
-        }
-        None
+        state.is_page_child(child).then(|| child.session_id.clone())
     }
 
     /// Return all currently attached target sessions tracked by this client.
@@ -519,16 +586,40 @@ impl CdpClient {
     #[must_use]
     pub fn child_iframe_sessions(&self) -> Vec<AttachedTargetInfo> {
         let guard = self.lock_state();
-        let default_sid = guard.default_session_id.as_deref();
         guard
             .attached_targets
             .values()
-            .filter(|target| {
-                Some(target.session_id.as_str()) != default_sid
-                    && (target.target_type == "iframe" || target.parent_session_id.is_some())
-            })
+            .filter(|target| target.target_type == "iframe" && guard.is_page_child(target))
             .cloned()
             .collect()
+    }
+
+    /// Subscribe before sampling the child so a navigation since attachment is visible
+    /// even if it happened before the first snapshot enabled the Page domain.
+    pub(crate) async fn refresh_child_frame(
+        &self,
+        child: &AttachedTargetInfo,
+    ) -> Option<AttachedTargetInfo> {
+        let sid = Some(child.session_id.as_str());
+        let _ = self.send_on_session(sid, "Page.enable", json!({})).await;
+        let tree = self
+            .send_on_session(sid, "Page.getFrameTree", json!({}))
+            .await
+            .ok();
+        let mut state = self.lock_state();
+        let live = state.attached_targets.get_mut(&child.session_id)?;
+        if live.target_id != child.target_id {
+            return None;
+        }
+        // A navigation event consumed while awaiting the reply takes precedence.
+        if live.url == child.url
+            && let Some(frame) = tree.as_ref().and_then(|t| t.pointer("/frameTree/frame"))
+            && frame.get("id").and_then(Value::as_str) == Some(live.target_id.as_str())
+            && let Some(url) = frame_url(frame)
+        {
+            live.url = url;
+        }
+        Some(live.clone())
     }
 
     /// Return the last observed main-frame URL (raw; callers must scrub before logging).
@@ -557,7 +648,7 @@ impl CdpClient {
     pub(crate) fn load_tracker_snapshot(&self) -> LoadTrackerSnapshot {
         let guard = self.lock_state();
         LoadTrackerSnapshot {
-            nav_epoch: guard.nav_epoch,
+            nav_epoch: guard.load_epoch,
             dom_content_loaded: guard.dom_content_loaded,
             load_event_fired: guard.load_event_fired,
             inflight_urls: guard.inflight.values().map(|req| req.url.clone()).collect(),
@@ -578,7 +669,7 @@ impl CdpClient {
         guard.nav_epoch = guard.nav_epoch.saturating_add(1);
         guard.dom_content_loaded = false;
         guard.load_event_fired = false;
-        guard.nav_epoch
+        guard.load_epoch
     }
 
     /// Attach to the session's active `"page"` target and enable core inspection domains.
@@ -1090,6 +1181,7 @@ fn handle_cdp_event(
                 state.attached_targets.remove(sid);
                 if state.default_session_id.as_deref() == Some(sid) {
                     state.nav_epoch = state.nav_epoch.saturating_add(1);
+                    state.main_frame_id = None;
                     state.default_session_id = None;
                 }
             }
@@ -1116,17 +1208,24 @@ fn handle_cdp_event(
             let is_default_session = event_session_id.is_none()
                 || state.default_session_id.as_deref() == event_session_id;
             let is_main_frame = params.pointer("/frame/parentId").is_none_or(Value::is_null);
-            if is_default_session
-                && is_main_frame
-                && let Some(url) = params.pointer("/frame/url").and_then(Value::as_str)
+            if (!is_default_session || is_main_frame)
+                && let Some(frame) = params.get("frame")
+                && let Some(url) = frame_url(frame)
             {
-                url.clone_into(&mut state.current_url);
-                state.nav_epoch = state.nav_epoch.saturating_add(1);
-                if let Some(sid) = &state.default_session_id
-                    && let Some(target) = state.attached_targets.get_mut(sid)
-                {
-                    url.clone_into(&mut target.url);
-                }
+                let id = frame
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                state.observe_navigation(event_session_id, id, &url, false);
+            }
+        }
+        "Page.navigatedWithinDocument" => {
+            if let Some(url) = params.get("url").and_then(Value::as_str) {
+                let id = params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                state.observe_navigation(event_session_id, id, url, true);
             }
         }
         "Page.domContentEventFired" => {
@@ -1403,6 +1502,15 @@ fn duration_to_u64_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+// CDP Frame splits off the fragment, while navigatedWithinDocument supplies a full URL.
+pub(crate) fn frame_url(frame: &Value) -> Option<String> {
+    let mut url = frame.get("url")?.as_str()?.to_owned();
+    if let Some(fragment) = frame.get("urlFragment").and_then(Value::as_str) {
+        url.push_str(fragment);
+    }
+    Some(url)
+}
+
 /// Collect unique frame IDs from a `Page.getFrameTree` response payload.
 pub(crate) fn collect_frame_tree_children(
     frame_tree: &Value,
@@ -1426,11 +1534,7 @@ fn walk_frame_tree_node(node: &Value, out: &mut Vec<(String, String, Option<Stri
         if let Some(frame) = child.get("frame")
             && let Some(id) = frame.get("id").and_then(Value::as_str)
         {
-            let url = frame
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let url = frame_url(frame).unwrap_or_default();
             let name = frame
                 .get("name")
                 .and_then(Value::as_str)
@@ -1439,5 +1543,222 @@ fn walk_frame_tree_node(node: &Value, out: &mut Vec<(String, String, Option<Stri
             out.push((id.to_owned(), url, name));
         }
         walk_frame_tree_node(child, out);
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use crate::page::{PageEngine, SnapshotOptions};
+
+    const MAIN: &str = "https://app.example/";
+    const CHILD: &str = "https://widget.example/";
+
+    fn client(child_url: &str) -> (CdpClient, mpsc::Receiver<OutboundMsg>) {
+        let mut state = SharedState::new(10);
+        for (parent, sid, id, kind, url) in [
+            (None, "main", "page", "page", MAIN),
+            (Some("main"), "child", "widget", "iframe", child_url),
+            (None, "other", "other-page", "page", MAIN),
+            (Some("other"), "foreign", "foreign-widget", "iframe", CHILD),
+        ] {
+            handle_cdp_event(
+                &mut state,
+                parent,
+                "Target.attachedToTarget",
+                &json!({
+                    "sessionId": sid, "targetInfo": {"targetId":id, "type":kind, "url":url}
+                }),
+            );
+        }
+        state.default_session_id = Some("main".into());
+        let (cmd_tx, rx) = mpsc::channel(8);
+        let client = CdpClient {
+            cmd_tx,
+            next_id: AtomicU64::new(1),
+            command_timeout: DEFAULT_CDP_COMMAND_TIMEOUT,
+            closed: Arc::new(AtomicBool::new(false)),
+            token: RedactedToken(String::new()),
+            state: Arc::new(Mutex::new(state)),
+            state_notify: Arc::new(Notify::new()),
+            _io_task: tokio::spawn(async {}),
+        };
+        (client, rx)
+    }
+
+    fn check_child_navigation(method: &str, params: Value) {
+        let (client, _) = client(CHILD);
+        let epoch = client.navigation_epoch();
+        assert_eq!(
+            client.child_session_for_ref("widget", CHILD).as_deref(),
+            Some("child")
+        );
+        handle_cdp_event(&mut client.lock_state(), Some("child"), method, &params);
+        assert_eq!(
+            client.child_session_for_ref("widget", CHILD),
+            None,
+            "{method}"
+        );
+        assert_eq!(
+            client
+                .child_session_for_ref("widget", "https://widget.example/next")
+                .as_deref(),
+            Some("child")
+        );
+        assert_eq!(client.current_url(), MAIN);
+        assert_eq!(client.navigation_epoch(), epoch);
+    }
+
+    #[tokio::test]
+    async fn child_commit_rejects_only_the_old_frame_url() {
+        check_child_navigation(
+            "Page.frameNavigated",
+            json!({"frame":{"id":"widget","parentId":"page","url":"https://widget.example/next"}}),
+        );
+    }
+
+    #[tokio::test]
+    async fn child_history_rejects_only_the_old_frame_url() {
+        check_child_navigation(
+            "Page.navigatedWithinDocument",
+            json!({"frameId":"widget","url":"https://widget.example/next"}),
+        );
+    }
+
+    #[tokio::test]
+    async fn same_document_tracks_the_main_frame_without_expiring_its_nodes() {
+        let (client, _) = client(CHILD);
+        let mut state = client.lock_state();
+        let full = json!({"frame":{"id":"root","url":MAIN}});
+        handle_cdp_event(&mut state, Some("main"), "Page.frameNavigated", &full);
+        let epoch = state.nav_epoch;
+        let next = "https://app.example/#next";
+        handle_cdp_event(
+            &mut state,
+            Some("main"),
+            "Page.navigatedWithinDocument",
+            &json!({"frameId":"root","url":next}),
+        );
+        assert_eq!(state.current_url, next);
+        assert_eq!(state.attached_targets["main"].url, next);
+        assert_eq!(state.nav_epoch, epoch);
+        handle_cdp_event(&mut state, None, "Page.frameNavigated", &full);
+        assert_eq!(state.current_url, MAIN);
+        assert!(state.nav_epoch > epoch);
+    }
+
+    #[tokio::test]
+    async fn same_document_navigation_unblocks_readiness_without_faking_load() {
+        let (client, _) = client(CHILD);
+        let baseline = client.prepare_for_navigation();
+        handle_cdp_event(
+            &mut client.lock_state(),
+            Some("main"),
+            "Page.navigatedWithinDocument",
+            &json!({"frameId":"page","url":"https://app.example/#next"}),
+        );
+        let load = client.load_tracker_snapshot();
+        assert!(load.nav_epoch > baseline);
+        assert!(!load.dom_content_loaded && !load.load_event_fired);
+    }
+
+    #[tokio::test]
+    async fn other_sessions_and_nested_frames_cannot_change_the_target_urls() {
+        let (client, _) = client(CHILD);
+        let mut state = client.lock_state();
+        for (session, frame) in [
+            (Some("other"), "page"),
+            (Some("other"), "widget"),
+            (Some("child"), "nested"),
+            (Some("main"), "nested"),
+            (None, "nested"),
+            (Some("gone"), "widget"),
+        ] {
+            handle_cdp_event(
+                &mut state,
+                session,
+                "Page.navigatedWithinDocument",
+                &json!({"frameId":frame,"url":"https://other.example/"}),
+            );
+            handle_cdp_event(
+                &mut state,
+                session,
+                "Page.frameNavigated",
+                &json!({"frame":{"id":frame,"parentId":"outer","url":"https://other.example/"}}),
+            );
+        }
+        assert_eq!(state.current_url, MAIN);
+        assert_eq!(state.attached_targets["main"].url, MAIN);
+        assert_eq!(state.attached_targets["child"].url, CHILD);
+        assert_eq!(state.nav_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_subscribes_before_reading_the_current_child_url() -> Result<(), PageError> {
+        let (client, mut rx) = client("");
+        let engine = PageEngine::from_client(client);
+        let mut subscribed = false;
+        let fresh = "https://widget.example/#ready";
+        let respond = async {
+            while let Some(OutboundMsg::Send {
+                method,
+                payload,
+                reply_tx,
+                ..
+            }) = rx.recv().await
+            {
+                let msg: Value = serde_json::from_str(&payload).unwrap_or_default();
+                assert!(matches!(msg["sessionId"].as_str(), Some("main" | "child")));
+                let child = msg["sessionId"] == "child";
+                let result = match method.as_str() {
+                    "Page.enable" if child => {
+                        subscribed = true;
+                        json!({})
+                    }
+                    "Page.getFrameTree" if child => {
+                        assert!(subscribed);
+                        json!({"frameTree":{"frame":{"id":"widget","url":CHILD,"urlFragment":"#ready"}}})
+                    }
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root","url":MAIN}}}),
+                    "Accessibility.getFullAXTree" => json!({"nodes":[{
+                        "nodeId":"1","role":{"value":"button"},"name":{"value":"Save"},"backendDOMNodeId":42
+                    }]}),
+                    _ => json!({}),
+                };
+                let _ = reply_tx.send(Ok(result));
+            }
+        };
+        let snapshot = tokio::select! {
+            result = engine.snapshot(SnapshotOptions::default()) => result?,
+            () = respond => return Err(PageError::Closed("test channel closed".into())),
+        };
+        assert!(subscribed);
+        assert_eq!(snapshot.refs["e2"].frame_url.as_deref(), Some(fresh));
+        assert_eq!(
+            engine
+                .client()
+                .child_session_for_ref("widget", fresh)
+                .as_deref(),
+            Some("child")
+        );
+        for (session, frame, url) in [
+            ("main", "root", "https://app.example/route"),
+            ("child", "widget", "https://widget.example/changed"),
+        ] {
+            handle_cdp_event(
+                &mut engine.client().lock_state(),
+                Some(session),
+                "Page.navigatedWithinDocument",
+                &json!({"frameId":frame,"url":url}),
+            );
+        }
+        assert_eq!(engine.client().current_url(), "https://app.example/route");
+        assert!(engine.resolve_ref("e1").is_ok());
+        // A stale child must fail before even trying DOM.resolveNode.
+        tokio::select! {
+            result = engine.inspect_ref("e2") => assert!(matches!(result, Err(PageError::TargetNotFound(_)))),
+            _ = rx.recv() => return Err(PageError::Protocol("unexpected child command".into())),
+        }
+        Ok(())
     }
 }
