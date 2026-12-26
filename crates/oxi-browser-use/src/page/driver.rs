@@ -19,7 +19,6 @@ use tokio::sync::Mutex;
 
 use crate::control::{CONTROL_TIMEOUT, host_request};
 use crate::error::HostError;
-use crate::paths::{ensure_private_dir, write_atomic};
 use crate::wire::{HostReply, HostRequest};
 
 use super::actions::{
@@ -30,6 +29,10 @@ use super::cdp_client::{CdpClientConfig, LogLevel, LogSource, redact_session_tok
 use super::content::{CleanHtmlOptions, MarkdownExtractionOptions};
 use super::snapshot::SnapshotOptions;
 use super::{PageEngine, PageError};
+
+mod private_output;
+use private_output::PrivateOutput;
+pub use private_output::{validate_private_output_path, write_private_output_file};
 
 const MAX_READ_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -260,9 +263,11 @@ impl PageDriver for RustCdpPageDriver {
         request: PageScreenshotRequest,
     ) -> PageDriverFuture<'a, Result<PageScreenshotOutput, PageDriverError>> {
         Box::pin(async move {
-            if let Some(ref out) = request.output_path {
-                validate_private_output_path(Path::new(out))?;
-            }
+            let output = request
+                .output_path
+                .as_deref()
+                .map(|out| PrivateOutput::prepare(Path::new(out)))
+                .transpose()?;
             let endpoint = request.endpoint();
             let engine = self.get_or_connect(&endpoint).await?;
             let defaults = ScreenshotOptions::default();
@@ -297,10 +302,10 @@ impl PageDriver for RustCdpPageDriver {
             self.evict_if_closed(&endpoint, &engine).await;
             let shot = result.map_err(|err| map_page_error(err, &endpoint.session_token, None))?;
             let byte_len = shot.bytes.len();
-            let (output_path, base64) = match request.output_path {
-                Some(path_str) => {
-                    write_private_output_file(Path::new(&path_str), &shot.bytes)?;
-                    (Some(path_str), None)
+            let (output_path, base64) = match output {
+                Some(output) => {
+                    output.write(&shot.bytes)?;
+                    (request.output_path, None)
                 }
                 None => (None, Some(shot.base64)),
             };
@@ -633,96 +638,6 @@ pub fn map_page_error(err: PageError, token: &str, secret: Option<&str>) -> Page
     }
 }
 
-/// Validate a private artifact output path (no NUL bytes, no `..` path traversal, no symlinks).
-pub fn validate_private_output_path(path: &Path) -> Result<(), PageDriverError> {
-    let raw = path.as_os_str().as_bytes();
-    if raw.is_empty() || raw.contains(&0) {
-        return Err(PageDriverError::InvalidInput(
-            "output path must be non-empty and contain no NUL bytes".to_owned(),
-        ));
-    }
-    for component in path.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(PageDriverError::InvalidInput(
-                "refusing path traversal ('..') in output path".to_owned(),
-            ));
-        }
-    }
-    if path.file_name().is_none() {
-        return Err(PageDriverError::InvalidInput(
-            "output path must include a file name".to_owned(),
-        ));
-    }
-    if let Some(parent) = path.parent() {
-        validate_output_ancestors(parent)?;
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(PageDriverError::InvalidInput(
-                    "refusing to write output through a symlink".to_owned(),
-                ));
-            }
-            if !meta.file_type().is_file() {
-                return Err(PageDriverError::InvalidInput(
-                    "output path already exists and is not a regular file".to_owned(),
-                ));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(PageDriverError::InvalidInput(format!(
-                "cannot inspect output path: {err}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_output_ancestors(path: &Path) -> Result<(), PageDriverError> {
-    // symlink_metadata only checks the last component without following it.
-    let mut parent = PathBuf::new();
-    for component in path.components() {
-        parent.push(component);
-        match std::fs::symlink_metadata(&parent) {
-            Ok(meta) => {
-                let allowed_macos_tmp = cfg!(target_os = "macos") && parent == Path::new("/tmp");
-                if meta.file_type().is_symlink() && !allowed_macos_tmp {
-                    return Err(PageDriverError::InvalidInput(
-                        "refusing to write inside a symlinked parent directory".to_owned(),
-                    ));
-                }
-                if !meta.file_type().is_dir() && !allowed_macos_tmp {
-                    return Err(PageDriverError::InvalidInput(
-                        "output parent path is not a directory".to_owned(),
-                    ));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => {
-                return Err(PageDriverError::InvalidInput(format!(
-                    "cannot inspect output parent directory: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Atomically write `bytes` to `path` with private `0600` permissions, refusing symlinks and `..`
-/// path traversal.
-pub fn write_private_output_file(path: &Path, bytes: &[u8]) -> Result<(), PageDriverError> {
-    validate_private_output_path(path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !parent.exists()
-    {
-        ensure_private_dir(parent)
-            .map_err(|err| PageDriverError::Driver(format!("create output dir: {err}")))?;
-    }
-    write_atomic(path, bytes, 0o600)
-        .map_err(|err| PageDriverError::Driver(format!("write private output file: {err}")))
-}
-
 /// Read a bounded regular UTF-8 input file (for CLI `--previous-file` / `--refs-file`), refusing
 /// symlinks and `..` path traversal.
 pub fn read_safe_input_file(path: &Path) -> Result<String, PageDriverError> {
@@ -769,6 +684,70 @@ mod tests {
         ));
         std::fs::create_dir(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn private_output_rejects_changed_ancestor() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("identity")?;
+        let parent = root.join("parent");
+        let original = root.join("original");
+        std::fs::create_dir(&parent)?;
+        let path = parent.join("nested/result");
+        let output = PrivateOutput::prepare(&path)?;
+        std::fs::rename(&parent, &original)?;
+        std::fs::create_dir(&parent)?;
+        let result = output.write(b"sample");
+        let changed = parent.join("nested").try_exists()?;
+        let moved = original.join("nested").try_exists()?;
+        std::fs::remove_dir_all(root)?;
+        assert!(matches!(result, Err(PageDriverError::InvalidInput(_))));
+        assert!(!changed && !moved);
+        Ok(())
+    }
+
+    #[test]
+    fn private_output_rejects_changed_existing_parent() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("existing")?;
+        let parent = root.join("parent");
+        let original = root.join("original");
+        std::fs::create_dir(&parent)?;
+        let path = parent.join("result");
+        std::fs::write(&path, b"first")?;
+        let output = PrivateOutput::prepare(&path)?;
+        std::fs::rename(&parent, &original)?;
+        std::fs::create_dir(&parent)?;
+        std::fs::write(&path, b"second")?;
+        let result = output.write(b"sample");
+        assert!(matches!(result, Err(PageDriverError::InvalidInput(_))));
+        assert_eq!(std::fs::read(&path)?, b"second");
+        assert_eq!(std::fs::read(original.join("result"))?, b"first");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn private_output_relative_nested_atomic_replace() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+        let root = Path::new(".").join(format!("oxi-drv-relative-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let nested = root.join("one/two");
+        let path = nested.join("result");
+        validate_private_output_path(&path)?;
+        assert!(!root.join("one").try_exists()?);
+        write_private_output_file(&path, b"first")?;
+        let mut first = std::fs::File::open(&path)?;
+        write_private_output_file(&path, b"second")?;
+        let mut previous = Vec::new();
+        first.read_to_end(&mut previous)?;
+        assert_eq!(previous, b"first");
+        assert_eq!(std::fs::read(&path)?, b"second");
+        assert_eq!(std::fs::read_dir(&nested)?.count(), 1);
+        for dir in [root.join("one"), nested] {
+            assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
