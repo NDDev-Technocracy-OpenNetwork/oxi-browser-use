@@ -14,12 +14,13 @@ use oxi_browser_use::page::{
     BadgeCandidate, CapturedPageLog, CdpClient, CdpClientConfig, CleanHtmlOptions,
     GetLatestLogsOptions, LogLevel, LogSource, MarkdownExtractionOptions, PageEngine, PageError,
     RawAxNode, RawAxProperty, RawAxValue, RawDomNode, Rect, ScreenshotFormat, ScreenshotOptions,
-    SemanticDomNode, SemanticElementNode, SmartDiffKind, SnapshotOptions, StitchedAxFrame,
-    ViewportOverride, WS_CLOSE_ABNORMAL_SESSION, WS_CLOSE_NORMAL, WaitForPageLoadOptions,
-    build_dom_metadata_index, clean_html_string, compute_badge_placements, create_smart_diff,
-    decode_base64, filter_and_fold_logs, format_accessibility_snapshot, is_secret_input_descriptor,
-    normalize_snapshot_ref, read_png_dimensions, render_clean_html, render_semantic_markdown,
-    scrub_sensitive_text, truncate_utf8_bytes, validate_cdp_socket_path, validate_session_token,
+    SemanticDomNode, SemanticElementNode, SmartDiffKind, SnapshotOptions, SnapshotRefTarget,
+    StitchedAxFrame, ViewportOverride, WS_CLOSE_ABNORMAL_SESSION, WS_CLOSE_NORMAL,
+    WaitForPageLoadOptions, build_dom_metadata_index, clean_html_string, compute_badge_placements,
+    create_smart_diff, decode_base64, filter_and_fold_logs, format_accessibility_snapshot,
+    inspect_ref, is_secret_input_descriptor, normalize_snapshot_ref, read_png_dimensions,
+    render_clean_html, render_semantic_markdown, scrub_sensitive_text, truncate_utf8_bytes,
+    validate_cdp_socket_path, validate_session_token,
 };
 use oxi_browser_use::paths::ensure_private_dir;
 use oxi_browser_use_contract::{MAX_UNIX_SOCKET_PATH_BYTES, Refusal};
@@ -2310,7 +2311,17 @@ const ENTRY_ONE: &str = "11111111-1111-4111-8111-111111111111";
 const ENTRY_TWO: &str = "22222222-2222-4222-8222-222222222222";
 
 fn saved_ref_server(mode: &'static str, entry: &'static str) -> MockCdpServer {
-    let handler: MockHandler = Arc::new(move |call, _, events| {
+    MockCdpServer::start(SAMPLE_TOKEN, saved_ref_handler(mode, entry))
+}
+
+fn reads_history_entry(params: &Value) -> bool {
+    params["functionDeclaration"]
+        .as_str()
+        .is_some_and(|s| s.contains("currentEntry"))
+}
+
+fn saved_ref_handler(mode: &'static str, entry: &'static str) -> MockHandler {
+    Arc::new(move |call, _, events| {
         let url = "https://app.example/view";
         let params = &call.params;
         match call.method.as_str() {
@@ -2328,6 +2339,14 @@ fn saved_ref_server(mode: &'static str, entry: &'static str) -> MockCdpServer {
             }
             "Page.getFrameTree" => {
                 return Ok(json!({"frameTree":{"frame":{"id":"root","url":url}}}));
+            }
+            "Accessibility.getFullAXTree" if mode == "unlinked" => {
+                return Ok(json!({"nodes":[
+                    {"nodeId":"1","frameId":"root","role":{"value":"RootWebArea"},"childIds":["2"]},
+                    {"nodeId":"2","parentId":"1","role":{"value":"button"},"name":{"value":"Parent"},"backendDOMNodeId":40},
+                    {"nodeId":"3","role":{"value":"RootWebArea"},"childIds":["4"]},
+                    {"nodeId":"4","parentId":"3","role":{"value":"button"},"name":{"value":"Unlinked"},"backendDOMNodeId":41}
+                ]}));
             }
             "Accessibility.getFullAXTree" if mode == "inline" => {
                 assert!(
@@ -2359,11 +2378,7 @@ fn saved_ref_server(mode: &'static str, entry: &'static str) -> MockCdpServer {
                     json!({"object":{"objectId":format!("node{}",params["backendNodeId"])}}),
                 );
             }
-            "Runtime.callFunctionOn"
-                if params["functionDeclaration"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("currentEntry")) =>
-            {
+            "Runtime.callFunctionOn" if reads_history_entry(params) => {
                 let first = params["objectId"] == "node41";
                 return match mode {
                     "read" if first => Err((-32000, "Context changed".into())),
@@ -2392,8 +2407,7 @@ fn saved_ref_server(mode: &'static str, entry: &'static str) -> MockCdpServer {
             _ => {}
         }
         Ok(json!({}))
-    });
-    MockCdpServer::start(SAMPLE_TOKEN, handler)
+    })
 }
 
 async fn saved_ref_engine(server: &MockCdpServer) -> PageEngine {
@@ -2404,6 +2418,191 @@ async fn saved_ref_engine(server: &MockCdpServer) -> PageEngine {
     )
     .await
     .expect("connect")
+}
+
+#[tokio::test]
+async fn unlinked_ax_document_cannot_borrow_the_main_frame() {
+    let server = saved_ref_server("unlinked", ENTRY_ONE);
+    let engine = saved_ref_engine(&server).await;
+    let snapshot = engine
+        .snapshot_for_export(SnapshotOptions::default())
+        .await
+        .expect("export");
+    assert_eq!(engine.inspect_ref("e1").await.expect("parent").id, "node40");
+    assert!(matches!(
+        engine.inspect_ref("e2").await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    let unlinked = &snapshot.refs["e2"];
+    assert!(unlinked.frame_id.is_none() && unlinked.frame_url.is_none());
+    assert!(unlinked.history_entry_id.is_none());
+    {
+        let log = server.log.lock().expect("log");
+        assert!(!log.calls.iter().any(|call| {
+            call.method == "DOM.resolveNode" && call.params["backendNodeId"] == 41
+        }));
+    }
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+const NESTED_URL: &str = "https://widget.example/nested";
+
+fn nested_oopif_server(
+    session: &'static str,
+    nested_url: Option<&'static str>,
+    nested_entry: Option<&'static str>,
+) -> MockCdpServer {
+    const OUTER_URL: &str = "https://widget.example/";
+    let common = saved_ref_handler("ok", ENTRY_ONE);
+    let handler: MockHandler = Arc::new(move |call, log, events| {
+        let child = call.session_id.as_deref() == Some(session);
+        match call.method.as_str() {
+            "Target.setAutoAttach" if call.session_id.as_deref() == Some("main") => {
+                events.send(json!({"sessionId":"main","method":"Target.attachedToTarget","params":{
+                    "sessionId":session,"targetInfo":{"targetId":"remote","type":"iframe","url":OUTER_URL}
+                }})).expect("attach remote");
+                Ok(json!({}))
+            }
+            "Page.getFrameTree" if child => {
+                let mut children = vec![
+                    json!({"frame":{"id":"sibling","parentId":"remote","url":"https://widget.example/sibling"}}),
+                ];
+                if let Some(url) = nested_url {
+                    children.push(json!({"frame":{"id":"nested","parentId":"remote","url":url}}));
+                }
+                Ok(json!({"frameTree":{
+                    "frame":{"id":"remote","parentId":"root","url":OUTER_URL},
+                    "childFrames":children
+                }}))
+            }
+            "Accessibility.getFullAXTree" if child => Ok(json!({"nodes":[
+                {"nodeId":"1","frameId":"remote","role":{"value":"RootWebArea"},"childIds":["2","3","5"]},
+                {"nodeId":"2","parentId":"1","role":{"value":"button"},"name":{"value":"Outer"},"backendDOMNodeId":41},
+                {"nodeId":"3","parentId":"1","frameId":"nested","role":{"value":"RootWebArea"},"childIds":["4"]},
+                {"nodeId":"4","parentId":"3","role":{"value":"button"},"name":{"value":"Nested"},"backendDOMNodeId":42},
+                {"nodeId":"5","parentId":"1","frameId":"sibling","role":{"value":"RootWebArea"},"childIds":["6"]},
+                {"nodeId":"6","parentId":"5","role":{"value":"button"},"name":{"value":"Sibling"},"backendDOMNodeId":43}
+            ]})),
+            "Accessibility.getFullAXTree" => Ok(json!({"nodes":[
+                {"nodeId":"1","frameId":"root","role":{"value":"RootWebArea"},"childIds":["2"]},
+                {"nodeId":"2","parentId":"1","role":{"value":"button"},"name":{"value":"Parent"},"backendDOMNodeId":40}
+            ]})),
+            // The backend node survives history changes, but only in the live OOPIF session.
+            "DOM.resolveNode" if !child && call.params["backendNodeId"] == 42 => {
+                Err((-32000, "Nested node requires the live child session".into()))
+            }
+            "Runtime.callFunctionOn"
+                if call.params["objectId"] == "node42" && reads_history_entry(&call.params) =>
+            {
+                Ok(json!({"result":{"value":nested_entry}}))
+            }
+            _ => common(call, log, events),
+        }
+    });
+    MockCdpServer::start(SAMPLE_TOKEN, handler)
+}
+
+#[tokio::test]
+async fn nested_oopif_same_url_navigation_expires_only_the_nested_ref() {
+    let server = nested_oopif_server("child", Some(NESTED_URL), Some(ENTRY_TWO));
+    let engine = saved_ref_engine(&server).await;
+    engine
+        .snapshot(SnapshotOptions::default())
+        .await
+        .expect("snapshot");
+    assert_eq!(engine.inspect_ref("e3").await.expect("nested").id, "node42");
+    server
+        .event_tx
+        .send(json!({
+            "sessionId":"child","method":"Page.navigatedWithinDocument",
+            "params":{"frameId":"nested","url":NESTED_URL}
+        }))
+        .expect("navigate nested frame");
+    engine
+        .client()
+        .send("Page.getFrameTree", json!({}))
+        .await
+        .expect("event barrier");
+    assert!(matches!(
+        engine.inspect_ref("e3").await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    for (key, id) in [("e1", "node40"), ("e2", "node41"), ("e4", "node43")] {
+        assert_eq!(engine.inspect_ref(key).await.expect("unaffected").id, id);
+    }
+    engine
+        .snapshot(SnapshotOptions::default())
+        .await
+        .expect("recapture");
+    assert_eq!(engine.inspect_ref("e3").await.expect("fresh").id, "node42");
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+async fn exported_oopif_refs(entry: Option<&'static str>) -> BTreeMap<String, SnapshotRefTarget> {
+    let server = nested_oopif_server("old", Some(NESTED_URL), entry);
+    let engine = saved_ref_engine(&server).await;
+    let snapshot = engine
+        .snapshot_for_export(SnapshotOptions::default())
+        .await
+        .expect("export");
+    let serialized = serde_json::to_vec(&snapshot.refs).expect("serialize");
+    engine.close(false, Some("done")).await.expect("close");
+    serde_json::from_slice(&serialized).expect("parse")
+}
+
+#[tokio::test]
+async fn nested_oopif_saved_ref_requires_live_frame_and_matching_history() {
+    let refs = exported_oopif_refs(Some(ENTRY_TWO)).await;
+    let outer = &refs["e2"];
+    assert_eq!(outer.frame_id.as_deref(), Some("remote"));
+    assert_eq!(outer.history_entry_id.as_deref(), Some(ENTRY_ONE));
+    let saved = &refs["e3"];
+    assert_eq!(saved.session_id.as_deref(), Some("old"));
+    assert_eq!(saved.frame_id.as_deref(), Some("nested"));
+    assert_eq!(saved.frame_url.as_deref(), Some(NESTED_URL));
+    assert_eq!(saved.history_entry_id.as_deref(), Some(ENTRY_TWO));
+    assert_eq!(refs["e4"].frame_id.as_deref(), Some("sibling"));
+
+    for (url, entry) in [
+        (Some(NESTED_URL), Some(ENTRY_TWO)),
+        (Some(NESTED_URL), Some(ENTRY_ONE)),
+        (Some(NESTED_URL), None),
+        (Some("https://widget.example/changed"), Some(ENTRY_TWO)),
+        (None, Some(ENTRY_TWO)),
+    ] {
+        let other = nested_oopif_server("new", url, entry);
+        let fresh = saved_ref_engine(&other).await;
+        let result = inspect_ref(fresh.client(), saved).await;
+        if url == Some(NESTED_URL) && entry == Some(ENTRY_TWO) {
+            assert_eq!(result.expect("matching nested document").id, "node42");
+        } else {
+            assert!(
+                matches!(result, Err(PageError::TargetNotFound(_))),
+                "{url:?} {entry:?}"
+            );
+        }
+        fresh.close(false, Some("done")).await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn nested_oopif_without_history_cannot_restore_a_saved_ref() {
+    let saved = exported_oopif_refs(None).await;
+    assert!(saved["e3"].history_entry_id.is_none());
+    let other = nested_oopif_server("new", Some(NESTED_URL), Some(ENTRY_TWO));
+    let fresh = saved_ref_engine(&other).await;
+    assert_eq!(
+        inspect_ref(fresh.client(), &saved["e2"])
+            .await
+            .expect("outer")
+            .id,
+        "node41"
+    );
+    assert!(matches!(
+        inspect_ref(fresh.client(), &saved["e3"]).await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    fresh.close(false, Some("done")).await.expect("close");
 }
 
 #[tokio::test]
@@ -2460,7 +2659,6 @@ async fn inline_frame_refs_share_child_identity_and_expire_together() {
 
 #[tokio::test]
 async fn saved_history_recovers_and_checks_the_entry_on_a_new_connection() {
-    use oxi_browser_use::page::{SnapshotRefTarget, inspect_ref};
     for mode in ["ok", "missing", "read", "exception", "no-value", "null"] {
         let server = saved_ref_server(mode, ENTRY_ONE);
         let engine = saved_ref_engine(&server).await;
@@ -2550,7 +2748,6 @@ async fn saved_history_distinguishes_unavailable_entries_from_failed_probes() {
 
 #[tokio::test]
 async fn serialized_refs_require_current_frame_before_node_lookup() {
-    use oxi_browser_use::page::{SnapshotRefTarget, inspect_ref};
     let handler: MockHandler = Arc::new(|call, _, events| {
         match call.method.as_str() {
             "Target.setAutoAttach" if call.session_id.is_none() => {
@@ -2634,7 +2831,7 @@ async fn serialized_refs_require_current_frame_before_node_lookup() {
 
 #[tokio::test]
 async fn serialized_child_ref_requires_unique_live_frame_and_backend_node() {
-    use oxi_browser_use::page::{SnapshotRefTarget, click_ref};
+    use oxi_browser_use::page::click_ref;
     let handler: MockHandler = Arc::new(|call, _, events| {
         match call.method.as_str() {
             "Target.setAutoAttach" if call.session_id.is_none() => {
