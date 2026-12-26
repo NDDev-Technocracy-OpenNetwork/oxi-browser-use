@@ -142,10 +142,65 @@ enum WaitKind {
 type Pending = HashMap<u64, (u64, mpsc::Sender<RelayInput>)>;
 type Waiters = HashMap<(String, WaitKind), oneshot::Sender<ExtensionMessage>>;
 
+/// Serialized bridge payload, overwritten on drop even if sending or writing is cancelled.
+pub struct OutboundFrame(Vec<u8>);
+
+impl std::ops::Deref for OutboundFrame {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for OutboundFrame {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        compiler_fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::WIPES.set(tests::WIPES.get() + 1);
+    }
+}
+
+// Count escaped JSON bytes without storing a second copy of the credential.
+struct JsonLength(usize);
+
+impl std::io::Write for JsonLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("frame length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl OutboundFrame {
+    fn encode(message: &HostMessage) -> serde_json::Result<Self> {
+        if let HostMessage::SessionLogin {
+            credential: Some(_),
+            ..
+        } = message
+        {
+            let mut length = JsonLength(0);
+            serde_json::to_writer(&mut length, message)?;
+            let mut frame = Self(vec![0; length.0]);
+            serde_json::to_writer(&mut frame.0[..], message)?;
+            Ok(frame)
+        } else {
+            serde_json::to_vec(message).map(Self)
+        }
+    }
+}
+
 /// Shared handle of a connected profile.
 #[derive(Debug)]
 pub struct ProfileLink {
-    outbound: mpsc::Sender<Vec<u8>>,
+    outbound: mpsc::Sender<OutboundFrame>,
     next_id: AtomicU64,
     pending: Mutex<Pending>,
     waiters: Mutex<Waiters>,
@@ -160,7 +215,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl ProfileLink {
     /// Create a link and the queue its writer has to drain.
     #[must_use]
-    pub fn new(reply_timeout: Duration) -> (Self, mpsc::Receiver<Vec<u8>>) {
+    pub fn new(reply_timeout: Duration) -> (Self, mpsc::Receiver<OutboundFrame>) {
         let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
         let link = Self {
             outbound,
@@ -175,25 +230,14 @@ impl ProfileLink {
 
     /// Queue one message for the extension.
     pub async fn send(&self, message: &HostMessage) -> Result<(), Refusal> {
-        let mut bytes =
-            serde_json::to_vec(message).map_err(|err| HostError::from(err).into_refusal())?;
-        if *self.closed.borrow() {
-            bytes.fill(0);
-            compiler_fence(Ordering::SeqCst);
+        let frame =
+            OutboundFrame::encode(message).map_err(|err| HostError::from(err).into_refusal())?;
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow() {
             return Err(unavailable("extension_disconnected"));
         }
-        let mut closed = self.closed.subscribe();
         tokio::select! {
-            sent = self.outbound.send(bytes) => {
-                match sent {
-                    Ok(()) => Ok(()),
-                    Err(mut rejected) => {
-                        rejected.0.fill(0);
-                        compiler_fence(Ordering::SeqCst);
-                        Err(unavailable("extension_disconnected"))
-                    }
-                }
-            }
+            sent = self.outbound.send(frame) => sent.map_err(|_| unavailable("extension_disconnected")),
             _ = closed.changed() => Err(unavailable("extension_disconnected")),
         }
     }
@@ -627,5 +671,116 @@ fn wire_error_to_refusal(error: &WireError) -> Refusal {
         "timeout" => Refusal::Timeout { timeout_ms: 5_000 },
         "cookie_policy_blocked" => Refusal::CookiePolicyBlocked { method: message },
         _ => Refusal::BrowserUnavailable { reason: message },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::write_bridge;
+    use std::cell::Cell;
+    use tokio::io::AsyncReadExt;
+
+    // Observe cleanup on the test runtime's thread without retaining frame contents.
+    thread_local! {
+        pub(super) static WIPES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn login() -> HostMessage {
+        HostMessage::SessionLogin {
+            request_id: "request".into(),
+            session_id: "session".into(),
+            generation: "generation".into(),
+            reclaim_digest: "a".repeat(64),
+            allowed_origin: "https://app.example".into(),
+            allowed_auth_origins: vec![],
+            login_url: "https://app.example/login".into(),
+            authenticated_url_prefix: "https://app.example/home".into(),
+            tab_id: None,
+            account_hint: None,
+            purpose: "Synthetic login".into(),
+            allowed_routine_consents: vec![],
+            timeout_ms: 1000,
+            credential: Some(WireLoginCredential {
+                matched_origin: "https://app.example".into(),
+                username: Some("test-λ".into()),
+                password: "\"\\\n\u{1}λ".repeat(512),
+                credential_id: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_preserves_wire_bytes_and_drops_written_frames() {
+        WIPES.set(0);
+        let (link, queue) = ProfileLink::new(Duration::ZERO);
+        let mut expected = Vec::new();
+        for message in [login(), HostMessage::Ping { ts_ms: 7 }] {
+            let bytes = serde_json::to_vec(&message).expect("encode");
+            expected.extend(u32::try_from(bytes.len()).expect("length").to_ne_bytes());
+            expected.extend(bytes);
+            link.send(&message).await.expect("queue");
+        }
+        drop(link);
+        let mut written = Vec::new();
+        write_bridge(&mut written, queue).await.expect("write");
+        assert_eq!(written, expected);
+        assert_eq!(WIPES.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_rejected_sends_drop_their_frames() {
+        WIPES.set(0);
+        let (mut link, _) = ProfileLink::new(Duration::ZERO);
+        let (sender, queue) = mpsc::channel(1);
+        link.outbound = sender;
+        let message = login();
+        link.send(&message).await.expect("fill queue");
+        {
+            let pending = std::pin::pin!(link.send(&message));
+            assert!(futures_util::poll!(pending).is_pending());
+            assert_eq!(WIPES.get(), 0);
+        }
+        assert_eq!(WIPES.get(), 1);
+        let mut pending = std::pin::pin!(link.send(&message));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        link.close();
+        assert!(pending.await.is_err());
+        assert_eq!(WIPES.get(), 2);
+        drop(queue);
+        assert_eq!(WIPES.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_write_and_disconnected_receiver_drop_their_frames() {
+        WIPES.set(0);
+        let (link, queue) = ProfileLink::new(Duration::ZERO);
+        let message = login();
+        link.send(&message).await.expect("queue");
+        let (mut writer, reader) = tokio::io::duplex(5);
+        drop(reader);
+        assert!(write_bridge(&mut writer, queue).await.is_err());
+        assert_eq!(WIPES.get(), 1);
+        assert!(link.send(&message).await.is_err());
+        assert_eq!(WIPES.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn interrupted_bridge_drops_partial_and_queued_frames() {
+        WIPES.set(0);
+        let (link, queue) = ProfileLink::new(Duration::ZERO);
+        let message = login();
+        link.send(&message).await.expect("first");
+        link.send(&message).await.expect("second");
+        let (mut writer, mut reader) = tokio::io::duplex(5);
+        {
+            let pending = std::pin::pin!(write_bridge(&mut writer, queue));
+            assert!(futures_util::poll!(pending).is_pending());
+            let mut prefix = [0; 5];
+            reader.read_exact(&mut prefix).await.expect("partial frame");
+            assert_eq!(prefix[4], b'{');
+            assert_eq!(WIPES.get(), 0);
+        }
+        assert_eq!(WIPES.get(), 2);
     }
 }

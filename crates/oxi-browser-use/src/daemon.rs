@@ -5,7 +5,6 @@ use std::fs::File;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,7 +21,7 @@ use oxi_browser_use_transport::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -45,8 +44,8 @@ use crate::handoff::{
     AdmissionPermit, BinaryWatch, HandoffGate, HandoffGuard, HandoffScope, RegistrationKey,
 };
 use crate::link::{
-    OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput, SessionLoginParams,
-    wait_for_flag, write_frame,
+    OutboundFrame, OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput,
+    SessionLoginParams, wait_for_flag, write_frame,
 };
 use crate::paths::{HostPaths, bind_private_socket, ensure_private_dir, random_hex};
 use crate::security::{check_navigation_url, generate_session_token};
@@ -483,7 +482,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Identity, link, and outbound queue of a freshly registered profile.
-type Registration = (RegistrationKey, Arc<ProfileLink>, mpsc::Receiver<Vec<u8>>);
+type Registration = (
+    RegistrationKey,
+    Arc<ProfileLink>,
+    mpsc::Receiver<OutboundFrame>,
+);
 
 /// Reply of either protocol layer.
 #[derive(Debug, Serialize)]
@@ -2406,15 +2409,14 @@ impl Inner {
     }
 }
 
-async fn write_bridge(
-    write: &mut OwnedWriteHalf,
-    mut queue: mpsc::Receiver<Vec<u8>>,
+pub(super) async fn write_bridge(
+    write: &mut (impl AsyncWrite + Unpin),
+    mut queue: mpsc::Receiver<OutboundFrame>,
 ) -> Result<(), HostError> {
-    while let Some(mut frame) = queue.recv().await {
-        let written = write_frame(write, &frame).await.map_err(TransportError::Io);
-        frame.fill(0);
-        compiler_fence(Ordering::SeqCst);
-        written?;
+    while let Some(frame) = queue.recv().await {
+        write_frame(write, &frame)
+            .await
+            .map_err(TransportError::Io)?;
     }
     Ok(())
 }
