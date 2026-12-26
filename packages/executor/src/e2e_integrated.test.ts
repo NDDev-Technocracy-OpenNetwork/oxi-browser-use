@@ -1908,7 +1908,30 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         await victimPage.locator(selector).click();
         const clicked = performance.now();
         console.info(`[oxi-popup-click] ${selector} ${(clicked - start).toFixed(1)}ms`);
-        const child = await waitFor(`opener event for ${selector}`, () => observed[index], 4_000);
+        const child = await waitFor(
+          `opener event for ${selector}`,
+          () => observed[index],
+          4_000,
+        ).catch(async (error: unknown) => {
+          const ids = await stack.ownedTabs(victim);
+          const pages = victimPage.context().pages();
+          const links = await Promise.all(
+            pages.map(async (page) => (await page.opener()) === victimPage),
+          );
+          const state = await chrome.inExtension(`(async () => {
+            const targets = await chrome.debugger.getTargets();
+            return (await chrome.tabs.query({})).map(t => ({
+              owned: ${JSON.stringify(ids)}.includes(t.id),
+              source: t.id === ${victimTabId},
+              fromSource: t.openerTabId === ${victimTabId},
+              blank: t.url === "about:blank",
+              active: t.active,
+              targets: targets.filter(target => target.tabId === t.id).length
+            }));
+          })()`);
+          console.info("[oxi-popup-state]", JSON.stringify({ links, state }));
+          throw error;
+        });
         console.info(
           `[oxi-popup-after-click] ${selector} ${(performance.now() - clicked).toFixed(1)}ms`,
         );
