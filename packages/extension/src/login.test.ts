@@ -2715,11 +2715,13 @@ describe("host-side credential resolver UI fill and same-URL SPA settle guards",
 
   test("same-URL SPA waits for async login-mount (250ms), fills via resolver, and fails closed on async post-submit OTP (202 -> one-time-code)", async () => {
     for (const keepPasswordDuringPost of [false, true]) {
+      const responseDelayMs = keepPasswordDuringPost ? 2_000 : 250;
       const chrome = new FakeChrome();
       const tabId = chrome.openUserTab("about:blank");
       let nowMs = 1_000;
       let navTimeMs = 0;
       let submitTimeMs = 0;
+      let submitCount = 0;
       let focusedField: "none" | "user" | "pw" = "none";
       const inserted: string[] = [];
 
@@ -2735,7 +2737,10 @@ describe("host-side credential resolver UI fill and same-URL SPA settle guards",
         if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
           if (params.y === 80) focusedField = "user";
           if (params.y === 120) focusedField = "pw";
-          if (params.y === 180) submitTimeMs = nowMs;
+          if (params.y === 180) {
+            submitCount += 1;
+            submitTimeMs = nowMs;
+          }
           return {};
         }
         if (method === "Input.insertText") {
@@ -2786,15 +2791,15 @@ describe("host-side credential resolver UI fill and same-URL SPA settle guards",
               },
             };
           }
-          // Post submit: 0..249ms awaiting async 202 (either spinner or disabled form); >=250ms mounts OTP!
-          if (nowMs - submitTimeMs < 250) {
+          // The read-only form outlives the 1,200 ms settle window before the OTP mounts.
+          if (nowMs - submitTimeMs < responseDelayMs) {
             return {
               result: {
                 value: keepPasswordDuringPost
                   ? makeProbe({
                       anyPasswordInputCount: 1,
                       visiblePassword: { autofilled: false, x: 100, y: 120 },
-                      submitButton: { x: 100, y: 180 },
+                      submitButton: null,
                     })
                   : makeProbe(),
               },
@@ -2832,14 +2837,75 @@ describe("host-side credential resolver UI fill and same-URL SPA settle guards",
       );
 
       expect(inserted).toEqual(["spa-user@app.example", "SpaStep1Pass!98"]);
+      expect(submitCount).toBe(1);
+      expect(chrome.attached.size).toBe(0);
       expect(report).toMatchObject({
         outcome: "owner_handoff_required",
         handoff_reason: "user_presence_or_mfa_required",
         credential_source: "none",
         autofill_used: false,
       });
+      expect(nowMs - submitTimeMs).toBeGreaterThanOrEqual(responseDelayMs);
+      expect(nowMs - submitTimeMs).toBeLessThan(responseDelayMs + 100);
     }
   });
+
+  for (const [scenario, reason, elapsedMs] of [
+    ["explicit rejection", "login_rejected", 450],
+    ["opaque iframe", "login_rejected", 1_550],
+    ["unresolved password form", "login_timeout", 3_013],
+    ["late loading shell", "login_timeout", 3_013],
+  ] as const) {
+    test(`same-URL SPA after native submit handles ${scenario} without resubmission`, async () => {
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      let nowMs = 0;
+      let submits = 0;
+      chrome.respondToCommand = (method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          submits += 1;
+          nowMs += 300; // Time already spent when the post-submit wait begins.
+        }
+        if (method !== "Runtime.evaluate") return {};
+        if (scenario === "late loading shell" && nowMs >= 2_500) {
+          return { result: { value: makeProbe() } };
+        }
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: true, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+              loginRejected: submits > 0 && scenario === "explicit rejection",
+              opaqueIframeCount: submits > 0 && scenario === "opaque iframe" ? 1 : 0,
+            }),
+          },
+        };
+      };
+
+      const { deps } = setupRunner(chrome);
+      const { report } = await runAuthorizedLogin(
+        baseRequest({ authenticatedUrlPrefix: "/", timeoutMs: 3_013 }),
+        tabId,
+        true,
+        {
+          ...deps,
+          now: () => nowMs,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+          pollStepMs: 100,
+        },
+      );
+      expect(report).toMatchObject({
+        outcome: "owner_handoff_required",
+        handoff_reason: reason,
+        elapsed_ms: elapsedMs,
+      });
+      expect(submits).toBe(1);
+      expect(chrome.attached.size).toBe(0);
+    });
+  }
 
   test("same-URL SPA already authenticated (loading shell 250ms -> dashboard) returns already_authenticated without touching credentials", async () => {
     const chrome = new FakeChrome();
