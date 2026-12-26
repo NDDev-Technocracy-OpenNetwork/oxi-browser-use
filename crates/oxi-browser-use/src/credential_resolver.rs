@@ -90,6 +90,22 @@ impl Drop for ZeroizingBytes {
     }
 }
 
+async fn read_stdout(mut stdout: impl tokio::io::AsyncRead + Unpin) -> Result<ZeroizingBytes, ()> {
+    // Keep one extra byte to detect overflow. Read into a fixed slice so even the
+    // final EOF probe cannot grow and release a buffer containing plaintext.
+    let mut buf = ZeroizingBytes(vec![0; MAX_RESOLVER_STDOUT_BYTES + 1]);
+    let mut used = 0;
+    while used < buf.0.len() {
+        let read = stdout.read(&mut buf.0[used..]).await.map_err(|_| ())?;
+        if read == 0 {
+            break;
+        }
+        used += read;
+    }
+    buf.0.truncate(used);
+    Ok(buf)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum RawResolverResponse {
@@ -168,12 +184,7 @@ pub async fn resolve_credential(
             let Some(stdout) = child_stdout else {
                 return Err(());
             };
-            let mut buf = ZeroizingBytes(Vec::new());
-            let mut limited = stdout.take((MAX_RESOLVER_STDOUT_BYTES + 1) as u64);
-            match limited.read_to_end(&mut buf.0).await {
-                Ok(_) => Ok(buf),
-                Err(_) => Err(()),
-            }
+            read_stdout(stdout).await
         };
         let ((), read_result) = tokio::join!(write_fut, read_fut);
         let status = child.wait().await;
@@ -303,6 +314,23 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn stdout_reads_through_the_limit_and_only_one_overflow_byte() {
+        for len in [
+            0,
+            1,
+            MAX_RESOLVER_STDOUT_BYTES,
+            MAX_RESOLVER_STDOUT_BYTES + 2,
+        ] {
+            let input = vec![b'x'; len];
+            let mut reader = input.as_slice();
+            let buf = read_stdout(&mut reader).await.expect("read stdout");
+            let used = len.min(MAX_RESOLVER_STDOUT_BYTES + 1);
+            assert_eq!(buf.0, input[..used]);
+            assert_eq!(reader.len(), len - used);
+        }
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let suffix = random_hex(4).expect("random suffix");
