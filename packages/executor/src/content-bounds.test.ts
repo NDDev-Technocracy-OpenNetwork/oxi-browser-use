@@ -79,7 +79,7 @@ function child() {
     tree: element("body", "Child content"),
     title: "Widget",
     url: "about:blank",
-    usage: { work: 2, chars: 17, truncated: false },
+    usage: { work: 2, chars: 34, truncated: false },
   };
 }
 
@@ -89,6 +89,7 @@ function capture(
   args: unknown,
   childNodes: Iterable<object>,
   attributes: Iterable<object> = [],
+  options: { title?: string; url?: string; shadowRoot?: object; tagName?: string } = {},
 ) {
   return runInNewContext(`(${fn.toString()})(args)`, {
     args,
@@ -98,19 +99,61 @@ function capture(
       checked = false;
     },
     document: {
-      title: "Widget",
+      title: options.title ?? "Widget",
       body: {
         nodeType: 1,
-        tagName: "BODY",
+        tagName: options.tagName ?? "BODY",
         hasAttribute: () => false,
         getAttribute: () => null,
         attributes,
-        shadowRoot: null,
+        shadowRoot: options.shadowRoot ?? null,
         childNodes,
       },
     },
-    window: { getComputedStyle: () => ({}), location: { href: "about:blank" } },
-  }) as { tree: SemanticElementNode };
+    window: { getComputedStyle: () => ({}), location: { href: options.url ?? "about:blank" } },
+  }) as { tree: SemanticElementNode; title: string; url: string; usage: { chars: number } };
+}
+
+function treeChars(node: SemanticDomNode): number {
+  if (node.kind === "text") {
+    return node.text.length;
+  }
+  const attrs = Object.entries(node.attrs).reduce(
+    (sum, [name, value]) => sum + name.length + value.length,
+    0,
+  );
+  return node.tag.length + attrs + node.children.reduce((sum, item) => sum + treeChars(item), 0);
+}
+
+// Measure both callback results before the executor can discard, scrub or render them.
+function measuredFrame(sizes: number[], textLength: number, fieldLength = 4_096) {
+  const field = "m".repeat(fieldLength);
+  return {
+    isDetached: () => false,
+    frameElement: async () => ({
+      evaluate: async (fn: BrowserCapture, cap: number) => {
+        const meta = runInNewContext(`(${fn.toString()})(el, cap)`, {
+          el: {
+            hasAttribute: () => false,
+            getAttribute: (name: string) => (name === "title" || name === "src" ? field : null),
+            getBoundingClientRect: () => ({ width: 1, height: 1 }),
+          },
+          window: { getComputedStyle: () => ({}) },
+          cap,
+        }) as { title: string; src: string };
+        sizes.push(meta.title.length + meta.src.length);
+        return meta;
+      },
+      dispose: async () => {},
+    }),
+    evaluate: async (fn: BrowserCapture, args: unknown) => {
+      const nodes = [{ nodeType: 3, textContent: "x".repeat(textLength) }];
+      const dom = capture(fn, args, nodes, [], { title: field, url: field });
+      const chars = treeChars(dom.tree) + dom.title.length + dom.url.length;
+      sizes[sizes.length - 1] = (sizes.at(-1) ?? 0) + chars;
+      return dom;
+    },
+  };
 }
 
 for (const format of ["markdown", "html"]) {
@@ -171,6 +214,72 @@ for (const format of ["markdown", "html"]) {
     expect(result.endsWith(marker)).toBe(true);
   });
 
+  test(`${format} includes all four metadata fields in each transfer budget`, async () => {
+    const sizes: number[] = [];
+    const page = host(Array.from({ length: 4 }, () => measuredFrame(sizes, 65_532)));
+    const result = await extract(page);
+    expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(262_144);
+    expect(sizes).toEqual([65_536, 65_536, 65_536, 65_536]);
+    expect(result).toContain("m".repeat(4_096));
+    expect(result).toContain("x".repeat(49_148));
+    expect(result).not.toContain("x".repeat(49_149));
+    expect(result.endsWith(marker)).toBe(true);
+  });
+
+  test(`${format} drops overlong metadata whole and keeps useful content`, async () => {
+    const sizes: number[] = [];
+    const result = await extract(host([measuredFrame(sizes, 20, 4_097)]));
+    expect(sizes).toEqual([24]);
+    expect(result).toContain("x".repeat(20));
+    expect(result).not.toContain("mm");
+    expect(result.endsWith(marker)).toBe(false);
+  });
+
+  test(`${format} bounds both callbacks after a partial capture near exhaustion`, async () => {
+    for (const left of [47, 3]) {
+      const sizes: number[] = [];
+      const page = host([
+        ...Array.from({ length: 3 }, () => measuredFrame(sizes, 65_532)),
+        measuredFrame(sizes, 49_148 - left),
+        measuredFrame(sizes, 100),
+        measuredFrame(sizes, 100),
+      ]);
+      const result = await extract(page);
+      expect(sizes).toEqual([65_536, 65_536, 65_536, 65_536 - left, ...(left === 47 ? [47] : [])]);
+      expect(result.endsWith(marker)).toBe(true);
+    }
+  });
+
+  test(`${format} charges detached metadata and failed inspections and captures`, async () => {
+    const sizes: number[] = [];
+    const detached = { ...measuredFrame(sizes, 0), isDetached: () => sizes.length > 0 };
+    const failedInspection = {
+      isDetached: () => false,
+      frameElement: async () => ({
+        evaluate: async () => {
+          throw new Error("Navigation");
+        },
+        dispose: async () => {},
+      }),
+    };
+    const failedCapture = {
+      ...measuredFrame(sizes, 0),
+      evaluate: async () => {
+        throw new Error("Navigation");
+      },
+    };
+    const page = host([
+      detached,
+      failedInspection,
+      failedCapture,
+      ...Array.from({ length: 4 }, () => measuredFrame(sizes, 65_532)),
+    ]);
+    const result = await extract(page);
+    // The rejected calls keep 8,192 and 57,344 characters respectively.
+    expect(sizes).toEqual([8_192, 8_192, 65_536, 65_536, 49_152]);
+    expect(result.endsWith(marker)).toBe(true);
+  });
+
   test(`${format} bounds a single text node and shared capture size before transfer`, async () => {
     const sizes: number[] = [];
     const textContent = "x".repeat(300_000);
@@ -189,14 +298,43 @@ for (const format of ["markdown", "html"]) {
   });
 
   test(`${format} charges large attributes even on skipped blank frames`, async () => {
-    const value = "x".repeat(65_530);
-    const { children, calls } = frames(16, (fn, args) =>
-      capture(fn, args, [], [{ name: "id", value }]),
-    );
+    for (const meta of [
+      { title: "", url: "" },
+      { title: "Widget", url: "about:blank" },
+    ]) {
+      const value = "x".repeat(65_530 - meta.title.length - meta.url.length);
+      const sizes: number[] = [];
+      const { children, calls } = frames(16, (fn, args) => {
+        const dom = capture(fn, args, [], [{ name: "id", value }], meta);
+        sizes.push(treeChars(dom.tree) + dom.title.length + dom.url.length);
+        return dom;
+      });
+      const result = await extract(host(children));
+      expect(calls.evaluated).toBe(4);
+      expect(sizes).toEqual([65_536, 65_536, 65_536, 65_536]);
+      expect(result.endsWith(marker)).toBe(true);
+      expect(result).not.toContain("iframe");
+    }
+  });
+
+  test(`${format} counts synthetic roots, shadow wrappers and lowercased tags`, async () => {
+    const sizes: number[] = [];
+    const charged: number[] = [];
+    const options = [
+      { tagName: "SCRIPT" },
+      { tagName: "X-İ".repeat(20_000) },
+      { shadowRoot: { childNodes: [{ nodeType: 3, textContent: "x".repeat(65_532) }] } },
+    ];
+    const { children } = frames(options.length, (fn, args) => {
+      const dom = capture(fn, args, [], [], options[sizes.length]);
+      sizes.push(treeChars(dom.tree) + dom.title.length + dom.url.length);
+      charged.push(dom.usage.chars);
+      return dom;
+    });
     const result = await extract(host(children));
-    expect(calls.evaluated).toBe(4);
+    expect(sizes).toEqual([21, 21, 65_536]);
+    expect(charged).toEqual(sizes);
     expect(result.endsWith(marker)).toBe(true);
-    expect(result).not.toContain("iframe");
   });
 
   test(`${format} charges ignored nodes and attributes against traversal limits`, async () => {
@@ -245,4 +383,32 @@ test("a late frame element is disposed without inspection after the deadline", a
   });
   await disposed.promise;
   expect(inspected).toBe(false);
+});
+
+test("an inspection that finishes late keeps its reservation and releases its handle", async () => {
+  const sizes: number[] = [];
+  const pending = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const disposed = Promise.withResolvers<void>();
+  const handle = await measuredFrame(sizes, 0).frameElement();
+  const stalled = {
+    isDetached: () => false,
+    frameElement: async () => ({
+      evaluate: async (fn: BrowserCapture, cap: number) => {
+        await pending.promise;
+        const meta = await handle.evaluate(fn, cap);
+        finished.resolve();
+        return meta;
+      },
+      dispose: async () => disposed.resolve(),
+    }),
+  };
+  const page = host([stalled, ...Array.from({ length: 4 }, () => measuredFrame(sizes, 65_532))]);
+  const { markdown } = await getPageMarkdown(page);
+  await disposed.promise;
+  expect(sizes).toEqual([65_536, 65_536, 65_536, 57_344]);
+  pending.resolve();
+  await finished.promise;
+  expect(sizes).toEqual([65_536, 65_536, 65_536, 57_344, 8_192]);
+  expect(markdown.endsWith("...[truncated]")).toBe(true);
 });
