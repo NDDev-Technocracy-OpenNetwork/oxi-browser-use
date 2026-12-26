@@ -1762,6 +1762,48 @@ mod navigation_tests {
     }
 
     #[tokio::test]
+    async fn nested_events_expire_only_the_owning_child_document() {
+        let (client, _) = client(CHILD);
+        for (method, params) in [
+            (
+                "Page.navigatedWithinDocument",
+                json!({"frameId":"nested","url":CHILD}),
+            ),
+            (
+                "Page.frameNavigated",
+                json!({"frame":{"id":"nested","parentId":"widget","url":CHILD}}),
+            ),
+            (
+                "Page.frameDetached",
+                json!({"frameId":"nested","reason":"remove"}),
+            ),
+        ] {
+            let before = client.snapshot_epoch();
+            let tracked = HashSet::from([
+                "nested".into(),
+                "widget".into(),
+                "sibling".into(),
+                "page".into(),
+            ]);
+            assert!(client.track_snapshot(before, tracked.clone()));
+            handle_cdp_event(&mut client.lock_state(), Some("foreign"), method, &params);
+            assert_eq!(client.snapshot_epoch(), before);
+            assert!(client.frame_is_current("nested"));
+            handle_cdp_event(&mut client.lock_state(), Some("child"), method, &params);
+            assert!(!client.frame_is_current("nested"), "{method}");
+            for id in ["widget", "sibling", "page"] {
+                assert!(client.frame_is_current(id));
+            }
+            assert_eq!(client.current_url(), MAIN);
+            assert_eq!(
+                client.child_session_for_ref("widget", CHILD).as_deref(),
+                Some("child")
+            );
+            assert!(!client.track_snapshot(before, tracked));
+        }
+    }
+
+    #[tokio::test]
     async fn frame_detach_invalidates_only_the_tracked_child_on_its_page() {
         let (client, _) = client(CHILD);
         let before = client.snapshot_epoch();
