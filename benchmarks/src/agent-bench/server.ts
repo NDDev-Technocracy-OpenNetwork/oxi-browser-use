@@ -1585,7 +1585,6 @@ function buildT10PopupsHtml(beaconScript: string): string {
       const popup = window.open("", "_blank");
       if (popup) {
         const c = window.__oxiBenchNonce ? "&c=" + encodeURIComponent(window.__oxiBenchNonce) : "";
-        fetch("/api/beacon?route=%2Fpopup-blank" + c, { credentials: "same-origin" }).catch(() => {});
         fetch("/api/popup-blank-token", { credentials: "same-origin" })
           .then((res) => res.json())
           .then((data) => {
@@ -1601,6 +1600,7 @@ function buildT10PopupsHtml(beaconScript: string): string {
                 main.appendChild(heading);
                 main.appendChild(p);
                 popup.document.body.replaceChildren(main);
+                fetch("/api/beacon?route=%2Fpopup-blank" + c, { credentials: "same-origin" }).catch(() => {});
               }
             }, 200);
           })

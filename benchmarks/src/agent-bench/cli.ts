@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve as resolvePath } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve as resolvePath,
+  sep,
+} from "node:path";
 import { launchArmBridge } from "./bridges.ts";
 import {
   buildAgentBenchComparisonReport,
@@ -84,7 +93,7 @@ function resolveCanonicalPath(targetPath: string): string {
 
 function isSameOrInsidePath(candidate: string, container: string): boolean {
   const rel = relative(container, candidate);
-  return rel === "" || (!rel.startsWith("..") && rel !== ".." && !rel.startsWith("/"));
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 }
 
 /**
@@ -367,8 +376,7 @@ export interface PrepareWorkspaceOptions {
 
 /**
  * Create a blind agent workspace containing `TASK.md`, `TOOL_GUIDE.md`, and `artifacts/`
- * with zero ground-truth leakage, refusing if `ground-truth.json` sits inside or directly
- * above the workspace directory.
+ * and check supplied private-state paths. The caller must isolate the grading files.
  */
 export function prepareAgentBenchWorkspace(options: PrepareWorkspaceOptions): {
   readonly taskPath: string;
@@ -635,6 +643,7 @@ function runGradeCommand(args: readonly string[]): number {
   }
 
   const seenLedgers = new Map<string, string>();
+  const seenContents = new Map<string, string>();
   const armReports: ArmGradeReport[] = [];
   for (const spec of armDirSpecs) {
     const eq = spec.indexOf("=");
@@ -704,7 +713,11 @@ function runGradeCommand(args: readonly string[]): number {
     }
 
     const realLedgerPath = realpathSync(ledgerPath);
-    const sharedWithArm = seenLedgers.get(realLedgerPath);
+    const serverLedger = parseJsonFile<ServerLedgerSnapshot>(realLedgerPath);
+    // Compare parsed content as well as paths. A link or reformatted copy is not
+    // a second measurement. Different snapshots still need independent provenance.
+    const digest = createHash("sha256").update(JSON.stringify(serverLedger)).digest("hex");
+    const sharedWithArm = seenLedgers.get(realLedgerPath) ?? seenContents.get(digest);
     if (sharedWithArm !== undefined) {
       process.stderr.write(
         `error: arms "${sharedWithArm}" and "${armRaw}" share the same ledger.json (${realLedgerPath}); each arm requires an isolated server run with its own ledger.json\n`,
@@ -712,6 +725,7 @@ function runGradeCommand(args: readonly string[]): number {
       return 2;
     }
     seenLedgers.set(realLedgerPath, armRaw);
+    seenContents.set(digest, armRaw);
 
     const answers: AgentBenchAnswers = existsSync(answersPath)
       ? parseJsonFile<AgentBenchAnswers>(answersPath)
@@ -733,7 +747,6 @@ function runGradeCommand(args: readonly string[]): number {
       : undefined;
 
     const groundTruth = parseJsonFile<AgentBenchGroundTruth>(gtPath);
-    const serverLedger = parseJsonFile<ServerLedgerSnapshot>(ledgerPath);
 
     armReports.push(
       gradeAgentBenchArm({

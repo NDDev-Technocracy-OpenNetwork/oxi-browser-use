@@ -2,6 +2,8 @@
 
 import { describe, expect, test } from "bun:test";
 import {
+  copyFileSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -40,6 +42,7 @@ import {
   sendBridgeRequest,
   startAgentBenchServer,
   startBridgeSocketServer,
+  validateGroundTruthIsolation,
 } from "./index.ts";
 
 const CHROME_UA =
@@ -524,6 +527,9 @@ describe("seeded dual-port synthetic ground-truth server", () => {
       expect(t10Html).not.toContain(gt.tasks.T10.blankPopupToken);
       expect(t10Html).not.toContain("BLANK_TOKEN");
       expect(t10Html).toContain("/api/popup-blank-token");
+      const populated = t10Html.indexOf("popup.document.body.replaceChildren(main)");
+      expect(populated).toBeGreaterThan(0);
+      expect(t10Html.indexOf("/api/beacon?route=%2Fpopup-blank")).toBeGreaterThan(populated);
       const t10BlankApi = await fetch(`${server.primaryUrl}/api/popup-blank-token`, {
         headers: browserHeaders,
       });
@@ -762,6 +768,69 @@ describe("automated independent grader & comparative report", () => {
     expect(t5?.fieldResults.find((f) => f.field === "servedInIframe")?.passed).toBe(false);
   });
 
+  test("missing iframe destination is inconclusive even when the answer matches", () => {
+    const ledger = buildAuthenticLedger(gt);
+    const report = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: {
+        ...ledger,
+        requests: ledger.requests.map(
+          ({ secFetchDest: _dest, servedInIframe: _flag, ...req }) => req,
+        ),
+      },
+      telemetryEvents: [],
+      cleanupReport: null,
+    });
+    const check = report.tasks
+      .find((task) => task.taskId === "T5")
+      ?.fieldResults.find((field) => field.field === "servedInIframe");
+    expect(check?.passed).toBe(false);
+    expect(check?.actual).toContain("missing");
+  });
+
+  test("an external cleanup claim cannot attest the sandbox", () => {
+    const external = gradeAgentBenchArm({
+      arm: "codex-official-ext",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: buildAuthenticLedger(gt),
+      telemetryEvents: buildSampleTelemetry("oxi", Date.now()),
+      cleanupReport: {
+        arm: "codex-official-ext",
+        measuredAt: new Date().toISOString(),
+        sandboxStatus: "verified",
+        tabsBeforeExit: null,
+        survivingTabsAfterDisconnect: null,
+        survivingSessionsAfterDisconnect: null,
+        survivingProcessesAfterDisconnect: null,
+        cleanupMs: null,
+        peakRssMiB: null,
+      },
+    });
+    expect(external.sandboxStatus).toBe("external-unverified");
+    expect(external.externalTelemetry).toBe(true);
+    expect(external.toolCallCount).toBeNull();
+  });
+
+  test("answer matching is separate from visual and popup inspection evidence", () => {
+    const report = gradeAgentBenchArm({
+      arm: "oxi",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: buildAuthenticLedger(gt),
+      telemetryEvents: [],
+      cleanupReport: null,
+    });
+    expect(report.visualDprPass).toBe(false);
+    expect(report.tasks.find((task) => task.taskId === "T6")?.passed).toBe(true);
+    expect(report.tasks.find((task) => task.taskId === "T10")?.passed).toBe(true);
+    const markdown = formatAgentBenchMarkdownReport(buildAgentBenchComparisonReport([report]));
+    expect(markdown).toContain("Route signals");
+    expect(markdown).toContain("do not prove visual inspection");
+  });
+
   test("enforces T5 Sec-Fetch-Dest iframe proof, T6-bound visualDprPass, and strictAccuracyPct on non-browser canvas fetches", () => {
     const baseTs = 1_750_000_000_000;
     const authenticLedger = buildAuthenticLedger(gt, baseTs);
@@ -929,6 +998,25 @@ describe("automated independent grader & comparative report", () => {
     expect(oxiReport.sandboxStatus).toBe("verified");
     expect(oxiReport.postExitSurvivingProcesses).toBeNull();
     expect(playwriterExtReport.sandboxStatus).toBe("configured");
+    const legacyPeer = gradeAgentBenchArm({
+      arm: "playwriter-ext",
+      groundTruth: gt,
+      answers: buildPerfectAnswers(gt),
+      serverLedger: buildAuthenticLedger(gt, baseTs),
+      telemetryEvents: [],
+      cleanupReport: {
+        arm: "playwriter-ext",
+        measuredAt: new Date().toISOString(),
+        sandboxStatus: "verified",
+        tabsBeforeExit: null,
+        survivingTabsAfterDisconnect: null,
+        survivingSessionsAfterDisconnect: null,
+        survivingProcessesAfterDisconnect: null,
+        cleanupMs: null,
+        peakRssMiB: null,
+      },
+    });
+    expect(legacyPeer.sandboxStatus).toBe("flags-checked");
     expect(playwriterExtReport.postExitSurvivingProcesses).toBeNull();
     expect(codexExternalReport.sandboxStatus).toBe("external-unverified");
     expect(codexExternalReport.externalTelemetry).toBe(true);
@@ -1138,6 +1226,15 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
     expect(isChromeCmdline(unsandboxedChrome)).toBe(true);
     expect(isSandboxDisabledInCmdline(unsandboxedChrome)).toBe(true);
     expect(isChromeCmdline(parseProcCmdline("/usr/bin/node\0server.js\0"))).toBe(false);
+    for (const flag of [
+      "--disable-seccomp-filter-sandbox",
+      "--disable-gpu-sandbox",
+      "--no-zygote",
+      "--single-process",
+    ]) {
+      expect(isSandboxDisabledInCmdline(["chrome", flag])).toBe(true);
+      expect(isSandboxDisabledInCmdline(["chrome", `${flag}=1`])).toBe(true);
+    }
 
     // Bounded tail retains latest bytes even when fed >256 KiB of stderr output.
     let tail = "";
@@ -1147,6 +1244,27 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
     }
     expect(tail.length).toBeLessThanOrEqual(8192);
     expect(tail.endsWith("79\n")).toBe(true);
+  });
+
+  test("isolation distinguishes a dot-prefixed descendant from a sibling", () => {
+    const root = mkdtempSync(join(tmpdir(), "oxi-isolation-"));
+    try {
+      const workspaceDir = join(root, "work");
+      const privateStateDir = join(workspaceDir, "..private");
+      mkdirSync(privateStateDir, { recursive: true });
+      expect(validateGroundTruthIsolation({ workspaceDir, privateStateDir })).not.toBeNull();
+      expect(
+        validateGroundTruthIsolation({
+          workspaceDir,
+          groundTruthPath: join(privateStateDir, "ground-truth.json"),
+        }),
+      ).not.toBeNull();
+      expect(
+        validateGroundTruthIsolation({ workspaceDir, privateStateDir: join(root, "..private") }),
+      ).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("CLI grade subcommand scores isolated per-arm private states cleanly and rejects shared ledgers or leaked ground-truth", async () => {
@@ -1305,6 +1423,28 @@ describe("blind workspace generator, CLI grade, and Unix bridge protocol", () =>
         `codex-official-ext=${codexDir}`,
       ]);
       expect(sharedSymlinkCode).toBe(2);
+
+      for (const [name, duplicate] of [
+        ["hardlink", linkSync],
+        ["copy", copyFileSync],
+      ] as const) {
+        const twin = join(root, name);
+        mkdirSync(twin);
+        copyFileSync(join(privOxi, "ground-truth.json"), join(twin, "ground-truth.json"));
+        duplicate(join(privOxi, "ledger.json"), join(twin, "ledger.json"));
+        const duplicateCode = await runAgentBenchCli([
+          "grade",
+          "--private-state",
+          `oxi=${privOxi}`,
+          "--private-state",
+          `codex-official-ext=${twin}`,
+          "--arm-dir",
+          `oxi=${oxiDir}`,
+          "--arm-dir",
+          `codex-official-ext=${codexDir}`,
+        ]);
+        expect(duplicateCode).toBe(2);
+      }
 
       // prepare-workspace MUST refuse with exit code 2 when ground-truth.json sits in immediate parent dir.
       const leakyParent = join(root, "leaky-parent");

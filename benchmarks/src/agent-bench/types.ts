@@ -33,7 +33,8 @@ export const AGENT_BENCH_TASK_IDS = [
 
 export type AgentBenchTaskId = (typeof AGENT_BENCH_TASK_IDS)[number];
 
-export type SandboxStatus = "verified" | "configured" | "external-unverified";
+export type SandboxStatus =
+  "verified" | "configured" | "flags-checked" | "flags-rejected" | "external-unverified";
 
 export interface SeededServiceRow {
   readonly id: string;

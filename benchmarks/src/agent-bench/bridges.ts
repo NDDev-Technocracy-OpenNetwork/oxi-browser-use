@@ -23,6 +23,7 @@ import {
   chromium,
   connectSessionOverUnixSocket,
   ExecutorEngine,
+  FORBIDDEN_CHROMIUM_ARGS,
   MAX_UNIX_SOCKET_PATH_BYTES,
   readPngDimensions,
 } from "../../../packages/executor/src/index.ts";
@@ -73,19 +74,23 @@ export function isChromeCmdline(argv: readonly string[]): boolean {
     base === "chromium" ||
     base === "chromium-browser" ||
     base === "google-chrome" ||
-    base === "google-chrome-beta"
+    base === "google-chrome-beta" ||
+    base === "google-chrome-stable" ||
+    base === "chrome-headless-shell" ||
+    base === "headless_shell"
   );
 }
+
+// Transport flags have their own loopback policy at launch. This sample concerns
+// sandbox and isolation switches on processes that are already running.
+const isolationFlags = FORBIDDEN_CHROMIUM_ARGS.filter(
+  (flag) => !flag.startsWith("--remote-debugging-"),
+);
 
 export function isSandboxDisabledInCmdline(argv: readonly string[]): boolean {
   return argv.some((arg) => {
     const lower = arg.trim().toLowerCase();
-    return (
-      lower === "--no-sandbox" ||
-      lower.startsWith("--no-sandbox=") ||
-      lower === "--disable-setuid-sandbox" ||
-      lower === "--disable-namespace-sandbox"
-    );
+    return isolationFlags.some((flag) => lower === flag || lower.startsWith(`${flag}=`));
   });
 }
 
@@ -103,8 +108,7 @@ function readLinuxProcCmdline(pid: number): string[] | null {
 }
 
 /**
- * Inspect `/proc/<pid>/cmdline` across the provided root PIDs and their descendants to verify
- * that at least one launched Chrome/Chromium process is observed and lacks `--no-sandbox`.
+ * Sample recognizable Chrome processes. This cannot confirm runtime sandbox state.
  */
 export function verifyChromeSandboxFromProc(rootPids: readonly number[]): {
   readonly status: SandboxStatus;
@@ -135,9 +139,23 @@ export function verifyChromeSandboxFromProc(rootPids: readonly number[]): {
       noSandboxDetected = true;
     }
   }
-  const status: SandboxStatus =
-    checkedChromePids > 0 && !noSandboxDetected ? "verified" : "configured";
+  const status: SandboxStatus = noSandboxDetected
+    ? "flags-rejected"
+    : checkedChromePids > 0
+      ? "flags-checked"
+      : "configured";
   return { status, checkedChromePids, noSandboxDetected };
+}
+
+function sandboxSampler(pid: number): () => SandboxStatus {
+  let status: SandboxStatus = "configured";
+  return () => {
+    const sample = verifyChromeSandboxFromProc([pid]);
+    if (status !== "flags-rejected" && sample.status !== "configured") {
+      status = sample.status;
+    }
+    return status;
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -965,18 +983,7 @@ async function createPlaywriterExtBackend(
 
   const activeContext = context;
   const activeExecutor = executor;
-  let sandboxVerified = false;
-  let sandboxDisabledObserved = false;
-
-  const sampleSandboxStatus = (): SandboxStatus => {
-    const check = verifyChromeSandboxFromProc([process.pid]);
-    if (check.noSandboxDetected) {
-      sandboxDisabledObserved = true;
-    } else if (check.status === "verified") {
-      sandboxVerified = true;
-    }
-    return sandboxVerified && !sandboxDisabledObserved ? "verified" : "configured";
-  };
+  const sampleSandboxStatus = sandboxSampler(process.pid);
   sampleSandboxStatus();
 
   const countOpenUserPages = (): number =>
@@ -1227,17 +1234,7 @@ async function createPlaywriterDirectBackend(
     logger: { log: () => {}, error: () => {} },
   });
 
-  let sandboxVerified = false;
-  let sandboxDisabledObserved = false;
-  const sampleSandboxStatus = (): SandboxStatus => {
-    const check = verifyChromeSandboxFromProc([proc.pid]);
-    if (check.noSandboxDetected) {
-      sandboxDisabledObserved = true;
-    } else if (check.status === "verified") {
-      sandboxVerified = true;
-    }
-    return sandboxVerified && !sandboxDisabledObserved ? "verified" : "configured";
-  };
+  const sampleSandboxStatus = sandboxSampler(proc.pid);
   sampleSandboxStatus();
 
   let disposed = false;
@@ -1564,17 +1561,7 @@ async function createStdioMcpBackend(
     throw error;
   }
 
-  let sandboxVerified = false;
-  let sandboxDisabledObserved = false;
-  const sampleSandboxStatus = (): SandboxStatus => {
-    const check = verifyChromeSandboxFromProc([client.proc.pid]);
-    if (check.noSandboxDetected) {
-      sandboxDisabledObserved = true;
-    } else if (check.status === "verified") {
-      sandboxVerified = true;
-    }
-    return sandboxVerified && !sandboxDisabledObserved ? "verified" : "configured";
-  };
+  const sampleSandboxStatus = sandboxSampler(client.proc.pid);
   sampleSandboxStatus();
 
   let disposed = false;
