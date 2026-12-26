@@ -2785,7 +2785,7 @@ export async function runAuthorizedLogin(
           if (!isAllowedIntermediateUrl(liveUrl)) {
             return await finishHandoff(primaryTabId, "wrong_origin", liveUrl);
           }
-          currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+          currentProbe = await probeTab(primaryTabId);
           if (currentProbe.mfaDetected) {
             return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", liveUrl);
           }
@@ -2834,7 +2834,7 @@ export async function runAuthorizedLogin(
           }
           checkAbort();
 
-          currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+          currentProbe = await probeTab(primaryTabId);
           if (currentProbe.mfaDetected) {
             return await finishHandoff(primaryTabId, "user_presence_or_mfa_required", url);
           }
@@ -2885,7 +2885,7 @@ export async function runAuthorizedLogin(
                   afterClickUrl,
                 );
               }
-              currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+              currentProbe = await probeTab(primaryTabId);
               if (currentProbe.mfaDetected) {
                 return await finishHandoff(
                   primaryTabId,
@@ -3015,7 +3015,7 @@ export async function runAuthorizedLogin(
                 );
               }
 
-              currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
+              currentProbe = await probeTab(primaryTabId);
               if (currentProbe.mfaDetected) {
                 return await finishHandoff(
                   primaryTabId,

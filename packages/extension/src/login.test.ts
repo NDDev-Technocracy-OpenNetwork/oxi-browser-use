@@ -954,6 +954,12 @@ describe("runAuthorizedLogin state machine", () => {
       const owned = scenario === "user tab" ? [primary] : [primary, prior];
       const { deps } = setupRunner(chrome);
       const update = chrome.api.tabs.update;
+      const get = chrome.api.tabs.get;
+      const reads: number[] = [];
+      chrome.api.tabs.get = async (id) => {
+        reads.push(id);
+        return get(id);
+      };
       const changes: number[] = [];
       const query = chrome.api.tabs.query;
       let globalQueries = 0;
@@ -997,6 +1003,7 @@ describe("runAuthorizedLogin state machine", () => {
       });
       expect(report.outcome).toBe("owner_handoff_required");
       expect(globalQueries).toBe(0);
+      expect(reads.every((id) => owned.includes(id))).toBe(true);
       const untouched = scenario === "user tab" || scenario === "user window";
       expect(changes).toEqual(
         scenario === "restore" ? [primary, prior] : untouched ? [] : [primary],
