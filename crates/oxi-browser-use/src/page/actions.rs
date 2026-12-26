@@ -1286,12 +1286,23 @@ async fn resolve_selector_to_object(
     )))
 }
 
-// Read only the owning document's current entry. Never enumerate history or
-// transfer page state. Some documents (e.g. opaque origins) have no entry.
-async fn history_entry(client: &CdpClient, sid: Option<&str>, object: &str) -> Option<String> {
+fn stale_ref() -> PageError {
+    PageError::TargetNotFound("stale snapshot target (capture a fresh snapshot)".to_owned())
+}
+
+// Only explicit null means the active document has no history entry. A failed
+// CDP call, disconnected node or invalid reply cannot establish that.
+async fn history_entry(
+    client: &CdpClient,
+    sid: Option<&str>,
+    object: &str,
+) -> Result<Option<String>, PageError> {
     const READ_ENTRY: &str = r#"function() {
-      const id = this.ownerDocument?.defaultView?.navigation?.currentEntry?.id;
-      return typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id) ? id : null;
+      if (!this.isConnected || !this.ownerDocument?.defaultView) return false;
+      const entry = this.ownerDocument.defaultView.navigation?.currentEntry;
+      if (entry == null) return null;
+      const id = entry.id;
+      return typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id) ? id : false;
     }"#;
     let reply = client
         .send_on_session(
@@ -1303,11 +1314,19 @@ async fn history_entry(client: &CdpClient, sid: Option<&str>, object: &str) -> O
                 "returnByValue": true,
             }),
         )
-        .await
-        .ok()?;
-    let id = reply.pointer("/result/value")?.as_str()?;
-    (id.len() == 36 && id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()))
-        .then(|| id.to_owned())
+        .await?;
+    if reply.get("exceptionDetails").is_some() {
+        return Err(stale_ref());
+    }
+    match reply.pointer("/result/value") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(id))
+            if id.len() == 36 && id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()) =>
+        {
+            Ok(Some(id.clone()))
+        }
+        _ => Err(stale_ref()),
+    }
 }
 
 // A surviving backend node says nothing about a history transition. Re-read the
@@ -1330,115 +1349,109 @@ fn frame_matches(tree: &Value, id: &str, url: &str) -> bool {
     found
 }
 
+// An explicit selector is a separate command. Never substitute a lookalike
+// for a saved reference without a resolvable backend node.
+fn ref_identity(target: &SnapshotRefTarget) -> Option<(&str, &str, i64)> {
+    let id = target.frame_id.as_deref().filter(|id| !id.is_empty())?;
+    let url = target.frame_url.as_deref().filter(|url| !url.is_empty())?;
+    Some((id, url, target.backend_dom_node_id?))
+}
+
 async fn resolve_ref_to_object(
     client: &CdpClient,
     target: &SnapshotRefTarget,
 ) -> Result<ResolvedObject, PageError> {
-    let stale =
-        || PageError::TargetNotFound("stale snapshot target (capture a fresh snapshot)".to_owned());
+    let (id, url, backend_id) = ref_identity(target).ok_or_else(stale_ref)?;
     let session_id = if target.session_id.is_some() {
         // A child session ID from a refs file can already name a different frame.
-        // Never guess from a URL or selector when the original node cannot be proven.
-        if target.backend_dom_node_id.is_none() {
-            return Err(stale());
-        }
-        Some(
-            client
-                .child_session_for_ref(
-                    target.frame_id.as_deref().ok_or_else(stale)?,
-                    target.frame_url.as_deref().ok_or_else(stale)?,
-                )
-                .ok_or_else(stale)?,
-        )
+        client
+            .child_session_for_ref(id, url)
+            .ok_or_else(stale_ref)?
     } else {
-        let sid = client.default_session_id().ok_or_else(stale)?;
-        let id = target
-            .frame_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(stale)?;
-        let url = target
-            .frame_url
-            .as_deref()
-            .filter(|url| !url.is_empty())
-            .ok_or_else(stale)?;
+        let sid = client.default_session_id().ok_or_else(stale_ref)?;
         let tree = client
             .send_on_session(Some(&sid), "Page.getFrameTree", json!({}))
             .await?;
         if !frame_matches(&tree["frameTree"], id, url) {
-            return Err(stale());
+            return Err(stale_ref());
         }
-        Some(sid)
+        sid
     };
-
-    if let Some(backend_id) = target.backend_dom_node_id
-        && let Ok(resolved) = client
-            .send_on_session(
-                session_id.as_deref(),
-                "DOM.resolveNode",
-                json!({ "backendNodeId": backend_id }),
-            )
-            .await
-        && let Some(object_id) = resolved
-            .pointer("/object/objectId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+    let resolved = client
+        .send_on_session(
+            Some(&session_id),
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_id }),
+        )
+        .await
+        .map_err(|_| stale_ref())?;
+    let object_id = resolved
+        .pointer("/object/objectId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(stale_ref)?;
+    if let Some(expected) = &target.history_entry_id
+        && !matches!(history_entry(client, Some(&session_id), object_id).await, Ok(Some(id)) if &id == expected)
     {
-        if let Some(expected) = &target.history_entry_id
-            && history_entry(client, session_id.as_deref(), object_id)
-                .await
-                .as_ref()
-                != Some(expected)
-        {
-            release_remote_object(client, session_id.as_deref(), object_id).await;
-            return Err(stale());
-        }
-        return Ok(ResolvedObject {
-            session_id,
-            object_id: object_id.to_owned(),
-            backend_dom_node_id: Some(backend_id),
-        });
+        release_remote_object(client, Some(&session_id), object_id).await;
+        return Err(stale_ref());
     }
+    Ok(ResolvedObject {
+        session_id: Some(session_id),
+        object_id: object_id.to_owned(),
+        backend_dom_node_id: Some(backend_id),
+    })
+}
 
-    // Do not silently substitute a different node matching an old CSS path.
-    if target.backend_dom_node_id.is_some() || target.history_entry_id.is_some() {
-        return Err(stale());
-    }
-    if let Some(selector) = &target.css_selector {
-        return resolve_selector_to_object(client, session_id.as_deref(), selector).await;
-    }
-
-    Err(PageError::TargetNotFound(format!(
-        "could not resolve snapshot ref {:?} (role={}, name={:?})",
-        target.ref_id, target.role, target.name
-    )))
+async fn probe_history(
+    client: &CdpClient,
+    target: &SnapshotRefTarget,
+) -> Result<Option<String>, PageError> {
+    let obj = resolve_ref_to_object(client, target).await?;
+    let sid = obj.session_id.as_deref();
+    let entry = history_entry(client, sid, &obj.object_id).await;
+    release_remote_object(client, sid, &obj.object_id).await;
+    entry
 }
 
 impl SnapshotResult {
-    /// Bind CLI exports to the current history entry once per frame. Warm
-    /// sessions already observe navigation events and need no extra probes.
-    pub(super) async fn bind_saved_refs(&mut self, client: &CdpClient) {
-        let mut entries = BTreeMap::new();
+    /// Probe one node per frame, with one alternate if the first node vanished
+    /// or produced no binding. Never retry a user action.
+    pub(super) async fn bind_saved_refs(&mut self, client: &CdpClient) -> Result<(), PageError> {
+        let mut frames = BTreeMap::<String, Vec<&mut SnapshotRefTarget>>::new();
         for target in self.refs.values_mut() {
-            let Some(id) = target.frame_id.as_deref() else {
-                continue;
-            };
-            if target.backend_dom_node_id.is_none() {
-                continue;
+            // Incomplete identities cannot be used for actions. They must not
+            // prevent other, independently identified frames from being saved.
+            if let Some((frame, _, _)) = ref_identity(target) {
+                frames.entry(frame.to_owned()).or_default().push(target);
             }
-            if !entries.contains_key(id) {
-                let entry = if let Ok(obj) = resolve_ref_to_object(client, target).await {
-                    let sid = obj.session_id.as_deref();
-                    let value = history_entry(client, sid, &obj.object_id).await;
-                    release_remote_object(client, sid, &obj.object_id).await;
-                    value
-                } else {
-                    None
-                };
-                entries.insert(id.to_owned(), entry);
-            }
-            target.history_entry_id = entries.get(id).cloned().flatten();
         }
+        for targets in frames.into_values() {
+            let mut tried = HashSet::new();
+            let mut failed = false;
+            let mut entry = None;
+            for target in targets
+                .iter()
+                .filter(|t| tried.insert(t.backend_dom_node_id))
+                .take(2)
+            {
+                match probe_history(client, target).await {
+                    Ok(Some(id)) => {
+                        entry = Some(id);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => failed = true,
+                }
+            }
+            if failed && entry.is_none() {
+                return Err(stale_ref());
+            }
+            for target in targets {
+                target.history_entry_id.clone_from(&entry);
+            }
+        }
+        Ok(())
     }
 }
 

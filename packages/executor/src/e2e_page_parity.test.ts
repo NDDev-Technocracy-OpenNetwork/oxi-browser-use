@@ -1187,7 +1187,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(rustPwInputState.type).toBe("password");
         expect(rustPwInputState.value).toBeUndefined();
 
-        // A second CLI process must resolve the same iframe on its own connection.
+        // Each saved ref is resolved by a new CLI process on its own connection.
         const shadowUrl = `${fixtures.origin}/shadow-iframe`;
         const frameNav = await runRustPageCli(stack, rustSession, ["navigate", shadowUrl]);
         expect(frameNav.exitCode).toBe(0);
@@ -1200,59 +1200,75 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
           runRustPageCli(stack, rustSession, ["inspect", "--ref-id", ref, "--refs-file", path]);
         const frameRefs = join(stack.root, "widget-refs.json");
         const targets = await saveRefs(frameRefs);
-        const widget = snapshotButton(
-          targets,
+        const savedButton = (name: string, baseUrl: string, id: string) => ({
+          ...snapshotButton(targets, name, baseUrl),
+          name,
+          baseUrl,
+          id,
+          path: frameRefs,
+        });
+        const main = savedButton("Toggle Banner", shadowUrl, "mutate-btn");
+        const frame = savedButton("Frame Confirm", `${fixtures.origin}/iframe-child`, "frame-btn");
+        const widget = savedButton(
           "Remote Widget Action",
           `${fixtures.widgetOrigin}/widget-frame`,
+          "widget-btn",
         );
+        expect(frame.session).toBeUndefined();
         expect(typeof widget.session).toBe("string");
-        const widgetInspection = await inspectSaved(widget.ref, frameRefs);
-        expect(widgetInspection.exitCode).toBe(0);
-        expect(widgetInspection.json?.id).toBe("widget-btn");
 
-        // A new CLI connection must reject the saved ref after a history change.
-        const main = snapshotButton(targets, "Toggle Banner", shadowUrl);
-        expect((await inspectSaved(main.ref, frameRefs)).json?.id).toBe("mutate-btn");
-        const pushEntry = async (marker: string) => {
+        const expectSaved = async (button: typeof main) => {
+          const inspected = await inspectSaved(button.ref, button.path);
+          expect(inspected.exitCode).toBe(0);
+          expect(inspected.json?.id).toBe(button.id);
+        };
+        const pushEntry = async (button: typeof main, selector: string, marker: string) => {
+          await expectSaved(button);
           const advance = await runRustPageCli(stack, rustSession, [
             "click",
             "--selector",
-            "#advance-page",
+            selector,
           ]);
           expect(advance.exitCode).toBe(0);
-          const route = await runRustPageCli(stack, rustSession, [
-            "inspect",
-            "--selector",
-            "#route-state",
-          ]);
-          expect(route.json?.text_preview).toBe(marker);
-        };
-        await pushEntry("page advanced");
-        const stale = await inspectSaved(main.ref, frameRefs);
-        const freshPath = join(stack.root, "fresh-refs.json");
-        const fresh = snapshotButton(
-          await saveRefs(freshPath),
-          "Toggle Banner",
-          `${shadowUrl}?step=2`,
-        );
-        expect(fresh.node).toBe(main.node);
-        expect((await inspectSaved(fresh.ref, freshPath)).json?.id).toBe("mutate-btn");
-        await pushEntry("page repeated");
-        const repeated = await inspectSaved(fresh.ref, freshPath);
-        for (const rejected of [stale, repeated]) {
+          await waitFor(marker, async () => {
+            const route = await runRustPageCli(stack, rustSession, [
+              "inspect",
+              "--selector",
+              "#route-state",
+            ]);
+            expect(route.exitCode).toBe(0);
+            return route.json?.text_preview === marker ? true : undefined;
+          });
+
+          const rejected = await inspectSaved(button.ref, button.path);
           expect(rejected.exitCode).toBe(1);
           expect(rejected.json?.error).toEqual({
             code: "host_error",
             message: `target not found: ${STALE_TARGET}`,
           });
-        }
-        const latest = snapshotButton(
-          await saveRefs(freshPath),
-          "Toggle Banner",
-          `${shadowUrl}?step=2`,
-        );
-        expect(latest.node).toBe(main.node);
-        expect((await inspectSaved(latest.ref, freshPath)).json?.id).toBe("mutate-btn");
+          if (button.id !== main.id) {
+            await expectSaved(main);
+          }
+
+          const path = join(stack.root, `${button.id}-refs.json`);
+          const fresh = snapshotButton(
+            await saveRefs(path),
+            button.name,
+            `${button.baseUrl}?step=2`,
+          );
+          expect(fresh.node).toBe(button.node);
+          const next = { ...button, ...fresh, path };
+          await expectSaved(next);
+          return next;
+        };
+
+        // Alternate children so the frame's repeated marker proves a new same-URL push.
+        const nextFrame = await pushEntry(frame, "#advance-frame", "frame advanced");
+        const nextWidget = await pushEntry(widget, "#advance-widget", "child advanced");
+        await pushEntry(nextFrame, "#advance-frame", "frame advanced");
+        await pushEntry(nextWidget, "#advance-widget", "child repeated");
+        const nextMain = await pushEntry(main, "#advance-page", "page advanced");
+        await pushEntry(nextMain, "#advance-page", "page repeated");
 
         telemetry.matrix.complex_markdown_html_form_password = "pass";
       } finally {

@@ -22,11 +22,17 @@ frame's references even when its URL stays the same. Other frames retain their
 references. An out-of-process iframe with an unavailable or mismatched frame
 tree is omitted from the snapshot.
 
-Across CLI connections, saved references must match the live frame ID and URL.
-CLI snapshots also record the current browser history entry ID when available.
-A recorded ID must still match before use. Without an entry ID, a disconnected
-client cannot distinguish two entries with the same URL and surviving node.
-Recapture after navigation or if a legacy file lacks the frame identity.
+Across CLI connections, a saved reference must resolve its original backend
+node in the matching frame ID and URL. A CSS hint alone is insufficient.
+Inline iframe descendants inherit their document's frame identity.
+
+The CLI checks the current history entry on one node per frame and can try
+one distinct node if the first probe fails or returns no entry. If a probe
+fails and neither node supplies an ID, export stops. Capture a fresh snapshot
+once the page settles. The CLI never retries an action. A recorded entry ID
+must match on reuse. If the browser explicitly supplies no entry or an older
+file has no entry ID, the client cannot distinguish identical URLs on a
+surviving node across connections. Recapture after navigation.
 
 For CLI snapshot reference files and CLI or MCP screenshots, the host holds
 directory handles from preflight through publication. Linux requires accessible

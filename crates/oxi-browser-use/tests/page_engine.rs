@@ -2305,6 +2305,249 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
         .expect("close");
 }
 
+// A document can have several controls, only one of which disappears during export.
+const ENTRY_ONE: &str = "11111111-1111-4111-8111-111111111111";
+const ENTRY_TWO: &str = "22222222-2222-4222-8222-222222222222";
+
+fn saved_ref_server(mode: &'static str, entry: &'static str) -> MockCdpServer {
+    let handler: MockHandler = Arc::new(move |call, _, events| {
+        let url = "https://app.example/view";
+        let params = &call.params;
+        match call.method.as_str() {
+            "Target.setAutoAttach" if call.session_id.is_none() => {
+                events
+                    .send(json!({"method":"Target.attachedToTarget","params":{
+                        "sessionId":"main","targetInfo":{"targetId":"root","type":"page","url":url}
+                    }}))
+                    .expect("attach");
+            }
+            "Page.getFrameTree" if mode == "inline" => {
+                return Ok(json!({"frameTree":{"frame":{"id":"root","url":url},
+                    "childFrames":[{"frame":{"id":"nested","parentId":"root","url":"https://app.example/frame"}}]
+                }}));
+            }
+            "Page.getFrameTree" => {
+                return Ok(json!({"frameTree":{"frame":{"id":"root","url":url}}}));
+            }
+            "Accessibility.getFullAXTree" if mode == "inline" => {
+                assert!(
+                    params.get("frameId").is_none(),
+                    "inline frame already captured"
+                );
+                return Ok(json!({"nodes":[
+                    {"nodeId":"1","frameId":"root","role":{"value":"RootWebArea"},"childIds":["2","3","6"]},
+                    {"nodeId":"2","parentId":"1","role":{"value":"button"},"name":{"value":"Parent"},"backendDOMNodeId":40},
+                    {"nodeId":"3","frameId":"nested","parentId":"1","role":{"value":"RootWebArea"},"childIds":["4","5"]},
+                    {"nodeId":"4","frameId":"nested","parentId":"3","role":{"value":"button"},"name":{"value":"Explicit"},"backendDOMNodeId":41},
+                    {"nodeId":"5","parentId":"3","role":{"value":"button"},"name":{"value":"Inherited"},"backendDOMNodeId":42},
+                    {"nodeId":"6","parentId":"1","frameId":"gone","role":{"value":"button"},"name":{"value":"Gone"},"backendDOMNodeId":43}
+                ]}));
+            }
+            "Accessibility.getFullAXTree" => {
+                return Ok(json!({"nodes":[
+                    {"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2","3","4"]},
+                    {"nodeId":"2","parentId":"1","role":{"value":"button"},"name":{"value":"First"},"backendDOMNodeId":41},
+                    {"nodeId":"3","parentId":"1","role":{"value":"button"},"name":{"value":"Second"},"backendDOMNodeId":42},
+                    {"nodeId":"4","parentId":"1","role":{"value":"button"},"name":{"value":"Third"},"backendDOMNodeId":43}
+                ]}));
+            }
+            "DOM.resolveNode" => {
+                if mode == "missing" && params["backendNodeId"] == 41 {
+                    return Err((-32000, "Node disappeared".into()));
+                }
+                return Ok(
+                    json!({"object":{"objectId":format!("node{}",params["backendNodeId"])}}),
+                );
+            }
+            "Runtime.callFunctionOn"
+                if params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("currentEntry")) =>
+            {
+                let first = params["objectId"] == "node41";
+                return match mode {
+                    "read" if first => Err((-32000, "Context changed".into())),
+                    "no-value" if first => Ok(json!({"result":{}})),
+                    "null" if first => Ok(json!({"result":{"value":null}})),
+                    "exception" if first => {
+                        Ok(json!({"exceptionDetails":{},"result":{"value":null}}))
+                    }
+                    "failed" => Err((-32000, "No context".into())),
+                    "unavailable" => Ok(json!({"result":{"value":null}})),
+                    "inline" if params["objectId"] != "node40" => {
+                        Ok(json!({"result":{"value":ENTRY_TWO}}))
+                    }
+                    _ => Ok(json!({"result":{"value":entry}})),
+                };
+            }
+            "Runtime.callFunctionOn" => {
+                return Ok(json!({"result":{"value":{
+                    "id":params["objectId"], "tagName":"button","classList":[],"textPreview":"",
+                    "boundingBox":{"x":0,"y":0,"width":2,"height":2},"viewportVisible":true,"clippedByAncestors":false,
+                    "scroll":{"scrollTop":0,"scrollLeft":0,"scrollWidth":2,"scrollHeight":2,"clientWidth":2,"clientHeight":2,
+                        "overflowX":"visible","overflowY":"visible","hasHorizontalOverflow":false,"hasVerticalOverflow":false},
+                    "computedStyles":{},"aria":{"tabIndex":0},"inputState":{"isFormControl":false}
+                }}}));
+            }
+            _ => {}
+        }
+        Ok(json!({}))
+    });
+    MockCdpServer::start(SAMPLE_TOKEN, handler)
+}
+
+async fn saved_ref_engine(server: &MockCdpServer) -> PageEngine {
+    PageEngine::connect_unix(
+        &server.socket_path,
+        SAMPLE_TOKEN,
+        CdpClientConfig::default(),
+    )
+    .await
+    .expect("connect")
+}
+
+#[tokio::test]
+async fn inline_frame_refs_share_child_identity_and_expire_together() {
+    let server = saved_ref_server("inline", ENTRY_ONE);
+    let engine = saved_ref_engine(&server).await;
+    let snapshot = engine
+        .snapshot_for_export(SnapshotOptions::default())
+        .await
+        .expect("export");
+    assert_eq!(snapshot.refs.len(), 4);
+    // A missing child URL makes only that reference unusable.
+    assert!(snapshot.refs["e4"].frame_url.is_none());
+    assert!(snapshot.refs["e4"].history_entry_id.is_none());
+    assert!(matches!(
+        engine.inspect_ref("e4").await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    assert_eq!(
+        snapshot.refs["e1"].history_entry_id.as_deref(),
+        Some(ENTRY_ONE)
+    );
+    for key in ["e2", "e3"] {
+        let target = &snapshot.refs[key];
+        assert_eq!(target.frame_id.as_deref(), Some("nested"));
+        assert_eq!(
+            target.frame_url.as_deref(),
+            Some("https://app.example/frame")
+        );
+        assert_eq!(target.history_entry_id.as_deref(), Some(ENTRY_TWO));
+        assert!(engine.inspect_ref(key).await.is_ok());
+    }
+    server
+        .event_tx
+        .send(
+            json!({"sessionId":"main","method":"Page.navigatedWithinDocument",
+        "params":{"frameId":"nested","url":"https://app.example/frame?next"}}),
+        )
+        .expect("event");
+    engine
+        .client()
+        .send("Page.getFrameTree", json!({}))
+        .await
+        .expect("event barrier");
+    for key in ["e2", "e3"] {
+        assert!(matches!(
+            engine.resolve_ref(key),
+            Err(PageError::TargetNotFound(_))
+        ));
+    }
+    assert_eq!(engine.inspect_ref("e1").await.expect("parent").id, "node40");
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+#[tokio::test]
+async fn saved_history_recovers_and_checks_the_entry_on_a_new_connection() {
+    use oxi_browser_use::page::{SnapshotRefTarget, inspect_ref};
+    for mode in ["ok", "missing", "read", "exception", "no-value", "null"] {
+        let server = saved_ref_server(mode, ENTRY_ONE);
+        let engine = saved_ref_engine(&server).await;
+        let snapshot = engine
+            .snapshot_for_export(SnapshotOptions::default())
+            .await
+            .expect("export");
+        assert_eq!(snapshot.refs.len(), 3);
+        for target in snapshot.refs.values() {
+            assert_eq!(
+                target.history_entry_id.as_deref(),
+                Some(ENTRY_ONE),
+                "{mode}"
+            );
+        }
+        {
+            let log = server.log.lock().expect("log");
+            let tried: Vec<_> = log
+                .calls
+                .iter()
+                .filter(|c| c.method == "DOM.resolveNode")
+                .map(|c| c.params["backendNodeId"].as_i64().expect("node"))
+                .collect();
+            assert_eq!(tried, if mode == "ok" { vec![41] } else { vec![41, 42] });
+            assert_eq!(
+                log.released_objects.len(),
+                if mode == "missing" { 1 } else { tried.len() }
+            );
+        }
+        let saved: SnapshotRefTarget =
+            serde_json::from_value(serde_json::to_value(&snapshot.refs["e2"]).expect("serialize"))
+                .expect("parse");
+        // A CSS hint alone cannot identify the original element after export.
+        let hint = SnapshotRefTarget {
+            backend_dom_node_id: None,
+            history_entry_id: None,
+            css_selector: Some("button".into()),
+            ..saved.clone()
+        };
+        let before = server.log.lock().expect("log").calls.len();
+        assert!(matches!(
+            inspect_ref(engine.client(), &hint).await,
+            Err(PageError::TargetNotFound(_))
+        ));
+        assert_eq!(server.log.lock().expect("log").calls.len(), before);
+        engine.close(false, Some("done")).await.expect("close");
+        for entry in [ENTRY_ONE, ENTRY_TWO] {
+            let other = saved_ref_server("ok", entry);
+            let fresh = saved_ref_engine(&other).await;
+            let result = inspect_ref(fresh.client(), &saved).await;
+            if entry == ENTRY_ONE {
+                assert_eq!(result.expect("matching history").id, "node42");
+            } else {
+                assert!(matches!(result, Err(PageError::TargetNotFound(_))));
+            }
+            assert_eq!(other.log.lock().expect("log").released_objects, ["node42"]);
+            fresh.close(false, Some("done")).await.expect("close");
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_history_distinguishes_unavailable_entries_from_failed_probes() {
+    for mode in ["unavailable", "failed"] {
+        let server = saved_ref_server(mode, ENTRY_ONE);
+        let engine = saved_ref_engine(&server).await;
+        let result = engine.snapshot_for_export(SnapshotOptions::default()).await;
+        if mode == "unavailable" {
+            assert!(
+                result
+                    .expect("no entry provided")
+                    .refs
+                    .values()
+                    .all(|r| r.history_entry_id.is_none())
+            );
+        } else {
+            assert!(matches!(result, Err(PageError::TargetNotFound(_))));
+            assert!(engine.last_snapshot().is_none());
+            assert_eq!(
+                server.log.lock().expect("log").released_objects,
+                ["node41", "node42"]
+            );
+        }
+        engine.close(false, Some("done")).await.expect("close");
+    }
+}
+
 #[tokio::test]
 async fn serialized_refs_require_current_frame_before_node_lookup() {
     use oxi_browser_use::page::{SnapshotRefTarget, inspect_ref};

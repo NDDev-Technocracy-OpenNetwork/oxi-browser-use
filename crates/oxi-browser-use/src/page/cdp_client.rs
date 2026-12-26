@@ -1762,6 +1762,27 @@ mod navigation_tests {
     }
 
     #[tokio::test]
+    async fn frame_detach_invalidates_only_the_tracked_child_on_its_page() {
+        let (client, _) = client(CHILD);
+        let before = client.snapshot_epoch();
+        let frames = HashSet::from(["local".to_owned(), "root".to_owned()]);
+        assert!(client.track_snapshot(before, frames.clone()));
+        let detached = json!({"frameId":"local","reason":"remove"});
+        for sid in ["other", "main"] {
+            handle_cdp_event(
+                &mut client.lock_state(),
+                Some(sid),
+                "Page.frameDetached",
+                &detached,
+            );
+            assert_eq!(client.frame_is_current("local"), sid == "other");
+            assert!(client.frame_is_current("root"));
+        }
+        assert!(!client.track_snapshot(before, frames));
+        assert!(!client.frame_is_current("local"));
+    }
+
+    #[tokio::test]
     async fn snapshot_subscribes_before_reading_the_current_child_url() -> Result<(), PageError> {
         let (client, mut rx) = client("");
         let engine = PageEngine::from_client(client);

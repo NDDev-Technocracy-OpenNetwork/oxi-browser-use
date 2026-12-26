@@ -262,7 +262,7 @@ impl PageEngine {
         let epoch = self.client.snapshot_epoch();
         let mut result = capture_accessibility_snapshot(&self.client, &options).await?;
         if export {
-            result.bind_saved_refs(&self.client).await;
+            result.bind_saved_refs(&self.client).await?;
         }
         self.cache_snapshot(epoch, &result)?;
         Ok(result)
