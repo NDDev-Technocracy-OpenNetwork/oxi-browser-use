@@ -181,8 +181,6 @@ struct SharedState {
     default_session_id: Option<String>,
     main_frame_id: Option<String>,
     current_url: String,
-    // Same-document navigations let load waiters query readiness without expiring refs.
-    load_epoch: u64,
     nav_epoch: u64,
     dom_content_loaded: bool,
     load_event_fired: bool,
@@ -199,7 +197,6 @@ impl SharedState {
             default_session_id: None,
             main_frame_id: None,
             current_url: String::new(),
-            load_epoch: 0,
             nav_epoch: 0,
             dom_content_loaded: false,
             load_event_fired: false,
@@ -260,9 +257,10 @@ impl SharedState {
             }
         } else {
             self.main_frame_id = frame.map(str::to_owned);
-            self.nav_epoch = self.nav_epoch.saturating_add(1);
         }
-        self.load_epoch = self.load_epoch.saturating_add(1);
+        // A history change can reuse the DOM for a different action. Require a
+        // fresh snapshot even when the same backend node remains connected.
+        self.nav_epoch = self.nav_epoch.saturating_add(1);
         url.clone_into(&mut self.current_url);
         if let Some(target) = target {
             url.clone_into(&mut target.url);
@@ -601,23 +599,29 @@ impl CdpClient {
         child: &AttachedTargetInfo,
     ) -> Option<AttachedTargetInfo> {
         let sid = Some(child.session_id.as_str());
-        let _ = self.send_on_session(sid, "Page.enable", json!({})).await;
+        self.send_on_session(sid, "Page.enable", json!({}))
+            .await
+            .ok()?;
         let tree = self
             .send_on_session(sid, "Page.getFrameTree", json!({}))
             .await
-            .ok();
-        let mut state = self.lock_state();
-        let live = state.attached_targets.get_mut(&child.session_id)?;
-        if live.target_id != child.target_id {
+            .ok()?;
+        let frame = tree.pointer("/frameTree/frame")?;
+        if frame.get("id")?.as_str()? != child.target_id {
             return None;
         }
-        // A navigation event consumed while awaiting the reply takes precedence.
-        if live.url == child.url
-            && let Some(frame) = tree.as_ref().and_then(|t| t.pointer("/frameTree/frame"))
-            && frame.get("id").and_then(Value::as_str) == Some(live.target_id.as_str())
-            && let Some(url) = frame_url(frame)
+        let mut state = self.lock_state();
+        let live = state.attached_targets.get(&child.session_id)?;
+        if live.target_id != child.target_id
+            || live.target_type != "iframe"
+            || !state.is_page_child(live)
         {
-            live.url = url;
+            return None;
+        }
+        let live = state.attached_targets.get_mut(&child.session_id)?;
+        // A navigation event consumed while awaiting the reply takes precedence.
+        if live.url == child.url {
+            live.url = frame_url(frame)?;
         }
         Some(live.clone())
     }
@@ -648,7 +652,7 @@ impl CdpClient {
     pub(crate) fn load_tracker_snapshot(&self) -> LoadTrackerSnapshot {
         let guard = self.lock_state();
         LoadTrackerSnapshot {
-            nav_epoch: guard.load_epoch,
+            nav_epoch: guard.nav_epoch,
             dom_content_loaded: guard.dom_content_loaded,
             load_event_fired: guard.load_event_fired,
             inflight_urls: guard.inflight.values().map(|req| req.url.clone()).collect(),
@@ -669,7 +673,7 @@ impl CdpClient {
         guard.nav_epoch = guard.nav_epoch.saturating_add(1);
         guard.dom_content_loaded = false;
         guard.load_event_fired = false;
-        guard.load_epoch
+        guard.nav_epoch
     }
 
     /// Attach to the session's active `"page"` target and enable core inspection domains.
@@ -1626,7 +1630,7 @@ mod navigation_tests {
     }
 
     #[tokio::test]
-    async fn same_document_tracks_the_main_frame_without_expiring_its_nodes() {
+    async fn same_document_expires_refs_only_for_the_main_frame() {
         let (client, _) = client(CHILD);
         let mut state = client.lock_state();
         let full = json!({"frame":{"id":"root","url":MAIN}});
@@ -1641,7 +1645,8 @@ mod navigation_tests {
         );
         assert_eq!(state.current_url, next);
         assert_eq!(state.attached_targets["main"].url, next);
-        assert_eq!(state.nav_epoch, epoch);
+        assert!(state.nav_epoch > epoch);
+        let epoch = state.nav_epoch;
         handle_cdp_event(&mut state, None, "Page.frameNavigated", &full);
         assert_eq!(state.current_url, MAIN);
         assert!(state.nav_epoch > epoch);
@@ -1741,24 +1746,30 @@ mod navigation_tests {
                 .as_deref(),
             Some("child")
         );
-        for (session, frame, url) in [
-            ("main", "root", "https://app.example/route"),
-            ("child", "widget", "https://widget.example/changed"),
-        ] {
-            handle_cdp_event(
-                &mut engine.client().lock_state(),
-                Some(session),
-                "Page.navigatedWithinDocument",
-                &json!({"frameId":frame,"url":url}),
-            );
-        }
-        assert_eq!(engine.client().current_url(), "https://app.example/route");
+        handle_cdp_event(
+            &mut engine.client().lock_state(),
+            Some("child"),
+            "Page.navigatedWithinDocument",
+            &json!({"frameId":"widget","url":"https://widget.example/changed"}),
+        );
         assert!(engine.resolve_ref("e1").is_ok());
         // A stale child must fail before even trying DOM.resolveNode.
         tokio::select! {
             result = engine.inspect_ref("e2") => assert!(matches!(result, Err(PageError::TargetNotFound(_)))),
             _ = rx.recv() => return Err(PageError::Protocol("unexpected child command".into())),
         }
+        let route = "https://app.example/route";
+        handle_cdp_event(
+            &mut engine.client().lock_state(),
+            Some("main"),
+            "Page.navigatedWithinDocument",
+            &json!({"frameId":"root","url":route}),
+        );
+        assert_eq!(engine.client().current_url(), route);
+        assert!(matches!(
+            engine.resolve_ref("e1"),
+            Err(PageError::TargetNotFound(_))
+        ));
         Ok(())
     }
 }

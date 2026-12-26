@@ -31,7 +31,7 @@ use super::snapshot::SnapshotOptions;
 use super::{PageEngine, PageError};
 
 mod private_output;
-use private_output::PrivateOutput;
+pub use private_output::PrivateOutput;
 pub use private_output::{validate_private_output_path, write_private_output_file};
 
 const MAX_READ_FILE_BYTES: u64 = 8 * 1024 * 1024;

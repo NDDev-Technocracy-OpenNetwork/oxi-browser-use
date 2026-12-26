@@ -453,9 +453,22 @@ function startParityFixtureServer(): ParityFixtureServer {
           const markup = `<!doctype html>
             <input aria-label="Fallback" id="fallback" type="unrecognized">
             <input aria-label="Padded" id="padded" type=" text ">
+            <input aria-label="Cancel" id="cancel">
+            <input aria-label="Move focus" id="move">
+            <input aria-label="Other" id="other" value="unchanged">
             <div id="host"></div>
             <output id="result"></output>
+            <output id="events"></output>
             <script>
+              const events = document.querySelector("#events");
+              document.querySelector("#cancel").addEventListener("beforeinput", event => {
+                event.preventDefault();
+                events.textContent += "cancel";
+              });
+              document.querySelector("#move").addEventListener("beforeinput", () => {
+                document.querySelector("#other").focus();
+                events.textContent += "move";
+              });
               const inner = document.createElement("input");
               inner.setAttribute("aria-label", "Inner control");
               document.querySelector("#host").attachShadow({mode:"closed"}).append(inner);
@@ -814,6 +827,24 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
           outcomes: [0, 0, 0],
           values: "alpha|beta|gamma",
         });
+        // A synchronous event is the ordering barrier. Both calls must fail
+        // even though each control passed the initial focus check.
+        for (const selector of ["#cancel", "#move"]) {
+          const fill = await runRustPageCli(
+            stack,
+            session,
+            ["fill", "--selector", selector, "--stdin"],
+            "sample",
+          );
+          expect(fill.exitCode).not.toBe(0);
+        }
+        const events = await runRustPageCli(stack, session, ["inspect", "--selector", "#events"]);
+        expect(events.json?.text_preview).toBe("cancelmove");
+        for (const selector of ["#cancel", "#move", "#other"]) {
+          const probe = await runRustPageCli(stack, session, ["inspect", "--selector", selector]);
+          const state = probe.json?.input_state;
+          expect(isObject(state) && state.value).toBe(selector === "#other" ? "unchanged" : "");
+        }
       } finally {
         await stack.closeSession(chrome, session);
       }

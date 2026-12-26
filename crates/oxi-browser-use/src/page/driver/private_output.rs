@@ -125,14 +125,16 @@ impl Directory {
     }
 }
 
-pub(super) struct PrivateOutput<'a> {
+/// One destination with its existing directory identities held across capture.
+pub struct PrivateOutput<'a> {
     parents: Vec<Directory>,
     missing: Vec<&'a OsStr>,
     name: &'a OsStr,
 }
 
 impl<'a> PrivateOutput<'a> {
-    pub(super) fn prepare(path: &'a Path) -> Result<Self, PageDriverError> {
+    /// Check the path without creating any files or directories.
+    pub fn prepare(path: &'a Path) -> Result<Self, PageDriverError> {
         let raw = path.as_os_str().as_bytes();
         if raw.contains(&0) || raw.ends_with(b"/") || raw.ends_with(b"/.") {
             return Err(invalid("invalid output file name"));
@@ -201,7 +203,8 @@ impl<'a> PrivateOutput<'a> {
         Ok(path)
     }
 
-    pub(super) fn write(mut self, bytes: &[u8]) -> Result<(), PageDriverError> {
+    /// Publish once, refusing a changed directory chain.
+    pub fn write(mut self, bytes: &[u8]) -> Result<(), PageDriverError> {
         for part in &self.missing {
             self.verify()?;
             let entry = self.parent()?.join(part);
