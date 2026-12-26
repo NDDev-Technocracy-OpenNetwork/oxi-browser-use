@@ -732,6 +732,179 @@ function createTransportBackedSession(
 describe("RFC 6455 close status codes, ExecutorSession.close & CLI lifecycle cleanup", () => {
   const testSessionPathId = "a".repeat(32);
 
+  for (const scenario of ["timeout", "abort", "manual dispose", "reject", "late creation"]) {
+    test(`unconfirmed helper cleanup: ${scenario} retires the owned session once`, async () => {
+      const server = await startMockUnixWsServer();
+      const transport = new UnixCdpWebSocketTransport({
+        socketPath: server.socketPath,
+        requestPath: `/session/${testSessionPathId}`,
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let disables = 0;
+      const listeners = new EventEmitter();
+      const cdp = Object.assign(listeners, {
+        async send(method: string) {
+          if (method === "Debugger.enable") {
+            started();
+            if (scenario === "late creation") await held;
+          }
+          if (method === "Debugger.disable") {
+            disables++;
+            if (scenario === "reject") throw new Error("private-fixture-detail");
+            await held;
+          }
+          return {};
+        },
+      }) as unknown as CDPSession;
+      try {
+        await transport.connect(5_000);
+        const session = createTransportBackedSession(transport, server.dir);
+        session.cdpSessions.set(await session.ensurePage(), cdp);
+        const engine = new ExecutorEngine({ session, maxOutputChars: 8 });
+        const result = engine.execute({
+          id: "held",
+          timeout_ms: scenario === "abort" ? 5_000 : 80,
+          code:
+            scenario === "manual dispose"
+              ? "const dbg = await createDebugger(); await dbg.dispose();"
+              : "await createDebugger(); await new Promise(() => {});",
+        });
+        await ready;
+        if (scenario === "abort") {
+          await Bun.sleep(0);
+          expect(engine.abort("held")).toBe(true);
+        }
+        const response = await Promise.race([result, Bun.sleep(1_500).then(() => undefined)]);
+        expect(response).toBeDefined();
+        expect(response?.ok).toBe(false);
+        expect(response?.aborted).toBe(true);
+        expect(response?.timed_out).toBe(scenario !== "abort");
+        expect(response?.error?.message).toContain("cleanup_unconfirmed");
+        expect(listeners.eventNames()).toEqual([]);
+        expect(JSON.stringify(response)).not.toContain("private-fixture-detail");
+        expect(engine.abort("held")).toBe(false);
+        const frame = await server.waitForCloseFrame(1_000);
+        expect(frame.code).toBe(WS_CLOSE_ABNORMAL_SESSION);
+        expect(frame.reason).toBe("cleanup_unconfirmed");
+        const next = await engine.execute({ id: "next", code: "state.reused = true" });
+        expect(next.ok).toBe(false);
+        expect(engine.state.reused).toBeUndefined();
+        release();
+        await Bun.sleep(0);
+        await session.close();
+        const retry = await new ExecutorEngine({ session }).execute({
+          id: "retry",
+          code: "state.reused = true",
+        });
+        expect(retry.error?.message).toContain("cleanup_unconfirmed");
+        expect(session.state.reused).toBeUndefined();
+        expect(listeners.eventNames()).toEqual([]);
+        expect(disables).toBe(1);
+        expect(server.closeFrames).toHaveLength(1);
+      } finally {
+        release();
+        transport.close();
+        await server.close();
+      }
+    });
+  }
+
+  for (const scoped of [true, false]) {
+    test(`NDJSON reports uncertain cleanup before EOF with scoped close hook=${scoped}`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "oxi-abort-eof-"));
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let received = "";
+      output.setEncoding("utf8");
+      output.on("data", (chunk: string) => {
+        received += chunk;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let closes = 0;
+      let browserCloses = 0;
+      const page = { on() {}, once() {}, isClosed: () => false } as unknown as Page;
+      const session = new ExecutorSession({
+        artifactsDir: dir,
+        page,
+        context: { pages: () => [page], on() {} } as unknown as BrowserContext,
+        browser: {
+          async close() {
+            browserCloses++;
+          },
+        } as unknown as Browser,
+        ...(scoped
+          ? {
+              closeHook: async () => {
+                closes++;
+                await held;
+              },
+            }
+          : {}),
+      });
+      const events = new EventEmitter();
+      session.cdpSessions.set(
+        page,
+        Object.assign(events, {
+          async send(method: string) {
+            if (method === "Debugger.disable") await held;
+            return {};
+          },
+        }) as unknown as CDPSession,
+      );
+      try {
+        const blocked = {
+          id: "one",
+          code: "await createDebugger(); await new Promise(() => {});",
+          timeout_ms: 80,
+        };
+        const next = { id: "two", code: "state.reused = true;" };
+        const lines = [blocked, next, { shutdown: true }].map((msg) => JSON.stringify(msg));
+        input.end(`${lines.join("\n")}\n`);
+        const exit = runCliMain({
+          argv: [
+            "--cdp-socket",
+            join(dir, "fixture.sock"),
+            "--session-token",
+            testSessionPathId,
+            "--keep-session",
+          ],
+          env: {},
+          stdin: input,
+          stdout: output,
+          signalTarget: new EventEmitter(),
+          connectUnixSocket: async () => session,
+        });
+        await expect(exit).rejects.toThrow("cleanup_unconfirmed");
+        const results = received
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        expect(results).toHaveLength(3);
+        expect(results[1]).toMatchObject({ id: "one", ok: false, timed_out: true, aborted: true });
+        expect(results[1].error.message).toContain("cleanup_unconfirmed");
+        expect(results[2]).toMatchObject({ id: "two", ok: false, timed_out: false });
+        expect(session.state.reused).toBeUndefined();
+        expect(closes).toBe(scoped ? 1 : 0);
+        expect(browserCloses).toBe(0);
+        expect(events.eventNames()).toEqual([]);
+      } finally {
+        release();
+        if (scoped) await session.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 2_500);
+  }
+
   test("default transport.close('done') sends masked 0x8 frame with big-endian 1000 + 'done'", async () => {
     const server = await startMockUnixWsServer();
     try {
@@ -1506,6 +1679,14 @@ describe("output bounding, console folding & AsyncLocalStorage abort loop", () =
       expect(engine.state.started).toBe(true);
       expect(sentMethods).toContain("Debugger.enable");
       expect(sentMethods).toContain("Debugger.disable");
+      expect(res.output).toContain("persistent state preserved");
+      const retry = await engine.execute({
+        id: "retry",
+        code: "const dbg = await createDebugger(); await Promise.all([dbg.dispose(), dbg.dispose()]); return state.started;",
+      });
+      expect(retry.ok).toBe(true);
+      expect(retry.output).toBe("true");
+      expect(sentMethods.filter((method) => method === "Debugger.disable")).toHaveLength(2);
 
       let remainingListenerCount = 0;
       for (const set of activeListeners.values()) {

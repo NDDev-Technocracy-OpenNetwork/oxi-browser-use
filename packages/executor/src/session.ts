@@ -915,6 +915,24 @@ export function createLocalSessionBridge(): SessionBridge {
   };
 }
 
+// Keep retirement local to the session, including across executor engine instances.
+const scopedSessions = new WeakSet<ExecutorSession>();
+const retiring = new WeakMap<ExecutorSession, Promise<unknown>>();
+
+export function hasUnconfirmedCleanup(session: ExecutorSession | null): boolean {
+  return session !== null && retiring.has(session);
+}
+
+export function retireAfterAbort(session: ExecutorSession, drain: Promise<unknown>): void {
+  const prior = retiring.get(session);
+  // An external browser without a scoped close hook is not ours to close.
+  const closing =
+    prior === undefined && scopedSessions.has(session)
+      ? session.close({ abnormal: true, reason: "cleanup_unconfirmed" })
+      : undefined;
+  retiring.set(session, Promise.allSettled([prior, drain, closing]));
+}
+
 /**
  * Stateful isolated executor session holding Playwright handles, persistent user `state`,
  * cached CDP sessions, bounded log buffers, contained artifact/download paths, and bridge hooks.
@@ -953,6 +971,7 @@ export class ExecutorSession {
     this.logs = new PageLogCollector();
     this.bridge = options.bridge ?? createLocalSessionBridge();
     this.closeHook = options.closeHook;
+    if (this.closeHook !== undefined) scopedSessions.add(this);
 
     for (const existing of this.context.pages()) {
       this.logs.attachPage(existing);

@@ -111,25 +111,59 @@ describe("screenshot artifact persistence", () => {
     expect(fs.readFileSync(other, "utf8")).toBe("original");
   });
 
-  test.skipIf(process.platform === "win32")("capture rejects in-root leaf links", async () => {
-    const png = Buffer.from("89504e470d0a1a0a0000000d494844520000000100000001", "hex");
-    const page = {
-      evaluate: async () => ({ width: 1, height: 1, devicePixelRatio: 1, scrollX: 0, scrollY: 0 }),
-      screenshot: async () => png,
-    } as unknown as Page;
-    const cdp = {
-      send: async () => ({ frameTree: { frame: { id: "main" } }, styleSheetId: "style" }),
-    } as unknown as CDPSession;
-    const cdpSessions = new WeakMap([[page, cdp]]);
-    fs.symlinkSync(other, target);
-    const capture = () =>
-      captureCleanScreenshot(page, { artifactsDir: root, outputPath: target, cdpSessions });
-    await expect(capture()).rejects.toThrow();
-    expect(fs.existsSync(other)).toBe(false);
-    fs.writeFileSync(other, "original", { mode: 0o644 });
-    const mode = fs.lstatSync(other).mode;
-    await expect(capture()).rejects.toThrow();
-    expect(fs.lstatSync(other).mode).toBe(mode);
-    expect(fs.readFileSync(other, "utf8")).toBe("original");
-  });
+  test.skipIf(process.platform === "win32")(
+    "capture writes directly and rejects linked paths",
+    async () => {
+      const png = Buffer.from("89504e470d0a1a0a0000000d494844520000000100000001", "hex");
+      const page = {
+        evaluate: async () => ({
+          width: 1,
+          height: 1,
+          devicePixelRatio: 1,
+          scrollX: 0,
+          scrollY: 0,
+        }),
+        screenshot: async () => png,
+      } as unknown as Page;
+      const cdp = {
+        send: async () => ({ frameTree: { frame: { id: "main" } }, styleSheetId: "style" }),
+      } as unknown as CDPSession;
+      const cdpSessions = new WeakMap([[page, cdp]]);
+      fs.symlinkSync(other, target);
+      const capture = () =>
+        captureCleanScreenshot(page, { artifactsDir: root, outputPath: target, cdpSessions });
+      await expect(capture()).rejects.toThrow();
+      expect(fs.existsSync(other)).toBe(false);
+      fs.writeFileSync(other, "original", { mode: 0o644 });
+      const mode = fs.lstatSync(other).mode;
+      await expect(capture()).rejects.toThrow();
+      expect(fs.lstatSync(other).mode).toBe(mode);
+      expect(fs.readFileSync(other, "utf8")).toBe("original");
+
+      const folder = join(root, "folder");
+      fs.mkdirSync(folder);
+      const alias = join(root, "alias");
+      fs.symlinkSync(folder, alias);
+      const original = join(folder, "original.png");
+      fs.writeFileSync(original, "unchanged");
+      await expect(
+        captureCleanScreenshot(page, {
+          artifactsDir: root,
+          outputPath: join(alias, "original.png"),
+          cdpSessions,
+        }),
+      ).rejects.toThrow();
+      expect(fs.readFileSync(original, "utf8")).toBe("unchanged");
+
+      const direct = join(folder, "nested", "capture.png");
+      const save = () =>
+        captureCleanScreenshot(page, { artifactsDir: root, outputPath: direct, cdpSessions });
+      await save();
+      expect(fs.lstatSync(direct).mode & 0o7777).toBe(0o600);
+      fs.chmodSync(direct, 0o644);
+      await save();
+      expect(fs.lstatSync(direct).mode & 0o7777).toBe(0o600);
+      expect(fs.readFileSync(direct)).toEqual(png);
+    },
+  );
 });

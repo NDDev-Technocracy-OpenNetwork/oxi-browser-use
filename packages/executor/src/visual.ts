@@ -698,8 +698,11 @@ function writeArtifactIfRequested(
   // The containment resolver follows even in-root leaf links. Reject them
   // before creating directories or handing a resolved referent to the writer.
   const requested = resolve(realpathSync(options.artifactsDir), normalizedOutputPath);
-  if (lstatSync(requested, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Error("artifact target must not be a symlink");
+  if (
+    requested !== contained ||
+    lstatSync(requested, { throwIfNoEntry: false })?.isSymbolicLink()
+  ) {
+    throw new Error("artifact output must not use symlinks");
   }
   mkdirSync(dirname(contained), { recursive: true });
   const verified = resolveContainedArtifactPath(options.artifactsDir, normalizedOutputPath);

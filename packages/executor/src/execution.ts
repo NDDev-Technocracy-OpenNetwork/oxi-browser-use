@@ -26,8 +26,8 @@ import {
   MAX_NDJSON_LINE_BYTES,
 } from "./contract.generated.ts";
 import {
-  createDebugger,
-  createEditor,
+  createExecutionDebugger,
+  createExecutionEditor,
   getCDPSession,
   getReactComponentInfo,
   getStylesForLocator,
@@ -36,7 +36,7 @@ import {
   SessionDownloads,
 } from "./devtools.ts";
 import { resolveContainedArtifactPath, scrubSensitiveText } from "./security.ts";
-import type { ExecutorSession } from "./session.ts";
+import { type ExecutorSession, hasUnconfirmedCleanup, retireAfterAbort } from "./session.ts";
 import { captureAccessibilitySnapshot, refToLocator, type SnapshotRefMap } from "./snapshot.ts";
 import { captureCleanScreenshot, screenshotWithAccessibilityLabels } from "./visual.ts";
 
@@ -402,6 +402,21 @@ function formatConsoleArgs(args: readonly unknown[]): string {
     .join(" ");
 }
 
+/** One local grace period for the whole batch, separate from the request timeout. */
+export async function cleanupConfirmed(work: Promise<boolean>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.catch(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 250);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface ExecutorEngineOptions {
   /** Optional connected browser session; may be null in pure unit-test execution mode. */
   readonly session?: ExecutorSession | null;
@@ -460,21 +475,53 @@ export class ExecutorEngine {
     };
   }
 
-  private async runAbortCleanups(ctx: ExecutionContext): Promise<void> {
+  private async managedHelper<T extends { dispose(): Promise<void> }>(
+    ctx: ExecutionContext,
+    create: (onDisposeFailure: () => void) => Promise<T>,
+  ): Promise<T> {
+    const signal = ctx.abortController.signal;
+    throwIfAborted(signal);
+    let failed = false;
+    const ready = create(() => {
+      failed = true;
+    });
+    // Register before awaiting creation. Abort and explicit dispose share one operation.
+    let disposal: Promise<void> | undefined;
+    const dispose = () => (disposal ??= ready.then((helper) => helper.dispose()));
+    const unregister = this.registerAbortCleanup(ctx, async () => {
+      await dispose();
+      if (failed) throw new Error("cleanup_unconfirmed");
+    });
+    const helper = await raceWithAbort(signal, () => ready);
+    return {
+      ...helper,
+      async dispose(): Promise<void> {
+        await dispose();
+        if (!failed) unregister();
+      },
+    };
+  }
+
+  private async runAbortCleanups(ctx: ExecutionContext): Promise<boolean> {
     const set = this.abortCleanups.get(ctx);
     if (set === undefined || set.size === 0) {
-      return;
+      return true;
     }
     const pending = Array.from(set);
     set.clear();
-    await Promise.allSettled(pending.map((cleanup) => cleanup()));
+    const drain = Promise.allSettled(pending.map((cleanup) => cleanup())).then((results) =>
+      results.every((result) => result.status === "fulfilled"),
+    );
+    if (await cleanupConfirmed(drain)) return true;
+    if (this.session !== null) retireAfterAbort(this.session, drain);
+    return false;
   }
 
   /**
    * Non-destructively abort an in-flight execution by ID without destroying `state`.
    *
    * Aborts the execution's `AbortSignal` so cooperative async helpers reject promptly and any
-   * per-execution CDP helpers (`createDebugger`, `createEditor`) are disposed. Cannot preempt a
+   * per-execution CDP helpers begin disposal. Unconfirmed cleanup prevents reuse. Cannot preempt a
    * non-yielding synchronous CPU loop inside the same JS event loop.
    */
   abort(executionId: string, reason = "aborted by caller"): boolean {
@@ -496,6 +543,19 @@ export class ExecutorEngine {
    * Non-yielding synchronous loops are bounded only by external subprocess supervision.
    */
   async execute(request: ExecutionRequestMessage): Promise<ExecutionResponse> {
+    if (hasUnconfirmedCleanup(this.session)) {
+      return {
+        id: request.id,
+        ok: false,
+        output: "",
+        truncated: false,
+        aborted: true,
+        timed_out: false,
+        duration_ms: 0,
+        steps: [],
+        error: { name: "AbortError", message: "cleanup_unconfirmed: session unavailable" },
+      };
+    }
     const startedAtMs = performance.now();
     const timeoutMs = Math.max(1, request.timeout_ms ?? this.defaultTimeoutMs);
     const abortController = new AbortController();
@@ -519,7 +579,6 @@ export class ExecutorEngine {
         timedOut = true;
         const err = new Error(`execution timed out after ${timeoutMs}ms`);
         err.name = "AbortError";
-        ctx.warnings.push(`Execution timed out after ${timeoutMs}ms; persistent state preserved.`);
         abortController.abort(err);
       }
     }, timeoutMs);
@@ -579,8 +638,11 @@ export class ExecutorEngine {
             timedOut ||
             abortController.signal.aborted ||
             (error instanceof Error && error.name === "AbortError");
-          if (isAbort) {
-            await this.runAbortCleanups(ctx);
+          const confirmed = !isAbort || (await this.runAbortCleanups(ctx));
+          if (timedOut && confirmed) {
+            ctx.warnings.push(
+              `Execution timed out after ${timeoutMs}ms; persistent state preserved.`,
+            );
           }
           const errObj = error instanceof Error ? error : new Error(String(error));
           const bounded = formatBoundedOutput({
@@ -600,8 +662,10 @@ export class ExecutorEngine {
             steps: ctx.steps.records(),
             error: {
               name: errObj.name,
-              message: scrubSensitiveText(errObj.message),
-              ...(errObj.stack !== undefined
+              message: confirmed
+                ? scrubSensitiveText(errObj.message)
+                : "cleanup_unconfirmed: helper disposal not confirmed, session unavailable",
+              ...(confirmed && errObj.stack !== undefined
                 ? { stack: scrubSensitiveText(errObj.stack).slice(0, 1_500) }
                 : {}),
             },
@@ -750,56 +814,21 @@ export class ExecutorEngine {
         raceWithAbort(ctx.abortController.signal, async () =>
           getCDPSession(requirePage(), session?.cdpSessions),
         ),
-      createDebugger: async () => {
-        const signal = ctx.abortController.signal;
-        throwIfAborted(signal);
-        const created = await raceWithAbort(signal, async () => {
-          const dbg = await createDebugger(
-            requirePage(),
-            session !== null ? { cdpSessions: session.cdpSessions } : {},
-          );
-          if (signal.aborted) {
-            await dbg.dispose().catch(() => {});
-            throw toAbortError(signal.reason);
-          }
-          return dbg;
-        });
-        const unregister = this.registerAbortCleanup(ctx, async () => {
-          await created.dispose().catch(() => {});
-        });
-        return {
-          ...created,
-          async dispose(): Promise<void> {
-            unregister();
-            await created.dispose();
-          },
-        };
-      },
-      createEditor: async () => {
-        const signal = ctx.abortController.signal;
-        throwIfAborted(signal);
-        const created = await raceWithAbort(signal, async () => {
-          const editor = await createEditor(
-            requirePage(),
-            session !== null ? { cdpSessions: session.cdpSessions } : {},
-          );
-          if (signal.aborted) {
-            await editor.dispose().catch(() => {});
-            throw toAbortError(signal.reason);
-          }
-          return editor;
-        });
-        const unregister = this.registerAbortCleanup(ctx, async () => {
-          await created.dispose().catch(() => {});
-        });
-        return {
-          ...created,
-          async dispose(): Promise<void> {
-            unregister();
-            await created.dispose();
-          },
-        };
-      },
+      createDebugger: () =>
+        this.managedHelper(ctx, (onDisposeFailure) =>
+          createExecutionDebugger(requirePage(), {
+            cdpSessions: requireSession().cdpSessions,
+            onDisposeFailure,
+            signal: ctx.abortController.signal,
+          }),
+        ),
+      createEditor: () =>
+        this.managedHelper(ctx, () =>
+          createExecutionEditor(requirePage(), {
+            cdpSessions: requireSession().cdpSessions,
+            signal: ctx.abortController.signal,
+          }),
+        ),
       getStylesForLocator: async (target: Parameters<typeof getStylesForLocator>[1]) =>
         ctx.steps.step("getStylesForLocator", async () => {
           throwIfAborted(ctx.abortController.signal);
