@@ -1706,6 +1706,8 @@ export class ExtensionController {
 
       const result = await runAuthorizedLogin(request, targetTabId, createdForLogin, {
         api: this.api,
+        ownedTabIds: () => this.groups.tabIds(sessionId),
+        ownsLiveTab: (tab) => this.groups.ownsLiveTab(sessionId, tab),
         protectedDomains: this.settings.protectedDomains,
         signal: abort.signal,
         detachStrict: (id) => this.supervisor.detachStrict(id),

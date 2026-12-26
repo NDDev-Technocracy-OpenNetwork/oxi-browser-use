@@ -306,6 +306,13 @@ export class GroupRegistry {
     return session?.closing === false && session.tabs.some((tab) => tab.id === tabId);
   }
 
+  ownsLiveTab(sessionId: string, tab: ChromeTab): boolean {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined || session.closing) return false;
+    const owned = session.tabs.find((entry) => entry.id === tab.id);
+    return owned !== undefined && isOwnedInChrome(owned, session.groupId, tab);
+  }
+
   sessionOf(tabId: number): string | undefined {
     for (const session of this.sessions.values()) {
       if (session.tabs.some((tab) => tab.id === tabId)) {

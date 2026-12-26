@@ -5,6 +5,10 @@ export interface ChromeEvent<Args extends unknown[], Result = void> {
   addListener(listener: (...args: Args) => Result): void;
 }
 
+interface FocusEvent<T> extends ChromeEvent<[T]> {
+  removeListener(listener: (event: T) => void): void;
+}
+
 export interface ChromeTab {
   id?: number;
   openerTabId?: number;
@@ -104,6 +108,7 @@ export interface ChromeApi {
       options: { active?: boolean; url?: string; pinned?: boolean },
     ): Promise<unknown>;
     onCreated: ChromeEvent<[ChromeTab]>;
+    onActivated: FocusEvent<{ tabId: number; windowId: number }>;
     onUpdated: ChromeEvent<
       [
         number,
@@ -128,6 +133,8 @@ export interface ChromeApi {
     onRemoved: ChromeEvent<[ChromeTabGroup]>;
   };
   windows: {
+    get(windowId: number): Promise<{ focused: boolean }>;
+    onFocusChanged: FocusEvent<number>;
     update(windowId: number, options: { focused: boolean }): Promise<unknown>;
   };
   storage: {

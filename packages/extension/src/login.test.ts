@@ -177,6 +177,12 @@ describe("evaluateConsentGate", () => {
 });
 
 function setupRunner(chrome: FakeChrome, popups: number[] = []) {
+  // Model a foreground fixture unless a test supplied its own selection.
+  const first = chrome.liveTabIds()[0];
+  if (first !== undefined && ![...chrome.tabs.values()].some((tab) => tab.active)) {
+    const tab = chrome.tabs.get(first);
+    if (tab !== undefined) tab.active = true;
+  }
   const closedTabs: number[] = [];
   const detachedTabs: number[] = [];
   return {
@@ -184,6 +190,9 @@ function setupRunner(chrome: FakeChrome, popups: number[] = []) {
     detachedTabs,
     deps: {
       api: chrome.api,
+      ownedTabIds: () => chrome.liveTabIds(),
+      ownsLiveTab: (tab: { id?: number; pinned?: boolean }) =>
+        tab.id !== undefined && !tab.pinned && chrome.tabs.has(tab.id),
       protectedDomains: ["bank.example"],
       signal: new AbortController().signal,
       detachStrict: async (tabId: number) => {
@@ -821,6 +830,82 @@ describe("runAuthorizedLogin state machine", () => {
     expect(report.handoff_reason).toBe("login_rejected");
     expect(chrome.attached.size).toBe(0);
   });
+
+  for (const scenario of [
+    "restore",
+    "user tab",
+    "user window",
+    "switch away",
+    "switch away and back",
+    "switch windows",
+    "activation rejected",
+    "prior pinned",
+  ]) {
+    test(`login focus ownership: ${scenario}`, async () => {
+      const chrome = new FakeChrome();
+      const primary = chrome.openUserTab("about:blank");
+      const prior = chrome.openUserTab("about:blank");
+      const later = chrome.openUserTab("about:blank");
+      await chrome.api.tabs.update(prior, { active: true });
+      if (scenario === "user window") chrome.focusedWindowId = 2;
+      const owned = scenario === "user tab" ? [primary] : [primary, prior];
+      const { deps } = setupRunner(chrome);
+      const update = chrome.api.tabs.update;
+      const changes: number[] = [];
+      const query = chrome.api.tabs.query;
+      let globalQueries = 0;
+      chrome.api.tabs.query = async (filter) => {
+        globalQueries++;
+        return query(filter);
+      };
+      chrome.api.tabs.update = async (id, options) => {
+        if (options.active) {
+          changes.push(id);
+          if (scenario === "activation rejected") throw new Error("activation refused");
+        }
+        await update(id, options);
+      };
+      let nowMs = 0;
+      chrome.respondToCommand = (method) => {
+        if (method !== "Runtime.evaluate") return {};
+        nowMs += 5;
+        return {
+          result: {
+            value: makeProbe({
+              anyPasswordInputCount: 1,
+              visiblePassword: { autofilled: false, x: 100, y: 120 },
+              submitButton: { x: 100, y: 180 },
+            }),
+          },
+        };
+      };
+      const { report } = await runAuthorizedLogin(baseRequest(), primary, false, {
+        ...deps,
+        now: () => nowMs,
+        ownedTabIds: () => owned,
+        ownsLiveTab: (tab) => tab.id !== undefined && owned.includes(tab.id) && !tab.pinned,
+        detachStrict: async (id) => {
+          await deps.detachStrict(id);
+          if (scenario.startsWith("switch away")) await update(later, { active: true });
+          if (scenario === "switch away and back") await update(primary, { active: true });
+          if (scenario === "switch windows") await chrome.api.windows.update(2, { focused: true });
+          if (scenario === "prior pinned") await update(prior, { pinned: true });
+        },
+      });
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(globalQueries).toBe(0);
+      const untouched = scenario === "user tab" || scenario === "user window";
+      expect(changes).toEqual(
+        scenario === "restore" ? [primary, prior] : untouched ? [] : [primary],
+      );
+      expect(chrome.focusedWindowId).toBe(
+        scenario === "user window" || scenario === "switch windows" ? 2 : 1,
+      );
+      expect(chrome.commands.some((cmd) => cmd.method === "Page.bringToFront")).toBe(false);
+      expect(chrome.focusEvents.tabActivated.listenerCount).toBe(0);
+      expect(chrome.focusEvents.windowFocusChanged.listenerCount).toBe(0);
+    });
+  }
 
   test("selects single saved credential via native Views popup sequence without reading password", async () => {
     const chrome = new FakeChrome();

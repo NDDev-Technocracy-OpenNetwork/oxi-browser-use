@@ -29,6 +29,7 @@ import {
   PURPOSE_SECRET_MARKERS,
   PURPOSE_SECRET_PREFIXES,
 } from "./contract.generated.ts";
+import { type LoginFocusDeps, loginFocus } from "./login-focus.ts";
 import {
   clampLoginTimeoutMs,
   containsMaterialConsentTerm,
@@ -133,10 +134,8 @@ export type ConsentEvaluation =
     }
   | { readonly action: "handoff_material"; readonly reason: string };
 
-export interface LoginRunnerDeps {
-  readonly api: ChromeApi;
+export interface LoginRunnerDeps extends LoginFocusDeps {
   readonly protectedDomains: readonly string[];
-  readonly signal: AbortSignal;
   readonly detachStrict: (tabId: number) => Promise<void>;
   readonly getSpawnedPopupTabs: () => number[];
   readonly closeTab: (tabId: number) => Promise<void>;
@@ -1635,7 +1634,7 @@ export async function runAuthorizedLogin(
   // Keep any host-resolved credential strictly ephemeral and wipe unconditionally in finally.
   let credential = request.credential;
   const resolverCredentialId = credential?.credentialId;
-  let restoreActiveTabId: number | undefined;
+  const tabFocus = loginFocus(deps, primaryTabId, COMMAND_TIMEOUT_MS);
   const attachedTabs = new Set<number>();
 
   const detachOne = async (tabId: number): Promise<void> => {
@@ -1882,33 +1881,10 @@ export async function runAuthorizedLogin(
       return parseActiveInputFocusProbe(value);
     };
 
-    const bringTabToFrontForFocus = async (tabId: number, currentTab: ChromeTab): Promise<void> => {
-      if (!currentTab.active) {
-        const activeTabs = await deps.api.tabs.query({ active: true }).catch(() => []);
-        const prevActive = activeTabs.find(
-          (candidate) => candidate.windowId === currentTab.windowId && candidate.id !== tabId,
-        );
-        if (restoreActiveTabId === undefined && prevActive?.id !== undefined) {
-          restoreActiveTabId = prevActive.id;
-        }
-        await withTimeout(
-          deps.api.tabs.update(tabId, { active: true }),
-          COMMAND_TIMEOUT_MS,
-          "activate login tab",
-        ).catch(() => undefined);
-      }
-      await withTimeout(
-        deps.api.windows.update(currentTab.windowId, { focused: true }),
-        COMMAND_TIMEOUT_MS,
-        "focus login window",
-      ).catch(() => undefined);
-      await ensureAttached(tabId);
-      await withTimeout(
-        deps.api.debugger.sendCommand({ tabId }, "Page.bringToFront", {}),
-        COMMAND_TIMEOUT_MS,
-        "bring login tab to front",
-      ).catch(() => undefined);
+    const acquireFocus = async (currentTab: ChromeTab): Promise<boolean> => {
+      if (!(await tabFocus.acquire(currentTab.windowId).catch(() => false))) return false;
       await sleep(Math.min(NATIVE_ACTIVATE_SETTLE_MS, remainingMs()));
+      return tabFocus.acquire(currentTab.windowId).catch(() => false);
     };
 
     const dispatchKey = async (
@@ -1997,7 +1973,7 @@ export async function runAuthorizedLogin(
       let focus = await probeAndSelectActiveUsername(tabId);
       if (focus === null || !focus.focused) {
         if (!currentTab.active) {
-          await bringTabToFrontForFocus(tabId, currentTab);
+          if (!(await acquireFocus(currentTab))) return false;
           checkAbort();
           await dispatchClick(tabId, { x: field.x, y: field.y });
           focus = await probeAndSelectActiveUsername(tabId);
@@ -2664,7 +2640,9 @@ export async function runAuthorizedLogin(
           let pwSelect = await probeAndSelectActivePassword(primaryTabId);
           if (pwSelect === null || !pwSelect.focused) {
             if (!guard.tab.active) {
-              await bringTabToFrontForFocus(primaryTabId, guard.tab);
+              if (!(await acquireFocus(guard.tab))) {
+                return await finishHandoff(primaryTabId, "no_saved_credential", guard.url);
+              }
               checkAbort();
               await dispatchClick(primaryTabId, {
                 x: initialPasswordField.x,
@@ -2782,9 +2760,9 @@ export async function runAuthorizedLogin(
           nativePopupAttempted.add(attemptKey);
 
           // Native Chromium Views AutofillPopupViewViews only opens on an active, focused tab.
-          // Temporarily activate primaryTabId if it is backgrounded and restore the previous active
-          // tab in finally once the login workflow settles.
-          await bringTabToFrontForFocus(primaryTabId, tab);
+          if (!(await acquireFocus(tab))) {
+            return await finishHandoff(primaryTabId, "no_saved_credential", url);
+          }
           checkAbort();
 
           currentProbe = await probeTab(primaryTabId).catch(() => currentProbe);
@@ -3040,8 +3018,6 @@ export async function runAuthorizedLogin(
     credential = undefined;
     request.credential = undefined;
     await detachAll();
-    if (restoreActiveTabId !== undefined) {
-      await deps.api.tabs.update(restoreActiveTabId, { active: true }).catch(() => undefined);
-    }
+    await tabFocus.restore().catch(() => undefined);
   }
 }

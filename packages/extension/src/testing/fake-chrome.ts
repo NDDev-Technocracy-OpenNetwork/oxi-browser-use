@@ -27,6 +27,11 @@ export class FakeEvent<Args extends unknown[], Result = void> implements ChromeE
     this.listeners.push(listener);
   }
 
+  removeListener(listener: (...args: Args) => Result): void {
+    const index = this.listeners.indexOf(listener);
+    if (index >= 0) this.listeners.splice(index, 1);
+  }
+
   emit(...args: Args): Result[] {
     return this.listeners.map((listener) => listener(...args));
   }
@@ -75,6 +80,12 @@ export class FakePort implements ChromePort {
 type MutableChromeTab = { -readonly [K in keyof ChromeTab]: ChromeTab[K] } & { id: number };
 
 export class FakeChrome {
+  focusedWindowId = 1;
+  // Login-only listeners are installed for a focus change, never at startup.
+  readonly focusEvents = {
+    tabActivated: new FakeEvent<[{ tabId: number; windowId: number }]>(),
+    windowFocusChanged: new FakeEvent<[number]>(),
+  };
   /** Order of calls that change the browser, for example `ungroup:1`. */
   readonly log: string[] = [];
   /** Groups whose last tab was removed while still grouped. Chrome would keep them as ghosts. */
@@ -296,7 +307,14 @@ export class FakeChrome {
         },
         update: async (tabId, { active, url, pinned }) => {
           const tab = this.tab(tabId);
-          tab.active = active ?? tab.active;
+          if (active && !tab.active) {
+            for (const other of this.tabs.values()) {
+              if (other.windowId === tab.windowId) other.active = other.id === tabId;
+            }
+            this.focusEvents.tabActivated.emit({ tabId, windowId: tab.windowId });
+          } else if (active === false) {
+            tab.active = false;
+          }
           if (url !== undefined) {
             this.log.push(`navigate:${tabId}:${url}`);
             tab.url = url;
@@ -311,6 +329,7 @@ export class FakeChrome {
           }
         },
         onCreated: events.tabCreated,
+        onActivated: this.focusEvents.tabActivated,
         onUpdated: events.tabUpdated,
         onRemoved: events.tabRemoved,
         onReplaced: events.tabReplaced,
@@ -330,7 +349,16 @@ export class FakeChrome {
         onUpdated: events.groupUpdated,
         onRemoved: events.groupRemoved,
       },
-      windows: { update: async () => undefined },
+      windows: {
+        get: async (windowId) => ({ focused: windowId === this.focusedWindowId }),
+        onFocusChanged: this.focusEvents.windowFocusChanged,
+        update: async (windowId, options) => {
+          if (options.focused && this.focusedWindowId !== windowId) {
+            this.focusedWindowId = windowId;
+            this.focusEvents.windowFocusChanged.emit(windowId);
+          }
+        },
+      },
       storage: {
         session: this.session,
         local: this.local,
