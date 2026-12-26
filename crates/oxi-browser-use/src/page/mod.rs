@@ -206,9 +206,11 @@ impl PageEngine {
                 "snapshot ref {key:?} not found in latest snapshot (capture a fresh snapshot)"
             ))
         })?;
-        if let Some(id) = &target.frame_id
-            && !self.client.frame_is_current(id)
-        {
+        if target.frame_id.as_deref().is_none_or(|id| {
+            !self
+                .client
+                .frame_is_current(id, target.session_id.as_deref())
+        }) {
             return Err(PageError::TargetNotFound(
                 "stale snapshot target (capture a fresh snapshot)".to_owned(),
             ));
@@ -226,7 +228,7 @@ impl PageEngine {
         let frames = snapshot
             .refs
             .values()
-            .filter_map(|target| target.frame_id.clone())
+            .filter_map(|target| Some((target.frame_id.clone()?, target.session_id.clone())))
             .collect();
         let mut cache = self.lock_snapshot();
         if !self.client.track_snapshot(epoch, frames) {

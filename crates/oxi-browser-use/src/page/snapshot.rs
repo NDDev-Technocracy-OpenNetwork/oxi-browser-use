@@ -235,6 +235,9 @@ pub struct SnapshotRefTarget {
     /// Flat CDP child session ID for OOPIF targets, when distinct from the main page session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Owning OOPIF target ID for a verified inline document below that session's root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_root_frame_id: Option<String>,
     /// Lowercase HTML tag name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_name: Option<String>,
@@ -985,6 +988,12 @@ fn render_frame_tree(
         .iter()
         .filter(|n| !child_id_set.contains(n.node_id.as_str()))
         .collect();
+    // A disconnected tree or a dangling parent cannot establish which
+    // unidentified document belongs to the requested frame.
+    let single_root = match roots.as_slice() {
+        [root] if root.parent_id.is_none() => Some(*root),
+        _ => None,
+    };
     if roots.is_empty()
         && let Some(first) = ax_nodes.first()
     {
@@ -1038,6 +1047,7 @@ fn render_frame_tree(
         dom_index: &'a HashMap<i64, DomNodeMeta>,
         base_depth: usize,
         frame_ctx: &'a FrameRenderContext<'a>,
+        single_root: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -1069,10 +1079,12 @@ fn render_frame_tree(
         // skipped nodes too, but never cross an unidentified document boundary.
         let parent_name = parent.map_or("", |p| p.name);
         let frame = match (node.frame_id.as_deref(), parent) {
+            (Some(""), _) => AxFrame::Unknown,
+            (Some(id), _) if Some(id) == env.frame_ctx.frame_id => AxFrame::Root,
             (Some(id), _) => AxFrame::Id(id),
-            (None, None) => AxFrame::Root,
-            (None, Some(_)) if is_ax_document(node) => AxFrame::Unknown,
-            (None, Some(p)) => p.frame,
+            (None, None) if env.single_root => AxFrame::Root,
+            (None, Some(p)) if !is_ax_document(node) => p.frame,
+            _ => AxFrame::Unknown,
         };
         let child_parent = Parent {
             name: parent_name,
@@ -1120,25 +1132,32 @@ fn render_frame_tree(
             state.ref_counter += 1;
             let ref_id = format!("e{}", state.ref_counter);
             let ctx = env.frame_ctx;
-            let owner = if ctx.session_id.is_some() {
-                // The attached OOPIF has its own verified frame and URL.
-                AxFrame::Root
-            } else if node.frame_id.is_none()
+            // DOM ancestry may refine the root fallback, but must never
+            // override an inline AX document or bridge an unknown boundary.
+            let owner = if matches!(frame, AxFrame::Root)
+                && node.frame_id.is_none()
                 && let Some(id) = spec.dom_meta.and_then(|m| m.frame_id.as_deref())
             {
                 AxFrame::Id(id)
             } else {
                 frame
             };
-            let (frame_id, url, name) = match owner {
-                AxFrame::Unknown => (None, None, None),
+            let (frame_id, url, name, session_root_frame_id) = match owner {
+                AxFrame::Unknown => (None, None, None, None),
                 AxFrame::Id(id) if Some(id) != ctx.frame_id => {
-                    (Some(id), ctx.inline_urls.get(id).copied(), None)
+                    let url = ctx.inline_urls.get(id).copied();
+                    let root = ctx
+                        .frame_id
+                        .filter(|_| ctx.session_id.is_some() && url.is_some());
+                    (Some(id), url, None, root)
                 }
-                AxFrame::Root | AxFrame::Id(_) => (ctx.frame_id, ctx.frame_url, ctx.frame_name),
+                AxFrame::Root | AxFrame::Id(_) => {
+                    (ctx.frame_id, ctx.frame_url, ctx.frame_name, None)
+                }
             };
             let frame_key = frame_id.or(url).unwrap_or("main");
-            let dup_key = format!("{frame_key}\0{}\0{}", spec.role, spec.name);
+            let session_key = ctx.session_id.unwrap_or_default();
+            let dup_key = format!("{session_key}\0{frame_key}\0{}\0{}", spec.role, spec.name);
             let nth_index = state.role_name_counts.get(&dup_key).copied().unwrap_or(0);
             state.role_name_counts.insert(dup_key, nth_index + 1);
             let in_shadow_dom = spec.dom_meta.is_some_and(|m| m.in_shadow_dom);
@@ -1155,7 +1174,8 @@ fn render_frame_tree(
                 frame_url: url.map(str::to_owned),
                 history_entry_id: None,
                 frame_name: name.map(str::to_owned),
-                session_id: env.frame_ctx.session_id.map(str::to_owned),
+                session_id: ctx.session_id.map(str::to_owned),
+                session_root_frame_id: session_root_frame_id.map(str::to_owned),
                 tag_name: spec.dom_meta.map(|m| m.tag_name.clone()),
                 id: spec.dom_meta.and_then(|m| m.id.clone()),
                 test_id: spec.dom_meta.and_then(|m| m.test_id.clone()),
@@ -1231,9 +1251,10 @@ fn render_frame_tree(
     // The standalone formatter has no Page.getFrameTree. Only a single AX
     // document root can identify the frame described by the caller's options.
     let frame_ctx = FrameRenderContext {
-        frame_id: frame_ctx.frame_id.or_else(|| match roots.as_slice() {
-            [root] if is_ax_document(root) => root.frame_id.as_deref(),
-            _ => None,
+        frame_id: frame_ctx.frame_id.or_else(|| {
+            single_root
+                .filter(|root| is_ax_document(root))
+                .and_then(|root| root.frame_id.as_deref())
         }),
         ..*frame_ctx
     };
@@ -1242,6 +1263,7 @@ fn render_frame_tree(
         dom_index,
         base_depth,
         frame_ctx: &frame_ctx,
+        single_root: single_root.is_some(),
     };
     for root in roots {
         visit(root, base_depth, None, &env, &mut visited, lines, state);
@@ -1606,14 +1628,17 @@ pub fn format_accessibility_snapshot(
         session_id: None,
         inline_urls: &HashMap::new(),
     };
-    format_snapshot(ax_nodes, dom_nodes, main_ctx, child_frames)
+    format_snapshot(ax_nodes, dom_nodes, main_ctx, child_frames, &HashMap::new())
 }
+
+type FrameTreeChild = (String, String, Option<String>);
 
 fn format_snapshot(
     ax_nodes: &[RawAxNode],
     dom_nodes: &[RawDomNode],
     main_ctx: FrameRenderContext<'_>,
     child_frames: &[StitchedAxFrame],
+    attached_frames: &HashMap<String, Vec<FrameTreeChild>>,
 ) -> SnapshotResult {
     let options = main_ctx.options;
     let mut state = BuildState {
@@ -1648,13 +1673,19 @@ fn format_snapshot(
             "- iframe {}:",
             json_quote(&truncate_chars(&safe_label, 90))
         ));
+        // An attached session has its own frame namespace, even when its
+        // tree is unavailable to the standalone formatter.
+        let attached_urls = child
+            .session_id
+            .as_ref()
+            .map(|sid| inline_frame_urls(attached_frames.get(sid).map_or(&[], Vec::as_slice)));
         let child_ctx = FrameRenderContext {
             options,
             frame_id: child.frame_id.as_deref(),
             frame_url: child.frame_url.as_deref(),
             frame_name: child.frame_name.as_deref(),
             session_id: child.session_id.as_deref(),
-            inline_urls: main_ctx.inline_urls,
+            inline_urls: attached_urls.as_ref().unwrap_or(main_ctx.inline_urls),
         };
         render_frame_tree(
             &child.ax_nodes,
@@ -1778,7 +1809,7 @@ async fn fetch_dom_nodes(client: &CdpClient, session_id: Option<&str>) -> Vec<Ra
 
 // Index the live tree before skipping frames already present in the main AX
 // response. A missing or ambiguous ID cannot establish a document URL.
-fn inline_frame_urls(frames: &[(String, String, Option<String>)]) -> HashMap<&str, &str> {
+fn inline_frame_urls(frames: &[FrameTreeChild]) -> HashMap<&str, &str> {
     let mut seen = HashSet::new();
     let mut urls = HashMap::new();
     for (id, url, _) in frames {
@@ -1880,8 +1911,9 @@ pub async fn capture_accessibility_snapshot(
     }
 
     // 2. Attached OOPIF child sessions tracked on the client.
+    let mut attached_frames = HashMap::new();
     for oopif in client.child_iframe_sessions() {
-        let Some(oopif) = client.refresh_child_frame(&oopif).await else {
+        let Some((oopif, tree)) = client.refresh_child_frame_tree(&oopif).await else {
             continue;
         };
         if !oopif.url.is_empty()
@@ -1908,6 +1940,10 @@ pub async fn capture_accessibility_snapshot(
             if !oopif.url.is_empty() {
                 covered_urls.insert(oopif.url.clone());
             }
+            attached_frames.insert(
+                oopif.session_id.clone(),
+                collect_frame_tree_children(&tree, &mut HashSet::new()),
+            );
             child_frames.push(StitchedAxFrame {
                 frame_id: (!oopif.target_id.is_empty()).then_some(oopif.target_id),
                 frame_url: (!oopif.url.is_empty()).then_some(oopif.url),
@@ -1932,12 +1968,185 @@ pub async fn capture_accessibility_snapshot(
         &main_dom_nodes,
         main_ctx,
         &child_frames,
+        &attached_frames,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_inline_refs_keep_their_document_and_session() -> Result<(), serde_json::Error> {
+        let tree = json!({"frameTree": {
+            "frame":{"id":"outer", "url":"https://widget.example/"},
+            "childFrames":[
+                {"frame":{"id":"nested", "url":"https://widget.example/form", "urlFragment":"#edit"}},
+                {"frame":{"id":"ambiguous", "url":"https://widget.example/a"}},
+                {"frame":{"id":"ambiguous", "url":"https://widget.example/b"}}
+            ]
+        }});
+        let children = collect_frame_tree_children(&tree, &mut HashSet::new());
+        let ax = parse_ax_nodes_from_cdp(&json!({"nodes": [
+            {"nodeId":"1", "role":{"value":"RootWebArea"}, "childIds":["2","3","7","8","9"]},
+            {"nodeId":"2", "role":{"value":"button"}},
+            {"nodeId":"3", "role":{"value":"RootWebArea"}, "frameId":"nested", "childIds":["4","5"]},
+            {"nodeId":"4", "role":{"value":"button"}, "frameId":"nested"},
+            {"nodeId":"5", "ignored":true, "childIds":["6"]},
+            {"nodeId":"6", "role":{"value":"button"}, "backendDOMNodeId":16},
+            {"nodeId":"7", "role":{"value":"button"}, "frameId":"ambiguous"},
+            {"nodeId":"8", "role":{"value":"button"}, "frameId":"missing"},
+            {"nodeId":"9", "role":{"value":"RootWebArea"}, "childIds":["10"]},
+            {"nodeId":"10", "role":{"value":"button"}, "backendDOMNodeId":20}
+        ]}));
+        let dom = parse_dom_nodes_from_cdp(&json!({"root":{
+            "nodeId":1, "backendNodeId":11, "nodeType":9, "nodeName":"#document", "frameId":"outer",
+            "children":[
+                {"nodeId":6, "backendNodeId":16, "nodeType":1, "nodeName":"BUTTON"},
+                {"nodeId":10, "backendNodeId":20, "nodeType":1, "nodeName":"BUTTON"}
+            ]
+        }}));
+        let child = StitchedAxFrame {
+            frame_id: Some("outer".into()),
+            frame_url: Some("https://widget.example/".into()),
+            frame_name: Some("Widget".into()),
+            session_id: Some("child".into()),
+            ax_nodes: ax,
+            dom_nodes: dom,
+        };
+        let ctx = FrameRenderContext {
+            options: &SnapshotOptions::default(),
+            frame_id: Some("main"),
+            frame_url: Some("https://app.example/"),
+            frame_name: None,
+            session_id: None,
+            inline_urls: &HashMap::from([("missing", "https://app.example/embed")]),
+        };
+        let sessions = HashMap::from([("child".into(), children)]);
+        let snapshot = format_snapshot(&[], &[], ctx, &[child], &sessions);
+        let refs = &snapshot.refs;
+        assert_eq!(refs["e1"].frame_id.as_deref(), Some("outer"));
+        assert_eq!(
+            refs["e1"].frame_url.as_deref(),
+            Some("https://widget.example/")
+        );
+        let ordinary = json!(refs["e1"]);
+        assert!(ordinary.get("session_root_frame_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<SnapshotRefTarget>(ordinary)?,
+            refs["e1"]
+        );
+        for key in ["e2", "e3"] {
+            assert_eq!(refs[key].frame_id.as_deref(), Some("nested"));
+            assert_eq!(
+                refs[key].frame_url.as_deref(),
+                Some("https://widget.example/form#edit")
+            );
+            assert_eq!(refs[key].session_id.as_deref(), Some("child"));
+            assert_eq!(refs[key].session_root_frame_id.as_deref(), Some("outer"));
+            assert_eq!(refs[key].frame_name, None);
+        }
+        assert_eq!(refs["e2"].nth_index, 0);
+        assert_eq!(refs["e3"].nth_index, 1);
+        for key in ["e4", "e5", "e6"] {
+            assert_eq!(refs[key].frame_url, None);
+            assert_eq!(refs[key].session_root_frame_id, None);
+        }
+        assert_eq!(refs["e6"].frame_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn attached_inline_refs_never_borrow_the_main_tree() {
+        let ax = parse_ax_nodes_from_cdp(&json!({"nodes":[
+            {"nodeId":"1", "role":{"value":"button"}, "frameId":"nested"}
+        ]}));
+        let child = StitchedAxFrame {
+            frame_id: Some("outer".into()),
+            frame_url: Some("https://widget.example/".into()),
+            frame_name: None,
+            session_id: Some("child".into()),
+            ax_nodes: ax.clone(),
+            dom_nodes: vec![],
+        };
+        let sibling = StitchedAxFrame {
+            frame_id: Some("sibling".into()),
+            frame_url: Some("https://other.example/".into()),
+            session_id: Some("other".into()),
+            ..child.clone()
+        };
+        let ctx = FrameRenderContext {
+            options: &SnapshotOptions::default(),
+            frame_id: Some("root"),
+            frame_url: Some("https://app.example/"),
+            frame_name: None,
+            session_id: None,
+            inline_urls: &HashMap::from([("nested", "https://app.example/embed")]),
+        };
+        let sibling_url = "https://other.example/embed";
+        let sessions = HashMap::from([(
+            "other".into(),
+            vec![("nested".into(), sibling_url.into(), None)],
+        )]);
+        let snapshot = format_snapshot(&ax, &[], ctx, &[child, sibling], &sessions);
+        assert_eq!(
+            snapshot.refs["e1"].frame_url.as_deref(),
+            Some("https://app.example/embed")
+        );
+        assert_eq!(snapshot.refs["e2"].frame_id.as_deref(), Some("nested"));
+        assert_eq!(snapshot.refs["e2"].frame_url, None);
+        assert_eq!(snapshot.refs["e3"].frame_url.as_deref(), Some(sibling_url));
+        assert_eq!(
+            snapshot.refs["e3"].session_root_frame_id.as_deref(),
+            Some("sibling")
+        );
+        assert_eq!(snapshot.refs["e1"].session_root_frame_id, None);
+        assert!(snapshot.refs.values().all(|target| target.nth_index == 0));
+    }
+
+    #[test]
+    fn unlinked_ax_roots_do_not_inherit_the_primary_document() {
+        let ctx = FrameRenderContext {
+            options: &SnapshotOptions::default(),
+            frame_id: Some("root"),
+            frame_url: Some("https://app.example/"),
+            frame_name: Some("main"),
+            session_id: None,
+            inline_urls: &HashMap::new(),
+        };
+        let ax = parse_ax_nodes_from_cdp(&json!({"nodes":[
+            {"nodeId":"1", "role":{"value":"RootWebArea"}, "frameId":"root", "childIds":["2"]},
+            {"nodeId":"2", "role":{"value":"button"}},
+            {"nodeId":"3", "role":{"value":"RootWebArea"}, "childIds":["4","5"]},
+            {"nodeId":"4", "role":{"value":"button"}},
+            {"nodeId":"5", "role":{"value":"button"}, "frameId":"root"},
+            {"nodeId":"6", "role":{"value":"RootWebArea"}, "childIds":["7"]},
+            {"nodeId":"7", "role":{"value":"button"}}
+        ]}));
+        let snapshot = format_snapshot(&ax, &[], ctx, &[], &HashMap::new());
+        for key in ["e1", "e3"] {
+            assert_eq!(snapshot.refs[key].frame_id.as_deref(), Some("root"));
+            assert_eq!(
+                snapshot.refs[key].frame_url.as_deref(),
+                Some("https://app.example/")
+            );
+        }
+        for key in ["e2", "e4"] {
+            assert_eq!(snapshot.refs[key].frame_id, None);
+            assert_eq!(snapshot.refs[key].frame_url, None);
+            assert_eq!(snapshot.refs[key].frame_name, None);
+        }
+        let orphan = parse_ax_nodes_from_cdp(&json!({"nodes":[
+            {"nodeId":"1", "parentId":"absent", "role":{"value":"RootWebArea"}, "childIds":["2"]},
+            {"nodeId":"2", "role":{"value":"button"}}
+        ]}));
+        let options = SnapshotOptions {
+            frame_url: Some("https://app.example/".into()),
+            ..SnapshotOptions::default()
+        };
+        let snapshot = format_accessibility_snapshot(&orphan, &[], &options, &[]);
+        assert_eq!(snapshot.refs["e1"].frame_url, None);
+    }
 
     #[test]
     fn inline_ax_descendants_keep_their_document_frame() {
@@ -1984,7 +2193,7 @@ mod tests {
             session_id: None,
             inline_urls: &inline_frame_urls(&children),
         };
-        let live = format_snapshot(&ax, &[], ctx, &[]);
+        let live = format_snapshot(&ax, &[], ctx, &[], &HashMap::new());
         for key in ["e1", "e2"] {
             assert_eq!(live.refs[key].frame_id.as_deref(), Some("nested"));
             assert_eq!(
@@ -2022,7 +2231,7 @@ mod tests {
             session_id: None,
             inline_urls: &HashMap::new(),
         };
-        let snapshot = format_snapshot(&ax, &[], ctx, &[]);
+        let snapshot = format_snapshot(&ax, &[], ctx, &[], &HashMap::new());
         let refs = &snapshot.refs;
         assert_eq!(refs["e1"].frame_id.as_deref(), Some("missing"));
         assert_eq!(refs["e2"].frame_id, None);

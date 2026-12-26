@@ -24,7 +24,10 @@ tree is omitted from the snapshot.
 
 Across CLI connections, a saved reference must resolve its original backend
 node in the matching frame ID and URL. A CSS hint alone is insufficient.
-Inline iframe descendants inherit their document's frame identity.
+Inline iframe descendants inherit their document's frame identity. A nested
+document in an out-of-process iframe keeps its own ID and URL. The outer frame
+only identifies the attached session to revalidate. An unlinked accessibility
+root without a provable document identity cannot supply actionable references.
 
 The CLI checks the current history entry on one node per frame and can try
 one distinct node if the first probe fails or returns no entry. If a probe
@@ -32,7 +35,9 @@ fails and neither node supplies an ID, export stops. Capture a fresh snapshot
 once the page settles. The CLI never retries an action. A recorded entry ID
 must match on reuse. If the browser explicitly supplies no entry or an older
 file has no entry ID, the client cannot distinguish identical URLs on a
-surviving node across connections. Recapture after navigation.
+surviving node across connections. For a nested document in an out-of-process
+iframe the CLI withholds the backend node ID in that case. Other controls
+remain usable. Recapture after navigation.
 
 For CLI snapshot reference files and CLI or MCP screenshots, the host holds
 directory handles from preflight through publication. Linux requires accessible
