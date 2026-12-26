@@ -2,7 +2,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Readable, Writable } from "node:stream";
-import { inspect as utilInspect } from "node:util";
+import { inspect as utilInspect, types as utilTypes } from "node:util";
 import {
   getCleanHTML,
   getLatestLogs,
@@ -360,18 +360,42 @@ export function formatBoundedOutput(options: BoundedOutputOptions): BoundedOutpu
   };
 }
 
-function jsonOutputReplacer(this: Record<string, unknown>, key: string, val: unknown): unknown {
-  const raw = this[key];
-  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
-    return `[Buffer ${raw.byteLength} bytes]`;
-  }
-  if (raw instanceof Map) {
-    return Object.fromEntries(raw.entries());
-  }
-  if (raw instanceof Set) {
-    return Array.from(raw.values());
-  }
-  return val;
+function compactBytes(value: unknown): unknown {
+  return value instanceof Uint8Array ? `[Buffer ${value.byteLength} bytes]` : value;
+}
+
+function createOutputReplacer() {
+  // JSON calls toJSON before its replacer, which would expand nested Buffers into byte arrays.
+  // Forward each property lazily so we see the original value once, in JSON traversal order.
+  const views = new WeakMap<object, object>();
+  return (_key: string, value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value;
+    if (ArrayBuffer.isView(value)) return compactBytes(value);
+    if (utilTypes.isBoxedPrimitive(value)) return value;
+    const cached = views.get(value);
+    if (cached !== undefined) return cached;
+
+    let source = value;
+    if (value instanceof Map) source = Object.fromEntries(value.entries());
+    if (value instanceof Set) source = Array.from(value.values());
+    if (Array.isArray(source)) {
+      // JSON reads array indices by length, including holes and non-enumerable indices.
+      const array = new Proxy([], {
+        get: (_, key) => compactBytes(Reflect.get(source, key)),
+      });
+      views.set(value, array);
+      return array;
+    }
+    const view: object = Object.create(null);
+    views.set(value, view);
+    for (const key of Object.keys(source)) {
+      Object.defineProperty(view, key, {
+        enumerable: true,
+        get: () => compactBytes(Reflect.get(source, key)),
+      });
+    }
+    return view;
+  };
 }
 
 export function serializeValueForOutput(value: unknown): string {
@@ -385,7 +409,7 @@ export function serializeValueForOutput(value: unknown): string {
     return `[Buffer ${value.byteLength} bytes]`;
   }
   try {
-    const serialized = JSON.stringify(value, jsonOutputReplacer, 2);
+    const serialized = JSON.stringify(value, createOutputReplacer(), 2);
     return typeof serialized === "string" ? serialized : String(value);
   } catch {
     return utilInspect(value, { depth: 4, maxArrayLength: 100, colors: false });
@@ -803,13 +827,29 @@ export class ExecutorEngine {
           await session?.logs.flushPendingBodies(250);
           return res;
         }),
-      getLatestLogs: async (opts?: Parameters<typeof getLatestLogs>[1]) =>
-        ctx.steps.step("getLatestLogs", async () => {
-          throwIfAborted(ctx.abortController.signal);
-          const activeSession = requireSession();
-          await activeSession.logs.flushPendingBodies(250);
-          return getLatestLogs(activeSession.logs, opts);
-        }),
+      getLatestLogs: (opts?: Parameters<typeof getLatestLogs>[1]) => {
+        throwIfAborted(ctx.abortController.signal);
+        const { logs } = requireSession();
+        const snapshot = getLatestLogs(logs, opts);
+        // Old snippets consume an array immediately. Delegate the async interface to
+        // one lazy Promise so awaiting the same snapshot twice only flushes once.
+        let refreshed: Promise<typeof snapshot> | undefined;
+        return new Proxy(snapshot, {
+          get(target, key, receiver) {
+            if (key !== "then" && key !== "catch" && key !== "finally") {
+              return Reflect.get(target, key, receiver);
+            }
+            return (...args: unknown[]) => {
+              refreshed ??= ctx.steps.step("getLatestLogs", async () => {
+                await logs.flushPendingBodies(250);
+                throwIfAborted(ctx.abortController.signal);
+                return getLatestLogs(logs, opts);
+              });
+              return Reflect.apply(refreshed[key], refreshed, args);
+            };
+          },
+        });
+      },
       getCDPSession: async () =>
         raceWithAbort(ctx.abortController.signal, async () =>
           getCDPSession(requirePage(), session?.cdpSessions),
