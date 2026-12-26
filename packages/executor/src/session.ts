@@ -880,21 +880,25 @@ export class PageLogCollector {
     this.pushMutable({ ...entry });
   }
 
-  /** Wait for the current snapshot. A shorter positive timeout expires that snapshot early. */
+  /** A caller can stop waiting early without discarding diagnostics for other readers. */
   async flushPendingBodies(timeoutMs = ERROR_BODY_TIMEOUT_MS): Promise<void> {
     if (this.pendingBodyReads.size === 0) {
       return;
     }
-    const snapshot = Array.from(this.pendingBodyReads.values());
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs > 0 && timeoutMs < ERROR_BODY_TIMEOUT_MS) {
-      timer = setTimeout(() => {
-        for (const read of snapshot) read.finish();
-      }, timeoutMs);
-      timer.unref?.();
+    const snapshot = Promise.all(Array.from(this.pendingBodyReads.values(), (read) => read.done));
+    if (timeoutMs <= 0 || timeoutMs >= ERROR_BODY_TIMEOUT_MS) {
+      await snapshot;
+      return;
     }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.all(snapshot.map((read) => read.done));
+      await Promise.race([
+        snapshot,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);

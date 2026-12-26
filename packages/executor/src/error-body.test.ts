@@ -166,6 +166,18 @@ test("clearing the ring drops pending work without freeing live slots", async ()
   expect(logs.all()).toHaveLength(1);
 });
 
+test("one caller timing out does not discard another caller's pending diagnostics", async () => {
+  const { logs, respond } = fixture();
+  const delayed = Promise.withResolvers<string>();
+  respond(small, () => delayed.promise);
+  const normal = logs.flushPendingBodies();
+  await logs.flushPendingBodies(5);
+  expect(logs.all()[0]?.responseBody).toBeUndefined();
+  delayed.resolve("retrying");
+  await normal;
+  expect(logs.all()[0]?.responseBody).toBe("retrying");
+});
+
 test("late completion and size probes cannot start a stale text read", async () => {
   const { logs, respond } = fixture();
   const finished = Promise.withResolvers<null>();
@@ -185,7 +197,7 @@ test("late completion and size probes cannot start a stale text read", async () 
   };
   respond(json, text, metadata);
   respond(json, text, { ...metadata, finished: async () => null });
-  await logs.flushPendingBodies(5);
+  await logs.flushPendingBodies();
   finished.resolve(null);
   sizes.resolve({ responseBodySize: 8 });
   await Promise.all([finished.promise, sizes.promise]);
