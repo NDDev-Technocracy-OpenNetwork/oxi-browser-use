@@ -17,9 +17,16 @@ back, so check the result before retrying.
 The separate blind login implementation is unchanged.
 
 Capture a new snapshot after a main-frame history change, even if the same nodes
-remain on screen. For an out-of-process iframe, the engine subscribes to page
-events and matches the child frame tree to the attached target. An unavailable
-or mismatched tree causes that child to be omitted from the snapshot.
+remain on screen. In a connected session, an iframe navigation invalidates that
+frame's references even when its URL stays the same. Other frames retain their
+references. An out-of-process iframe with an unavailable or mismatched frame
+tree is omitted from the snapshot.
+
+Across CLI connections, saved references must match the live frame ID and URL.
+CLI snapshots also record the current browser history entry ID when available.
+A recorded ID must still match before use. Without an entry ID, a disconnected
+client cannot distinguish two entries with the same URL and surviving node.
+Recapture after navigation or if a legacy file lacks the frame identity.
 
 For CLI snapshot reference files and CLI or MCP screenshots, the host holds
 directory handles from preflight through publication. Linux requires accessible

@@ -173,6 +173,12 @@ struct InflightRequest {
     url: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnapshotEpoch {
+    pub page: u64,
+    frames: u64,
+}
+
 #[derive(Debug)]
 struct SharedState {
     log_capacity: usize,
@@ -182,6 +188,10 @@ struct SharedState {
     main_frame_id: Option<String>,
     current_url: String,
     nav_epoch: u64,
+    // Child navigation must expire that frame's refs without marking the page as reloaded.
+    frame_epoch: u64,
+    // Only retain IDs from the last snapshot, even on long-lived pages.
+    current_frames: HashSet<String>,
     dom_content_loaded: bool,
     load_event_fired: bool,
     inflight: HashMap<String, InflightRequest>,
@@ -198,6 +208,8 @@ impl SharedState {
             main_frame_id: None,
             current_url: String::new(),
             nav_epoch: 0,
+            frame_epoch: 0,
+            current_frames: HashSet::new(),
             dom_content_loaded: false,
             load_event_fired: false,
             inflight: HashMap::new(),
@@ -223,6 +235,11 @@ impl SharedState {
         false
     }
 
+    fn advance_frame(&mut self, id: &str) {
+        self.frame_epoch = self.frame_epoch.saturating_add(1);
+        self.current_frames.remove(id);
+    }
+
     fn observe_navigation(
         &mut self,
         session: Option<&str>,
@@ -236,11 +253,15 @@ impl SharedState {
         {
             // An OOPIF root may include parentId. Nested frames in that session must
             // not overwrite its URL, which is part of the persisted ref identity.
-            if let Some(target) = self.attached_targets.get_mut(sid)
+            if let Some(id) = frame
+                && let Some(target) = self.attached_targets.get(sid)
                 && target.target_type == "iframe"
-                && frame == Some(target.target_id.as_str())
+                && id == target.target_id
+                && self.is_page_child(target)
+                && let Some(target) = self.attached_targets.get_mut(sid)
             {
                 url.clone_into(&mut target.url);
+                self.advance_frame(id);
             }
             return;
         }
@@ -253,6 +274,9 @@ impl SharedState {
                 .as_deref()
                 .or_else(|| target.as_ref().map(|t| t.target_id.as_str()));
             if frame.is_none() || frame != root {
+                if let Some(id) = frame {
+                    self.advance_frame(id);
+                }
                 return;
             }
         } else {
@@ -261,6 +285,7 @@ impl SharedState {
         // A history change can reuse the DOM for a different action. Require a
         // fresh snapshot even when the same backend node remains connected.
         self.nav_epoch = self.nav_epoch.saturating_add(1);
+        self.current_frames.clear();
         url.clone_into(&mut self.current_url);
         if let Some(target) = target {
             url.clone_into(&mut target.url);
@@ -538,6 +563,28 @@ impl CdpClient {
 
     pub(crate) fn navigation_epoch(&self) -> u64 {
         self.lock_state().nav_epoch
+    }
+
+    pub(crate) fn snapshot_epoch(&self) -> SnapshotEpoch {
+        let state = self.lock_state();
+        SnapshotEpoch {
+            page: state.nav_epoch,
+            frames: state.frame_epoch,
+        }
+    }
+
+    // Install the snapshot's frame set only if the capture saw no navigation.
+    pub(crate) fn track_snapshot(&self, epoch: SnapshotEpoch, frames: HashSet<String>) -> bool {
+        let mut state = self.lock_state();
+        if state.nav_epoch != epoch.page || state.frame_epoch != epoch.frames {
+            return false;
+        }
+        state.current_frames = frames;
+        true
+    }
+
+    pub(crate) fn frame_is_current(&self, id: &str) -> bool {
+        self.lock_state().current_frames.contains(id)
     }
 
     // Already-loaded pages need not emit frameNavigated after attachment.
@@ -1182,7 +1229,12 @@ fn handle_cdp_event(
         }
         "Target.detachedFromTarget" => {
             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                state.attached_targets.remove(sid);
+                if let Some(target) = state.attached_targets.remove(sid)
+                    && target.target_type == "iframe"
+                    && state.is_page_child(&target)
+                {
+                    state.advance_frame(&target.target_id);
+                }
                 if state.default_session_id.as_deref() == Some(sid) {
                     state.nav_epoch = state.nav_epoch.saturating_add(1);
                     state.main_frame_id = None;
@@ -1212,8 +1264,11 @@ fn handle_cdp_event(
             let is_default_session = event_session_id.is_none()
                 || state.default_session_id.as_deref() == event_session_id;
             let is_main_frame = params.pointer("/frame/parentId").is_none_or(Value::is_null);
-            if (!is_default_session || is_main_frame)
-                && let Some(frame) = params.get("frame")
+            if is_default_session && !is_main_frame {
+                if let Some(id) = params.pointer("/frame/id").and_then(Value::as_str) {
+                    state.advance_frame(id);
+                }
+            } else if let Some(frame) = params.get("frame")
                 && let Some(url) = frame_url(frame)
             {
                 let id = frame
@@ -1221,6 +1276,14 @@ fn handle_cdp_event(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
                 state.observe_navigation(event_session_id, id, &url, false);
+            }
+        }
+        "Page.frameDetached" => {
+            if (event_session_id.is_none()
+                || event_session_id == state.default_session_id.as_deref())
+                && let Some(id) = params.get("frameId").and_then(Value::as_str)
+            {
+                state.advance_frame(id);
             }
         }
         "Page.navigatedWithinDocument" => {
@@ -1724,7 +1787,9 @@ mod navigation_tests {
                         assert!(subscribed);
                         json!({"frameTree":{"frame":{"id":"widget","url":CHILD,"urlFragment":"#ready"}}})
                     }
-                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root","url":MAIN}}}),
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root","url":MAIN},
+                        "childFrames":[{"frame":{"id":"local","url":"https://app.example/frame"}}]
+                    }}),
                     "Accessibility.getFullAXTree" => json!({"nodes":[{
                         "nodeId":"1","role":{"value":"button"},"name":{"value":"Save"},"backendDOMNodeId":42
                     }]}),
@@ -1738,7 +1803,18 @@ mod navigation_tests {
             () = respond => return Err(PageError::Closed("test channel closed".into())),
         };
         assert!(subscribed);
-        assert_eq!(snapshot.refs["e2"].frame_url.as_deref(), Some(fresh));
+        assert_eq!(snapshot.refs["e2"].frame_id.as_deref(), Some("local"));
+        assert_eq!(snapshot.refs["e3"].frame_url.as_deref(), Some(fresh));
+        assert!(engine.resolve_ref("e2").is_ok());
+        handle_cdp_event(
+            &mut engine.client().lock_state(),
+            Some("main"),
+            "Page.navigatedWithinDocument",
+            &json!({"frameId":"local","url":"https://app.example/frame?next"}),
+        );
+        assert!(engine.resolve_ref("e1").is_ok());
+        assert!(engine.resolve_ref("e3").is_ok());
+        let local_expired = engine.resolve_ref("e2").is_err();
         assert_eq!(
             engine
                 .client()
@@ -1750,12 +1826,16 @@ mod navigation_tests {
             &mut engine.client().lock_state(),
             Some("child"),
             "Page.navigatedWithinDocument",
-            &json!({"frameId":"widget","url":"https://widget.example/changed"}),
+            &json!({"frameId":"widget","url":fresh}),
         );
         assert!(engine.resolve_ref("e1").is_ok());
+        assert_eq!(
+            (local_expired, engine.resolve_ref("e3").is_err()),
+            (true, true)
+        );
         // A stale child must fail before even trying DOM.resolveNode.
         tokio::select! {
-            result = engine.inspect_ref("e2") => assert!(matches!(result, Err(PageError::TargetNotFound(_)))),
+            result = engine.inspect_ref("e3") => assert!(matches!(result, Err(PageError::TargetNotFound(_)))),
             _ = rx.recv() => return Err(PageError::Protocol("unexpected child command".into())),
         }
         let route = "https://app.example/route";

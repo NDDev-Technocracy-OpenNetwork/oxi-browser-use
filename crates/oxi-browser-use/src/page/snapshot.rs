@@ -226,6 +226,9 @@ pub struct SnapshotRefTarget {
     /// Owning frame URL, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_url: Option<String>,
+    /// Opaque current history entry for saved references, when the browser supplies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_entry_id: Option<String>,
     /// Owning frame name, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_name: Option<String>,
@@ -1106,6 +1109,7 @@ fn render_frame_tree(
                     .or_else(|| node.frame_id.clone())
                     .or_else(|| spec.dom_meta.and_then(|m| m.frame_id.clone())),
                 frame_url: env.frame_ctx.frame_url.map(str::to_owned),
+                history_entry_id: None,
                 frame_name: env.frame_ctx.frame_name.map(str::to_owned),
                 session_id: env.frame_ctx.session_id.map(str::to_owned),
                 tag_name: spec.dom_meta.map(|m| m.tag_name.clone()),
@@ -1831,10 +1835,26 @@ pub async fn capture_accessibility_snapshot(
         effective_options.frame_url = Some(main_url);
     }
 
-    Ok(format_accessibility_snapshot(
+    let mut snapshot = format_accessibility_snapshot(
         &main_ax_nodes,
         &main_dom_nodes,
         &effective_options,
         &child_frames,
-    ))
+    );
+    // AX nodes usually omit the root frame ID. Persist it for the next CLI
+    // connection rather than relying on the connection-local session ID.
+    if let Some(id) = frame_tree_res
+        .as_ref()
+        .ok()
+        .and_then(|tree| tree.pointer("/frameTree/frame/id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        for target in snapshot.refs.values_mut() {
+            if target.session_id.is_none() && target.frame_id.is_none() {
+                target.frame_id = Some(id.to_owned());
+            }
+        }
+    }
+    Ok(snapshot)
 }

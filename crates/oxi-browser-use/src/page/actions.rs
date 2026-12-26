@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::security::check_navigation_url;
 
 use super::PageError;
-use super::cdp_client::{CapturedPageLog, CdpClient, LogLevel, LogSource};
+use super::cdp_client::{CapturedPageLog, CdpClient, LogLevel, LogSource, frame_url};
 use super::content::{is_secret_input_descriptor, scrub_sensitive_text};
 use super::snapshot::{
     SnapshotOptions, SnapshotRefTarget, SnapshotResult, capture_accessibility_snapshot,
@@ -1286,6 +1286,50 @@ async fn resolve_selector_to_object(
     )))
 }
 
+// Read only the owning document's current entry. Never enumerate history or
+// transfer page state. Some documents (e.g. opaque origins) have no entry.
+async fn history_entry(client: &CdpClient, sid: Option<&str>, object: &str) -> Option<String> {
+    const READ_ENTRY: &str = r#"function() {
+      const id = this.ownerDocument?.defaultView?.navigation?.currentEntry?.id;
+      return typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id) ? id : null;
+    }"#;
+    let reply = client
+        .send_on_session(
+            sid,
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object,
+                "functionDeclaration": READ_ENTRY,
+                "returnByValue": true,
+            }),
+        )
+        .await
+        .ok()?;
+    let id = reply.pointer("/result/value")?.as_str()?;
+    (id.len() == 36 && id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()))
+        .then(|| id.to_owned())
+}
+
+// A surviving backend node says nothing about a history transition. Re-read the
+// owning frame even on a fresh connection, where no navigation event was seen.
+fn frame_matches(tree: &Value, id: &str, url: &str) -> bool {
+    let mut pending = vec![tree];
+    let mut found = false;
+    while let Some(node) = pending.pop() {
+        let frame = &node["frame"];
+        if frame["id"].as_str() == Some(id) {
+            if found || frame_url(frame).as_deref() != Some(url) {
+                return false;
+            }
+            found = true;
+        }
+        if let Some(children) = node["childFrames"].as_array() {
+            pending.extend(children);
+        }
+    }
+    found
+}
+
 async fn resolve_ref_to_object(
     client: &CdpClient,
     target: &SnapshotRefTarget,
@@ -1307,7 +1351,24 @@ async fn resolve_ref_to_object(
                 .ok_or_else(stale)?,
         )
     } else {
-        client.default_session_id()
+        let sid = client.default_session_id().ok_or_else(stale)?;
+        let id = target
+            .frame_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(stale)?;
+        let url = target
+            .frame_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .ok_or_else(stale)?;
+        let tree = client
+            .send_on_session(Some(&sid), "Page.getFrameTree", json!({}))
+            .await?;
+        if !frame_matches(&tree["frameTree"], id, url) {
+            return Err(stale());
+        }
+        Some(sid)
     };
 
     if let Some(backend_id) = target.backend_dom_node_id
@@ -1323,6 +1384,15 @@ async fn resolve_ref_to_object(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     {
+        if let Some(expected) = &target.history_entry_id
+            && history_entry(client, session_id.as_deref(), object_id)
+                .await
+                .as_ref()
+                != Some(expected)
+        {
+            release_remote_object(client, session_id.as_deref(), object_id).await;
+            return Err(stale());
+        }
         return Ok(ResolvedObject {
             session_id,
             object_id: object_id.to_owned(),
@@ -1331,7 +1401,7 @@ async fn resolve_ref_to_object(
     }
 
     // Do not silently substitute a different node matching an old CSS path.
-    if target.backend_dom_node_id.is_some() {
+    if target.backend_dom_node_id.is_some() || target.history_entry_id.is_some() {
         return Err(stale());
     }
     if let Some(selector) = &target.css_selector {
@@ -1342,6 +1412,34 @@ async fn resolve_ref_to_object(
         "could not resolve snapshot ref {:?} (role={}, name={:?})",
         target.ref_id, target.role, target.name
     )))
+}
+
+impl SnapshotResult {
+    /// Bind CLI exports to the current history entry once per frame. Warm
+    /// sessions already observe navigation events and need no extra probes.
+    pub(super) async fn bind_saved_refs(&mut self, client: &CdpClient) {
+        let mut entries = BTreeMap::new();
+        for target in self.refs.values_mut() {
+            let Some(id) = target.frame_id.as_deref() else {
+                continue;
+            };
+            if target.backend_dom_node_id.is_none() {
+                continue;
+            }
+            if !entries.contains_key(id) {
+                let entry = if let Ok(obj) = resolve_ref_to_object(client, target).await {
+                    let sid = obj.session_id.as_deref();
+                    let value = history_entry(client, sid, &obj.object_id).await;
+                    release_remote_object(client, sid, &obj.object_id).await;
+                    value
+                } else {
+                    None
+                };
+                entries.insert(id.to_owned(), entry);
+            }
+            target.history_entry_id = entries.get(id).cloned().flatten();
+        }
+    }
 }
 
 async fn click_resolved_object(

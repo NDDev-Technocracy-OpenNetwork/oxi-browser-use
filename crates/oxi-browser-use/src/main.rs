@@ -1724,10 +1724,12 @@ async fn execute_page_command(
                 frame_url: None,
                 frame_name: None,
             };
-            let result = engine
-                .snapshot(options)
-                .await
-                .map_err(|err| page_error_to_host(err, token, None))?;
+            let result = if output.is_some() || json_out {
+                engine.snapshot_for_export(options).await
+            } else {
+                engine.snapshot(options).await
+            }
+            .map_err(|err| page_error_to_host(err, token, None))?;
             if let Some(destination) = output {
                 let encoded = serde_json::to_vec_pretty(&result.refs)?;
                 destination.write(&encoded).map_err(driver_error_to_host)?;
