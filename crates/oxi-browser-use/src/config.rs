@@ -88,7 +88,13 @@ impl CredentialResolverConfig {
         let configured = Path::new(&self.command);
         let canonical = std::fs::canonicalize(configured)
             .map_err(|err| HostError::io("canonicalize credential resolver", configured, err))?;
-        let meta = std::fs::metadata(&canonical)
+        Self::inspect_canonical_executable(canonical)
+    }
+
+    fn inspect_canonical_executable(canonical: PathBuf) -> Result<PathBuf, HostError> {
+        // Configured links were already resolved. Refuse a link now observed at the
+        // file or its parent. These checks do not pin the path through spawn.
+        let meta = std::fs::symlink_metadata(&canonical)
             .map_err(|err| HostError::io("inspect credential resolver", &canonical, err))?;
         if !meta.is_file() {
             return Err(HostError::UnsafePath(format!(
@@ -112,7 +118,7 @@ impl CredentialResolverConfig {
         let parent = canonical.parent().ok_or_else(|| {
             HostError::UnsafePath(format!("{} has no parent directory", canonical.display()))
         })?;
-        let parent_meta = std::fs::metadata(parent).map_err(|err| {
+        let parent_meta = std::fs::symlink_metadata(parent).map_err(|err| {
             HostError::io("inspect credential resolver parent directory", parent, err)
         })?;
         if !parent_meta.is_dir() {
@@ -300,6 +306,39 @@ mod tests {
             };
             assert!(cfg.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn resolver_accepts_configured_links_but_rejects_links_at_canonical_entries() {
+        let root = scratch("links");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).expect("create bin");
+        fs::set_permissions(&bin, Permissions::from_mode(0o755)).expect("chmod bin");
+        let executable = bin.join("resolver");
+        fs::write(&executable, b"fixture").expect("write fixture");
+        fs::set_permissions(&executable, Permissions::from_mode(0o755)).expect("chmod fixture");
+        let canonical = fs::canonicalize(&executable).expect("canonical fixture");
+
+        let file_link = root.join("resolver");
+        let dir_link = root.join("current");
+        std::os::unix::fs::symlink(&executable, &file_link).expect("link file");
+        std::os::unix::fs::symlink(&bin, &dir_link).expect("link directory");
+        for path in [file_link, dir_link.join("resolver")] {
+            let config = CredentialResolverConfig {
+                command: path.display().to_string(),
+                args: vec![],
+                timeout_ms: DEFAULT_CREDENTIAL_RESOLVER_TIMEOUT_MS,
+            };
+            assert_eq!(
+                config.resolve_executable().expect("configured link"),
+                canonical
+            );
+            assert!(matches!(
+                CredentialResolverConfig::inspect_canonical_executable(path),
+                Err(HostError::UnsafePath(_))
+            ));
+        }
+        fs::remove_dir_all(root).expect("remove fixtures");
     }
 
     #[test]
