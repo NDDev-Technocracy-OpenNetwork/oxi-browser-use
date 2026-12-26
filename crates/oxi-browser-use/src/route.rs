@@ -103,7 +103,7 @@ impl Route {
     pub fn client(&self) -> Result<Box<dyn OxiBrowserUse>, HostError> {
         Ok(match self {
             Self::Socket(socket) => {
-                Box::new(LocalClient::new(socket.clone())?.with_timeout(CONTROL_TIMEOUT))
+                Box::new(LocalClient::new(socket.clone())?.with_default_timeout(CONTROL_TIMEOUT))
             }
             Self::Fleet { router, .. } => Box::new(Arc::clone(router)),
         })

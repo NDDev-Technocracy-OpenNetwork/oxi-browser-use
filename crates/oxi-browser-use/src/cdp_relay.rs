@@ -2026,6 +2026,16 @@ mod tests {
             }
             assert!(set_auto_attach(&mut engine, parent, true).is_empty());
         }
+
+        let mut protected = tab(3);
+        protected.url = "https://bank.example/".into();
+        let announcements = tab_event(&mut engine, TabEventKind::Created, protected);
+        assert_eq!(announcements.len(), 3);
+        for event in announcements {
+            let info = &event["params"]["targetInfo"];
+            assert_eq!(info["url"], "about:blank");
+            assert_eq!(info["title"], "");
+        }
     }
 
     #[test]

@@ -176,6 +176,13 @@ Default `fleet.toml` location (overridable via `--fleet <path>`):
 
 ### Declarative `fleet.toml` (`RouterConfig`) Example
 
+For `ssh_stdio`, omitting `timeout_ms` or setting it to `20000` selects the default.
+Ordinary requests keep the 20-second deadline. Close and revoke have 60 seconds
+for the SSH exchange, including the remote daemon's 45-second cleanup budget.
+The default client allows 65 seconds for the router reply. Other per-device
+values override the SSH timeout even for cleanup. A timeout leaves the outcome
+unconfirmed. Check session status before taking further action.
+
 ```toml
 max_concurrency = 32
 
