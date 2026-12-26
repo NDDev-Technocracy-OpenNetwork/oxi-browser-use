@@ -17,6 +17,9 @@ import {
   captureCleanScreenshot,
   connectSessionOverUnixSocket,
   createDaemonSessionBridge,
+  getCleanHTML,
+  getLatestLogs,
+  getPageMarkdown,
   refToLocator,
   releasePage,
   screenshotWithAccessibilityLabels,
@@ -994,6 +997,32 @@ function startFixtures(): Fixtures {
       if (pathname === "/owner") {
         return page("Owner page", "<h1>Private notes of the owner</h1>");
       }
+      if (pathname === "/executor-extract") {
+        const widget = `http://widget.example:${port}/executor-widget`;
+        return new Response(
+          `<!doctype html><body><dialog open>
+          <h2>Order details</h2>
+          <main><p>Primary order description for extraction</p>
+            <iframe id="shown" src="${widget}/shown"></iframe>
+            <iframe id="hidden" hidden src="${widget}/hidden"></iframe>
+          </main>
+          <p>Additional dialog instructions</p>
+        </dialog></body>`,
+          { headers: { "content-type": "text/html" } },
+        );
+      }
+      if (pathname === "/executor-widget/shown") {
+        return page("Widget", "<p>Visible widget line item</p>");
+      }
+      if (pathname === "/executor-widget/hidden") {
+        return page("Hidden widget", "<p>Hidden widget line item</p>");
+      }
+      if (pathname === "/executor-diagnostic") {
+        return new Response("Retry later. Bearer synthetic-diagnostic-value", {
+          status: 503,
+          headers: { "content-type": "text/plain" },
+        });
+      }
       if (pathname === "/popup-test") {
         return page(
           "Popup test",
@@ -1835,6 +1864,70 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         })
         .catch(() => undefined);
       await borrowedPage.close().catch(() => undefined);
+    }
+  }, 90_000);
+
+  test("extracts visible cross-site iframe content in Markdown and clean HTML", async () => {
+    const session = await stack.open(chrome, "cross-site-extraction");
+    try {
+      const executor = await stack.connect(session);
+      try {
+        const agent = await executor.ensurePage();
+        await agent.goto(`${fixtures.url}/executor-extract`, { waitUntil: "load" });
+        const widget = `${fixtures.url.replace("127.0.0.1", "widget.example")}/executor-widget`;
+        // Prove that the remote document really has an out-of-process target. The fixture
+        // browser is used only for this assertion. Both extractions use the agent page.
+        const browser = chrome.context.browser();
+        if (browser === null) throw new Error("missing fixture browser");
+        const cdp = await browser.newBrowserCDPSession();
+        try {
+          const { targetInfos } = await cdp.send("Target.getTargets");
+          expect(targetInfos.some((t) => t.type === "iframe" && t.url === `${widget}/shown`)).toBe(
+            true,
+          );
+        } finally {
+          await cdp.detach();
+        }
+        for (const kind of ["shown", "hidden"]) {
+          const frame = agent.frame({ url: `${widget}/${kind}` });
+          if (!frame) throw new Error(`missing ${kind} fixture frame`);
+          const element = await frame.frameElement();
+          try {
+            expect(await element.getAttribute("id")).toBe(kind);
+          } finally {
+            await element.dispose();
+          }
+          expect(await frame.evaluate(() => document.body.textContent)).toContain(
+            kind === "shown" ? "Visible widget line item" : "Hidden widget line item",
+          );
+        }
+        const { markdown } = await getPageMarkdown(agent);
+        const html = await getCleanHTML(agent);
+        for (const output of [markdown, html]) {
+          expect(output.match(/Primary order description for extraction/g)).toHaveLength(1);
+          expect(output.match(/Visible widget line item/g)).toHaveLength(1);
+          expect(output).toContain("Additional dialog instructions");
+          expect(output).not.toContain("Hidden widget line item");
+        }
+
+        await agent.evaluate(async () => {
+          const response = await fetch("/executor-diagnostic");
+          await response.text();
+        });
+        await waitFor("redacted HTTP error body", () => {
+          const entry = getLatestLogs(executor, { source: "network" }).find(
+            (log) => log.status === 503,
+          );
+          return entry?.responseBody?.includes("Retry later") ? true : undefined;
+        });
+        const diagnostics = JSON.stringify(getLatestLogs(executor, { source: "network" }));
+        expect(diagnostics).toContain("[REDACTED]");
+        expect(diagnostics).not.toContain("synthetic-diagnostic-value");
+      } finally {
+        await executor.close();
+      }
+    } finally {
+      await closeAndVerify(session);
     }
   }, 90_000);
 
