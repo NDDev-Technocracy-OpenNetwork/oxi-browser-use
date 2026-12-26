@@ -22,6 +22,7 @@ pub mod snapshot;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use cdp_client::SnapshotEpoch;
 use oxi_browser_use_contract::Refusal;
 use thiserror::Error;
 
@@ -136,7 +137,7 @@ pub struct PageEngine {
 
 #[derive(Debug)]
 struct CachedSnapshot {
-    epoch: u64,
+    epoch: SnapshotEpoch,
     snapshot: SnapshotResult,
 }
 
@@ -182,7 +183,7 @@ impl PageEngine {
     pub fn last_snapshot(&self) -> Option<SnapshotResult> {
         self.lock_snapshot()
             .as_ref()
-            .filter(|entry| entry.epoch == self.client.navigation_epoch())
+            .filter(|entry| entry.epoch == self.client.snapshot_epoch())
             .map(|entry| entry.snapshot.clone())
     }
 
@@ -195,23 +196,40 @@ impl PageEngine {
                 "snapshot ref {key:?} not found (capture a snapshot first)"
             ))
         })?;
-        if entry.epoch != self.client.navigation_epoch() {
+        if entry.epoch.page != self.client.navigation_epoch() {
             return Err(PageError::TargetNotFound(
                 "stale snapshot after navigation (capture a fresh snapshot)".to_owned(),
             ));
         }
-        entry.snapshot.refs.get(&key).cloned().ok_or_else(|| {
+        let target = entry.snapshot.refs.get(&key).ok_or_else(|| {
             PageError::TargetNotFound(format!(
                 "snapshot ref {key:?} not found in latest snapshot (capture a fresh snapshot)"
             ))
-        })
+        })?;
+        if let Some(id) = &target.frame_id
+            && !self.client.frame_is_current(id)
+        {
+            return Err(PageError::TargetNotFound(
+                "stale snapshot target (capture a fresh snapshot)".to_owned(),
+            ));
+        }
+        Ok(target.clone())
     }
 
     // Keep the previous text for smart diffs, but never label an in-flight
     // capture with the epoch of a different document.
-    fn cache_snapshot(&self, epoch: u64, snapshot: &SnapshotResult) -> Result<(), PageError> {
+    fn cache_snapshot(
+        &self,
+        epoch: SnapshotEpoch,
+        snapshot: &SnapshotResult,
+    ) -> Result<(), PageError> {
+        let frames = snapshot
+            .refs
+            .values()
+            .filter_map(|target| target.frame_id.clone())
+            .collect();
         let mut cache = self.lock_snapshot();
-        if epoch != self.client.navigation_epoch() {
+        if !self.client.track_snapshot(epoch, frames) {
             return Err(PageError::TargetNotFound(
                 "document changed during capture (capture a fresh snapshot)".to_owned(),
             ));
@@ -225,8 +243,27 @@ impl PageEngine {
 
     /// Capture an accessibility snapshot and cache it for subsequent ref actions and smart diffs.
     pub async fn snapshot(&self, options: SnapshotOptions) -> Result<SnapshotResult, PageError> {
-        let epoch = self.client.navigation_epoch();
-        let result = capture_accessibility_snapshot(&self.client, &options).await?;
+        self.capture_snapshot(options, false).await
+    }
+
+    /// Capture references for later use by a separate CLI connection.
+    pub async fn snapshot_for_export(
+        &self,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotResult, PageError> {
+        self.capture_snapshot(options, true).await
+    }
+
+    async fn capture_snapshot(
+        &self,
+        options: SnapshotOptions,
+        export: bool,
+    ) -> Result<SnapshotResult, PageError> {
+        let epoch = self.client.snapshot_epoch();
+        let mut result = capture_accessibility_snapshot(&self.client, &options).await?;
+        if export {
+            result.bind_saved_refs(&self.client).await;
+        }
         self.cache_snapshot(epoch, &result)?;
         Ok(result)
     }
@@ -356,7 +393,7 @@ impl PageEngine {
         &self,
         options: ScreenshotOptions,
     ) -> Result<ScreenshotResult, PageError> {
-        let epoch = self.client.navigation_epoch();
+        let epoch = self.client.snapshot_epoch();
         let res = capture_screenshot(&self.client, &options).await?;
         if let Some(snap) = &res.snapshot {
             self.cache_snapshot(epoch, snap)?;

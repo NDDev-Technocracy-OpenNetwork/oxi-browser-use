@@ -379,8 +379,9 @@ function startParityFixtureServer(): ParityFixtureServer {
       if (event.data === "repeated") route.textContent = "child repeated";
     });
     document.getElementById("advance-page").onclick = () => {
+      const repeat = location.search === "?step=2";
       history.pushState(null, "", "?step=2");
-      route.textContent = "page advanced";
+      route.textContent = repeat ? "page repeated" : "page advanced";
     };
     const root = host.attachShadow({ mode: "open" });
     root.innerHTML = [
@@ -1212,18 +1213,21 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         // A new CLI connection must reject the saved ref after a history change.
         const main = snapshotButton(targets, "Toggle Banner", shadowUrl);
         expect((await inspectSaved(main.ref, frameRefs)).json?.id).toBe("mutate-btn");
-        const advance = await runRustPageCli(stack, rustSession, [
-          "click",
-          "--selector",
-          "#advance-page",
-        ]);
-        expect(advance.exitCode).toBe(0);
-        const route = await runRustPageCli(stack, rustSession, [
-          "inspect",
-          "--selector",
-          "#route-state",
-        ]);
-        expect(route.json?.text_preview).toBe("page advanced");
+        const pushEntry = async (marker: string) => {
+          const advance = await runRustPageCli(stack, rustSession, [
+            "click",
+            "--selector",
+            "#advance-page",
+          ]);
+          expect(advance.exitCode).toBe(0);
+          const route = await runRustPageCli(stack, rustSession, [
+            "inspect",
+            "--selector",
+            "#route-state",
+          ]);
+          expect(route.json?.text_preview).toBe(marker);
+        };
+        await pushEntry("page advanced");
         const stale = await inspectSaved(main.ref, frameRefs);
         const freshPath = join(stack.root, "fresh-refs.json");
         const fresh = snapshotButton(
@@ -1233,11 +1237,22 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         );
         expect(fresh.node).toBe(main.node);
         expect((await inspectSaved(fresh.ref, freshPath)).json?.id).toBe("mutate-btn");
-        expect(stale.exitCode).toBe(1);
-        expect(stale.json?.error).toEqual({
-          code: "host_error",
-          message: `target not found: ${STALE_TARGET}`,
-        });
+        await pushEntry("page repeated");
+        const repeated = await inspectSaved(fresh.ref, freshPath);
+        for (const rejected of [stale, repeated]) {
+          expect(rejected.exitCode).toBe(1);
+          expect(rejected.json?.error).toEqual({
+            code: "host_error",
+            message: `target not found: ${STALE_TARGET}`,
+          });
+        }
+        const latest = snapshotButton(
+          await saveRefs(freshPath),
+          "Toggle Banner",
+          `${shadowUrl}?step=2`,
+        );
+        expect(latest.node).toBe(main.node);
+        expect((await inspectSaved(latest.ref, freshPath)).json?.id).toBe("mutate-btn");
 
         telemetry.matrix.complex_markdown_html_form_password = "pass";
       } finally {

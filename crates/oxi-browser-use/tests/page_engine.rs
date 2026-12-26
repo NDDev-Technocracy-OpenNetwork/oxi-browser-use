@@ -2322,6 +2322,14 @@ async fn serialized_refs_require_current_frame_before_node_lookup() {
                 }}));
             }
             "DOM.resolveNode" => return Ok(json!({"object":{"objectId":"surviving-node"}})),
+            "Runtime.callFunctionOn" => {
+                assert!(
+                    call.params["functionDeclaration"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("currentEntry"))
+                );
+                return Ok(json!({"result":{"value":"11111111-1111-4111-8111-111111111111"}}));
+            }
             _ => {}
         }
         Ok(json!({}))
@@ -2362,6 +2370,21 @@ async fn serialized_refs_require_current_frame_before_node_lookup() {
                 call.method.as_str(),
                 "DOM.resolveNode" | "Runtime.callFunctionOn"
             ))
+    );
+    // The frame, URL and node still match, but the entry changed while disconnected.
+    let target: SnapshotRefTarget = serde_json::from_value(json!({
+        "ref_id":"e1","role":"button","name":"Save","frame_id":"page",
+        "frame_url":"https://app.example/new","history_entry_id":"22222222-2222-4222-8222-222222222222",
+        "backend_dom_node_id":42,"is_unique_id":false,"is_unique_test_id":false,
+        "in_shadow_dom":false,"nth_index":0
+    })).expect("same URL ref");
+    assert!(matches!(
+        inspect_ref(engine.client(), &target).await,
+        Err(PageError::TargetNotFound(_))
+    ));
+    assert_eq!(
+        server.log.lock().expect("log").released_objects,
+        ["surviving-node"]
     );
     engine.close(false, Some("done")).await.expect("close");
 }
