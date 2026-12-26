@@ -1672,12 +1672,12 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 .pointer("/arguments/0/value")
                 .and_then(Value::as_str);
             match (oid, stage) {
-                ("no-focus", Some("clear"))
+                ("no-focus", Some("focus"))
                 | ("lost-focus", Some("verify"))
                 | ("late-blur", Some("commit")) => {
                     return Ok(json!({ "result": { "value": false } }));
                 }
-                ("exception", Some("clear")) | ("commit-error", Some("commit")) => {
+                ("exception", Some("focus")) | ("commit-error", Some("commit")) => {
                     return Ok(json!({ "result": { "value": true }, "exceptionDetails": {} }));
                 }
                 ("missing", Some("verify")) => return Ok(json!({ "result": {} })),
@@ -1687,7 +1687,7 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
                 ("commit-cdp-error", Some("commit")) => {
                     return Err((-32000, "synthetic-echoed-text".to_owned()));
                 }
-                (_, Some("clear" | "verify" | "commit")) => {
+                (_, Some("focus" | "verify" | "commit")) => {
                     return Ok(json!({ "result": { "value": true } }));
                 }
                 _ => {}

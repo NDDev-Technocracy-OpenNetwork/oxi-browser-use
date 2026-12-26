@@ -453,14 +453,19 @@ function startParityFixtureServer(): ParityFixtureServer {
           const markup = `<!doctype html>
             <input aria-label="Fallback" id="fallback" type="unrecognized">
             <input aria-label="Padded" id="padded" type=" text ">
-            <input aria-label="Cancel" id="cancel">
-            <input aria-label="Move focus" id="move">
+            <input aria-label="Cancel" id="cancel" value="original">
+            <textarea aria-label="Move focus" id="move">draft</textarea>
             <input aria-label="Other" id="other" value="unchanged">
             <div id="host"></div>
             <output id="result"></output>
             <output id="events"></output>
             <script>
               const events = document.querySelector("#events");
+              for (const field of document.querySelectorAll("#cancel, #move, #other")) {
+                for (const type of ["input", "change"]) {
+                  field.addEventListener(type, () => { events.textContent += type; });
+                }
+              }
               document.querySelector("#cancel").addEventListener("beforeinput", event => {
                 event.preventDefault();
                 events.textContent += "cancel";
@@ -827,24 +832,45 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
           outcomes: [0, 0, 0],
           values: "alpha|beta|gamma",
         });
-        // A synchronous event is the ordering barrier. Both calls must fail
-        // even though each control passed the initial focus check.
-        for (const selector of ["#cancel", "#move"]) {
-          const fill = await runRustPageCli(
-            stack,
-            session,
-            ["fill", "--selector", selector, "--stdin"],
-            "sample",
-          );
-          expect(fill.exitCode).not.toBe(0);
-        }
-        const events = await runRustPageCli(stack, session, ["inspect", "--selector", "#events"]);
-        expect(events.json?.text_preview).toBe("cancelmove");
+        // Check the values as well as the status. No intermediate clear may
+        // be visible to the page, including on a canceled explicit deletion.
+        const fillField = (selector: string, value: string) =>
+          runRustPageCli(stack, session, ["fill", "--selector", selector, "--stdin"], value);
+        const status = [
+          (await fillField("#cancel", "sample")).exitCode,
+          (await fillField("#move", "sample")).exitCode,
+          (await fillField("#cancel", "")).exitCode,
+        ];
+        const values = [];
         for (const selector of ["#cancel", "#move", "#other"]) {
           const probe = await runRustPageCli(stack, session, ["inspect", "--selector", selector]);
           const state = probe.json?.input_state;
-          expect(isObject(state) && state.value).toBe(selector === "#other" ? "unchanged" : "");
+          values.push(isObject(state) && state.value);
         }
+        const events = await runRustPageCli(stack, session, ["inspect", "--selector", "#events"]);
+        expect({
+          refused: status.map((code) => code !== 0),
+          values,
+          events: events.json?.text_preview,
+        }).toEqual({
+          refused: [true, true, true],
+          values: ["original", "draft", "unchanged"],
+          events: "cancelmovecancel",
+        });
+        expect((await fillField("#fallback", "replaced")).exitCode).toBe(0);
+        expect((await fillField("#padded", "")).exitCode).toBe(0);
+        const after = await runRustPageCli(stack, session, ["inspect", "--selector", "#result"]);
+        expect(after.json?.text_preview).toBe("alpha|replaced|");
+
+        // The inline path needs no filesystem destination for either artifact.
+        const inline = await runRustPageCli(stack, session, ["snapshot"]);
+        expect(inline.exitCode).toBe(0);
+        expect(isObject(inline.json?.refs)).toBe(true);
+        const shot = await runRustPageCli(stack, session, ["screenshot"]);
+        expect(shot.exitCode).toBe(0);
+        expect(shot.json?.output_path).toBeNull();
+        const image = shot.json?.base64;
+        expect(typeof image === "string" && image.startsWith("iVBORw0KGgo")).toBe(true);
       } finally {
         await stack.closeSession(chrome, session);
       }

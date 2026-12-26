@@ -9,8 +9,11 @@
 
 The Rust page engine fills a resolved non-secret control directly. It checks the
 focus chain through shadow hosts and rechecks the control after the cancelable
-`beforeinput` event. Input notifications are synthetic. A refused edit can leave
-the original field cleared. Check the result before continuing a form workflow.
+`beforeinput` event. Preparation never clears the field. Cancellation or a focus
+change before the write stops both replacement and explicit deletion. An
+accepted edit sets the text once and sends synthetic notifications. Page scripts
+can still change content or focus. A failure after the write does not roll it
+back, so check the result before retrying.
 The separate blind login implementation is unchanged.
 
 Capture a new snapshot after a main-frame history change, even if the same nodes
@@ -21,9 +24,16 @@ or mismatched tree causes that child to be omitted from the snapshot.
 For CLI snapshot reference files and CLI or MCP screenshots, the host holds
 directory handles from preflight through publication. Linux requires accessible
 `/proc/self/fd` to resolve children relative to the verified handles. macOS
-checks directory identities and refuses symlinks during opens. Its directory
-creation and final rename use pathnames, so use a directory tree under your
-exclusive control. Files are published with mode `0600`.
+checks directory identities and refuses symlinks during opens. It detects
+directory changes at the checks, but directory creation and the final rename
+resolve pathnames again. A concurrent change during either operation is outside
+that guarantee. Mode `0600` controls file access and cannot pin an ancestor.
+
+On macOS, use file output only in a directory tree under your exclusive control.
+Otherwise consume the result in memory. For the CLI, use `--json page snapshot`
+without `--refs-out` or `--json page screenshot` without `--out`. For MCP, use
+`page_snapshot` or omit `output_path` from `page_screenshot`. Keep the returned
+references and image data out of logs.
 
 ## Component Boundaries
 

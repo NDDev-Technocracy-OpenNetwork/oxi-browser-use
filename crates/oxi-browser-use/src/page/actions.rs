@@ -1640,28 +1640,27 @@ async fn fill_step(
     }
     return true;
   };
-  if (stage === "clear") {
+  if (stage === "focus") {
     this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     this.focus();
-    if (!ready() || !setText("")) return false;
-    if (control) this.dispatchEvent(new Event("input", { bubbles: true }));
     return ready();
   }
   if (stage !== "commit" || !ready()) return false;
-  if (value !== "") {
-    // The focus owner can change between CDP calls or during beforeinput.
-    // Only ever write to the original object, synchronously after validation.
-    const edit = { data: value, inputType: "insertText", bubbles: true, composed: true };
-    if (!this.dispatchEvent(new InputEvent("beforeinput", { ...edit, cancelable: true }))) return false;
-    if (control && this.maxLength >= 0 && value.length > this.maxLength) {
-      value = value.slice(0, this.maxLength).replace(/[\uD800-\uDBFF]$/, "");
-    }
-    if (!ready() || !setText(value)) return false;
-    this.dispatchEvent(new InputEvent("input", { ...edit, data: value }));
-    if (!ready()) return false;
+  // An empty fill is an explicit edit too. Never clear or copy the old value
+  // during preparation. A handler can cancel or move focus during beforeinput.
+  const deleting = value === "";
+  const edit = {
+    data: deleting ? null : value,
+    inputType: deleting ? "deleteContentBackward" : "insertText",
+    bubbles: true,
+    composed: true,
+  };
+  if (!this.dispatchEvent(new InputEvent("beforeinput", { ...edit, cancelable: true }))) return false;
+  if (control && this.maxLength >= 0 && value.length > this.maxLength) {
+    value = value.slice(0, this.maxLength).replace(/[\uD800-\uDBFF]$/, "");
   }
-  // Keep the existing commit notifications, including for an empty fill.
-  this.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!ready() || !setText(value)) return false;
+  this.dispatchEvent(new InputEvent("input", { ...edit, data: deleting ? null : value }));
   if (!ready()) return false;
   this.dispatchEvent(new Event("change", { bubbles: true }));
   return true;
@@ -1734,11 +1733,9 @@ async fn fill_resolved_object(
         ));
     }
 
-    fill_step(client, resolved, "clear", &descriptor, "").await?;
-    if !value.is_empty() {
-        // Run a fresh check after any queued focus changes from the clear event.
-        fill_step(client, resolved, "verify", &descriptor, "").await?;
-    }
+    fill_step(client, resolved, "focus", &descriptor, "").await?;
+    // Recheck queued focus changes before sending any replacement text.
+    fill_step(client, resolved, "verify", &descriptor, "").await?;
     fill_step(client, resolved, "commit", &descriptor, value).await?;
 
     Ok(FillResult {
