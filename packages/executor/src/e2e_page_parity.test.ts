@@ -36,6 +36,7 @@ const SYNTHETIC_PASSWORD_INITIAL = "fake-never-read-999";
 const SYNTHETIC_PASSWORD_ATTEMPT = "fake-attempt-pw-777";
 const SYNTHETIC_BEARER = "fake_token_abc123";
 const SYNTHETIC_API_KEY = "fake_secret_xyz";
+const STALE_TARGET = "stale snapshot target (capture a fresh snapshot)";
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
 interface CliRunResult {
@@ -245,8 +246,9 @@ function widgetFrameHtml(port: number): string {
   <script>
     addEventListener("message", (event) => {
       if (event.source !== parent || event.origin !== "http://127.0.0.1:${port}" || event.data !== "advance") return;
+      const repeat = location.search === "?step=2";
       history.pushState(null, "", "?step=2");
-      parent.postMessage("advanced", event.origin);
+      parent.postMessage(repeat ? "repeated" : "advanced", event.origin);
     });
   </script>
 </body>
@@ -352,6 +354,7 @@ function startParityFixtureServer(): ParityFixtureServer {
     <h1>Composite Shadow &amp; Iframes</h1>
     <div id="shadow-host"></div>
     <button id="mutate-btn" type="button">Toggle Banner</button>
+    <button id="advance-frame" type="button">Advance frame</button>
     <button id="advance-widget" type="button">Advance widget</button>
     <button id="advance-page" type="button">Advance page</button>
     <span id="route-state">initial</span>
@@ -364,11 +367,16 @@ function startParityFixtureServer(): ParityFixtureServer {
     const widget = document.getElementById("xorigin-frame");
     const widgetOrigin = new URL(widget.src).origin;
     const route = document.getElementById("route-state");
+    document.getElementById("advance-frame").onclick = () => {
+      const child = document.getElementById("same-frame").contentWindow;
+      child.history.pushState(null, "", "/iframe-child?step=2");
+      route.textContent = "frame advanced";
+    };
     document.getElementById("advance-widget").onclick = () => widget.contentWindow.postMessage("advance", widgetOrigin);
     addEventListener("message", (event) => {
-      if (event.source === widget.contentWindow && event.origin === widgetOrigin && event.data === "advanced") {
-        route.textContent = "child advanced";
-      }
+      if (event.source !== widget.contentWindow || event.origin !== widgetOrigin) return;
+      if (event.data === "advanced") route.textContent = "child advanced";
+      if (event.data === "repeated") route.textContent = "child repeated";
     });
     document.getElementById("advance-page").onclick = () => {
       history.pushState(null, "", "?step=2");
@@ -750,6 +758,16 @@ function findRefByName(
     }
   }
   return undefined;
+}
+
+function snapshotButton(refs: JsonObject, name: string, frameUrl: string) {
+  const ref = findRefByName(refs, "button", name) ?? "";
+  const target = refs[ref];
+  if (!isObject(target) || typeof target.backend_dom_node_id !== "number") {
+    throw new Error(`Missing backend node for ${name}`);
+  }
+  expect(target.frame_url).toBe(frameUrl);
+  return { ref, node: target.backend_dom_node_id, session: target.session_id };
 }
 
 function assertValidPngBytes(bytes: Uint8Array): { width: number; height: number } {
@@ -1169,38 +1187,64 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(rustPwInputState.value).toBeUndefined();
 
         // A second CLI process must resolve the same iframe on its own connection.
-        const frameNav = await runRustPageCli(stack, rustSession, [
-          "navigate",
-          `${fixtures.origin}/shadow-iframe`,
-        ]);
+        const shadowUrl = `${fixtures.origin}/shadow-iframe`;
+        const frameNav = await runRustPageCli(stack, rustSession, ["navigate", shadowUrl]);
         expect(frameNav.exitCode).toBe(0);
+        const saveRefs = async (path: string) => {
+          const snap = await runRustPageCli(stack, rustSession, ["snapshot", "--refs-out", path]);
+          expect(snap.exitCode).toBe(0);
+          return isObject(snap.json?.refs) ? snap.json.refs : {};
+        };
+        const inspectSaved = (ref: string, path: string) =>
+          runRustPageCli(stack, rustSession, ["inspect", "--ref-id", ref, "--refs-file", path]);
         const frameRefs = join(stack.root, "widget-refs.json");
-        const widgetSnapshot = await runRustPageCli(stack, rustSession, [
-          "snapshot",
-          "--refs-out",
-          frameRefs,
-        ]);
-        expect(widgetSnapshot.exitCode).toBe(0);
-        const targets = isObject(widgetSnapshot.json?.refs) ? widgetSnapshot.json.refs : {};
-        const widget = findRefByName(targets, "button", "Remote Widget Action");
-        expect(widget).toBeDefined();
-        const saved = targets[widget ?? ""];
-        expect(isObject(saved) && typeof saved.session_id === "string").toBe(true);
-        const widgetInspection = await runRustPageCli(stack, rustSession, [
-          "inspect",
-          "--ref-id",
-          widget ?? "",
-          "--refs-file",
-          frameRefs,
-        ]);
+        const targets = await saveRefs(frameRefs);
+        const widget = snapshotButton(
+          targets,
+          "Remote Widget Action",
+          `${fixtures.widgetOrigin}/widget-frame`,
+        );
+        expect(typeof widget.session).toBe("string");
+        const widgetInspection = await inspectSaved(widget.ref, frameRefs);
         expect(widgetInspection.exitCode).toBe(0);
         expect(widgetInspection.json?.id).toBe("widget-btn");
+
+        // A new CLI connection must reject the saved ref after a history change.
+        const main = snapshotButton(targets, "Toggle Banner", shadowUrl);
+        expect((await inspectSaved(main.ref, frameRefs)).json?.id).toBe("mutate-btn");
+        const advance = await runRustPageCli(stack, rustSession, [
+          "click",
+          "--selector",
+          "#advance-page",
+        ]);
+        expect(advance.exitCode).toBe(0);
+        const route = await runRustPageCli(stack, rustSession, [
+          "inspect",
+          "--selector",
+          "#route-state",
+        ]);
+        expect(route.json?.text_preview).toBe("page advanced");
+        const stale = await inspectSaved(main.ref, frameRefs);
+        const freshPath = join(stack.root, "fresh-refs.json");
+        const fresh = snapshotButton(
+          await saveRefs(freshPath),
+          "Toggle Banner",
+          `${shadowUrl}?step=2`,
+        );
+        expect(fresh.node).toBe(main.node);
+        expect((await inspectSaved(fresh.ref, freshPath)).json?.id).toBe("mutate-btn");
+        expect(stale.exitCode).toBe(1);
+        expect(stale.json?.error).toEqual({
+          code: "host_error",
+          message: `target not found: ${STALE_TARGET}`,
+        });
 
         telemetry.matrix.complex_markdown_html_form_password = "pass";
       } finally {
         await tsExec.close({ abnormal: false, reason: "parity_done" });
-        await stack.closeSession(chrome, rustSession);
+        const closed = await stack.closeSession(chrome, rustSession);
         await stack.closeSession(chrome, tsSession);
+        expect(closed.surviving_tabs).toBe(0);
       }
     }, 90_000);
 
@@ -1366,7 +1410,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         expect(mcpHtmlNoShadow.isError).toBe(false);
         expect(String(mcpHtmlNoShadow.structured.html ?? "")).not.toContain("Shadow Panel");
 
-        // Keep the same DOM nodes across both history changes. A missing node
+        // Keep the same DOM nodes across all history changes. A missing node
         // must not be the reason a stale reference is refused.
         const inspectRef = (ref: string) =>
           mcp.callTool("page_inspect", { session_id: mcpSessionId, ref_id: ref });
@@ -1381,49 +1425,61 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
             return status.structured.text_preview === marker ? true : undefined;
           });
         };
-        const readWidget = async () => {
+        const readButtons = async (widgetUrl: string, frameUrl: string, pageUrl = shadowUrl) => {
           const snap = await mcp.callTool("page_snapshot", { session_id: mcpSessionId });
           expect(snap.isError).toBe(false);
           const refs = isObject(snap.structured.refs) ? snap.structured.refs : {};
-          const ref = findRefByName(refs, "button", "Remote Widget Action") ?? "";
-          const target = refs[ref];
-          expect(isObject(target) && typeof target.session_id === "string").toBe(true);
-          const inspection = await inspectRef(ref);
-          return {
-            refs,
-            ref,
-            id: inspection.structured.id,
-            url: isObject(target) ? target.frame_url : null,
-          };
+          const main = snapshotButton(refs, "Toggle Banner", pageUrl);
+          const frame = snapshotButton(refs, "Frame Confirm", frameUrl);
+          const widget = snapshotButton(refs, "Remote Widget Action", widgetUrl);
+          expect(frame.session).toBeUndefined();
+          expect(typeof widget.session).toBe("string");
+          expect((await inspectRef(main.ref)).structured.id).toBe("mutate-btn");
+          expect((await inspectRef(frame.ref)).structured.id).toBe("frame-btn");
+          expect((await inspectRef(widget.ref)).structured.id).toBe("widget-btn");
+          return { main, frame, widget };
         };
-        const initial = await readWidget();
+        const widgetUrl = `${fixtures.widgetOrigin}/widget-frame`;
+        const frameUrl = `${fixtures.origin}/iframe-child`;
+        const nextWidget = `${widgetUrl}?step=2`;
+        const nextFrame = `${frameUrl}?step=2`;
+        const initial = await readButtons(widgetUrl, frameUrl);
         await advance("#advance-widget", "child advanced");
-        const oldChild = await inspectRef(initial.ref);
-        const current = await readWidget();
-        const mainRef = findRefByName(current.refs, "button", "Toggle Banner") ?? "";
-        expect((await inspectRef(mainRef)).structured.id).toBe("mutate-btn");
+        const oldChild = await inspectRef(initial.widget.ref);
+        expect((await inspectRef(initial.main.ref)).structured.id).toBe("mutate-btn");
+        const current = await readButtons(nextWidget, frameUrl);
+        expect(current.widget.node).toBe(initial.widget.node);
+
+        // A second push creates a new history entry at the very same widget URL.
+        await advance("#advance-widget", "child repeated");
+        const oldRepeat = await inspectRef(current.widget.ref);
+        expect((await inspectRef(current.main.ref)).structured.id).toBe("mutate-btn");
+        const repeated = await readButtons(nextWidget, frameUrl);
+        expect(repeated.widget.node).toBe(current.widget.node);
+
+        await advance("#advance-frame", "frame advanced");
+        const oldFrame = await inspectRef(repeated.frame.ref);
+        expect((await inspectRef(repeated.main.ref)).structured.id).toBe("mutate-btn");
+        const advanced = await readButtons(nextWidget, nextFrame);
+        expect(advanced.frame.node).toBe(repeated.frame.node);
+
         await advance("#advance-page", "page advanced");
-        const oldMain = await inspectRef(mainRef);
+        const oldMain = await inspectRef(advanced.main.ref);
+        const refreshed = await readButtons(nextWidget, nextFrame, `${shadowUrl}?step=2`);
+        expect(refreshed.main.node).toBe(advanced.main.node);
         expect({
-          initialId: initial.id,
-          initialUrl: initial.url,
-          childRefExpired: oldChild.isError,
-          childId: current.id,
-          childUrl: current.url,
-          mainRefExpired: oldMain.isError,
-        }).toEqual({
-          initialId: "widget-btn",
-          initialUrl: `${fixtures.widgetOrigin}/widget-frame`,
-          childRefExpired: true,
-          childId: "widget-btn",
-          childUrl: `${fixtures.widgetOrigin}/widget-frame?step=2`,
-          mainRefExpired: true,
+          changedUrl: oldChild.isError,
+          sameUrl: oldRepeat.isError,
+          sameProcess: oldFrame.isError,
+          main: oldMain.isError,
+        }).toEqual({ changedUrl: true, sameUrl: true, sameProcess: true, main: true });
+        for (const stale of [oldChild, oldRepeat, oldFrame]) {
+          expect(stale.structured).toEqual({ error_code: "target_not_found", error: STALE_TARGET });
+        }
+        expect(oldMain.structured).toEqual({
+          error_code: "target_not_found",
+          error: "stale snapshot after navigation (capture a fresh snapshot)",
         });
-        expect(JSON.stringify(oldMain.structured)).toContain("fresh snapshot");
-        const refreshed = await readWidget();
-        expect(refreshed.id).toBe("widget-btn");
-        const freshRef = findRefByName(refreshed.refs, "button", "Toggle Banner") ?? "";
-        expect((await inspectRef(freshRef)).structured.id).toBe("mutate-btn");
 
         // Navigate to logs fixture on the SAME warm MCP session and TS page to compare live logs.
         const logsUrl = `${fixtures.origin}/logs-and-secrets`;
@@ -1502,6 +1558,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         });
         expect(closed.isError).toBe(false);
         mcpSessionId = "";
+        expect(closed.structured.surviving_tabs).toBe(0);
 
         telemetry.matrix.shadow_iframes_diff_mcp_logs = "pass";
       } finally {
