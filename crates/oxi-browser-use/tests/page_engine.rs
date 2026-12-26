@@ -2485,6 +2485,19 @@ async fn saved_history_recovers_and_checks_the_entry_on_a_new_connection() {
         let saved: SnapshotRefTarget =
             serde_json::from_value(serde_json::to_value(&snapshot.refs["e2"]).expect("serialize"))
                 .expect("parse");
+        // A CSS hint alone cannot identify the original element after export.
+        let hint = SnapshotRefTarget {
+            backend_dom_node_id: None,
+            history_entry_id: None,
+            css_selector: Some("button".into()),
+            ..saved.clone()
+        };
+        let before = server.log.lock().expect("log").calls.len();
+        assert!(matches!(
+            inspect_ref(engine.client(), &hint).await,
+            Err(PageError::TargetNotFound(_))
+        ));
+        assert_eq!(server.log.lock().expect("log").calls.len(), before);
         engine.close(false, Some("done")).await.expect("close");
         for entry in [ENTRY_ONE, ENTRY_TWO] {
             let other = saved_ref_server("ok", entry);
