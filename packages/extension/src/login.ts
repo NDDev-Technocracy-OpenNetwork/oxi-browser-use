@@ -437,10 +437,8 @@ const GENERAL_CONSENT_CUE_PATTERNS = [
   "data sharing",
 ] as const;
 
-const CONSENT_CUE_REGEX_SOURCE = `\\b(${[
-  ...GENERAL_CONSENT_CUE_PATTERNS,
-  ...MATERIAL_CONSENT_TERMS.map((term) => `${escapeRegExp(term)}s?`),
-].join("|")})\\b`;
+const MATERIAL_CONSENT_REGEX_SOURCE = `\\b(${MATERIAL_CONSENT_TERMS.map(escapeRegExp).join("|")})s?\\b`;
+const CONSENT_CUE_REGEX_SOURCE = `\\b(${GENERAL_CONSENT_CUE_PATTERNS.join("|")})\\b|${MATERIAL_CONSENT_REGEX_SOURCE}`;
 
 /**
  * Self-contained non-secret DOM probe expression evaluated via Runtime.evaluate on an isolated
@@ -542,12 +540,14 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
   let visibleUsername = null;
   let visibleUsernameEl = null;
   let visibleUsernameForm = null;
+  const lockedAccountReaders = [];
   let lockedAccountIdentifier = null;
   let lockedAccountLower = "";
   let lockedAccountConflict = false;
   let submitButton = null;
   let mfaDetected = false;
   let loginRejected = false;
+  let materialConsent = null;
   let modalConsent = null;
   let pageConsent = null;
 
@@ -589,10 +589,18 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     );
   };
 
+  const loginButtonLabel = (btn) => {
+    if (btn.tagName === "INPUT") {
+      // Only native button controls use a static value attribute as their label.
+      const type = String(btn.type || btn.getAttribute("type") || "").toLowerCase();
+      if (type !== "submit" && type !== "button") return "";
+    }
+    return buttonLabelOf(btn);
+  };
   const inspectSubmitButton = (btn, ox, oy) => {
     if (!isVisible(btn) || isOffscreen(btn)) return null;
     if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return null;
-    const label = buttonLabelOf(btn);
+    const label = loginButtonLabel(btn);
     const ariaLabel = String(btn.getAttribute("aria-label") || "").trim();
     if (
       (label !== "" && DECOY_BUTTON_RE.test(label)) ||
@@ -612,13 +620,34 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     const matchesLabel =
       (label !== "" && SUBMIT_LABEL_RE.test(label)) ||
       (ariaLabel !== "" && SUBMIT_LABEL_RE.test(ariaLabel));
-    return { pt, isNativeSubmit, matchesLabel };
+    return { pt, isNativeSubmit, matchesLabel, btn };
+  };
+
+  const BUTTON_SELECTOR = 'button, input[type="submit"], input[type="button"], [role="button"]';
+  const MATERIAL_RE = new RegExp(${JSON.stringify(MATERIAL_CONSENT_REGEX_SOURCE)});
+  // Match policy.ts normalization before truncation. Only a canonical term can leave the page.
+  const materialTermIn = (text) =>
+    MATERIAL_RE.exec(String(text || "").replace(/[^A-Za-z0-9]+/g, " ").toLowerCase())?.[1];
+  const materialButtonTerm = (btn) => {
+    const label = btn.tagName === "INPUT" ? loginButtonLabel(btn) : btn.innerText ?? btn.textContent;
+    return materialTermIn(label) || materialTermIn(btn.getAttribute("aria-label"));
+  };
+  const materialGate = (term, isModal) => ({ isModal, containerText: term, buttons: [] });
+  const loginMaterialGate = (container, isModal) => {
+    const term = materialTermIn(container.innerText ?? container.textContent);
+    if (term) return materialGate(term, isModal);
+    for (const btn of container.querySelectorAll(BUTTON_SELECTOR)) {
+      if (!isVisible(btn) || isOffscreen(btn) || isPasswordInput(btn)) continue;
+      const buttonTerm = materialButtonTerm(btn);
+      if (buttonTerm) return materialGate(buttonTerm, isModal);
+    }
+    return null;
   };
 
   const extractButtons = (container, ox, oy) => {
     const out = [];
     const rawLabels = [];
-    const candidates = container.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]');
+    const candidates = container.querySelectorAll(BUTTON_SELECTOR);
     for (const btn of candidates) {
       if (!isVisible(btn)) continue;
       if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
@@ -675,10 +704,9 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
       if (isSecretInput(idEl, String(idEl.getAttribute("autocomplete") || "").toLowerCase())) {
         continue;
       }
-      const attrId = String(
+      lockedAccountReaders.push(() => String(
         idEl.getAttribute("data-identifier") || idEl.getAttribute("data-email") || "",
-      );
-      recordLockedAccount(attrId);
+      ));
     }
 
     const rootInputs = root.querySelectorAll("input");
@@ -714,8 +742,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
           (type === "hidden" &&
             (name === "email" || name === "username" || name === "identifier" || name === "login"));
         if (isLockedUserField) {
-          const lockedVal = String(input.value || input.getAttribute("value") || "");
-          recordLockedAccount(lockedVal);
+          lockedAccountReaders.push(() => String(input.value || input.getAttribute("value") || ""));
         }
       }
       if (!isVisible(input) || isOffscreen(input) || input.getAttribute("aria-hidden") === "true") {
@@ -737,8 +764,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
           USER_HINT_RE.test(desc) ||
           (visiblePasswordForm !== null && input.form === visiblePasswordForm && type === "text");
         if (matchesUser) {
-          const pt = centerOf(input, ox, oy);
-          visibleUsername = { value: String(input.value || ""), x: pt.x, y: pt.y };
+          visibleUsername = centerOf(input, ox, oy);
           visibleUsernameEl = input;
           visibleUsernameForm = input.form || null;
         }
@@ -760,7 +786,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
           if (isContainerOnly) continue;
           const cand = inspectSubmitButton(el, ox, oy);
           if (cand !== null && (cand.matchesLabel || cand.isNativeSubmit)) {
-            submitButton = cand.pt;
+            submitButton = cand;
             break;
           }
         }
@@ -777,13 +803,13 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
           const cand = inspectSubmitButton(btn, ox, oy);
           if (cand === null) continue;
           if (cand.isNativeSubmit && cand.matchesLabel) {
-            submitButton = cand.pt;
+            submitButton = cand;
             break;
           }
           if (labeledFallback === null && cand.matchesLabel) {
-            labeledFallback = cand.pt;
+            labeledFallback = cand;
           } else if (nativeFallback === null && cand.isNativeSubmit) {
-            nativeFallback = cand.pt;
+            nativeFallback = cand;
           }
         }
         if (submitButton === null) {
@@ -802,7 +828,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
         for (const btn of adjacentButtons) {
           const cand = inspectSubmitButton(btn, ox, oy);
           if (cand !== null && cand.matchesLabel) {
-            submitButton = cand.pt;
+            submitButton = cand;
             break;
           }
         }
@@ -831,7 +857,7 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
       }
     }
 
-    if (modalConsent === null) {
+    if (materialConsent === null) {
       for (const dialog of root.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open], [data-consent], [data-testid*="consent" i]')) {
         if (!isVisible(dialog)) continue;
         const dialogInputs =
@@ -840,7 +866,12 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
           (visiblePasswordEl !== null && isSameOrContained(dialog, visiblePasswordEl)) ||
           (visibleUsernameEl !== null && isSameOrContained(dialog, visibleUsernameEl)) ||
           Array.from(dialogInputs).some((inp) => isVisible(inp) && isPasswordInput(inp));
-        if (containsLoginInput) continue;
+        if (containsLoginInput) {
+          materialConsent = loginMaterialGate(dialog, true);
+          if (materialConsent) break;
+          continue;
+        }
+        if (modalConsent !== null) continue;
         const extracted = extractButtons(dialog, ox, oy);
         const text = String(dialog.innerText || dialog.textContent || "").replace(/\\s+/g, " ").trim();
         if (extracted.rawCount > 0 && text.length > 0) {
@@ -849,10 +880,24 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
             containerText: text.slice(0, 2000),
             buttons: extracted.buttons,
           };
-          break;
         }
       }
     }
+  }
+
+  for (const form of new Set([visiblePasswordForm, visibleUsernameForm])) {
+    if (!materialConsent && isVisible(form)) materialConsent = loginMaterialGate(form, false);
+  }
+  // A selected Next/Continue control can live outside the login form.
+  if (!materialConsent && submitButton && (visibleUsername || visiblePassword)) {
+    const term = materialButtonTerm(submitButton.btn);
+    if (term) materialConsent = materialGate(term, false);
+  }
+
+  // A material login prompt needs no account data. Defer existing identifier reads until now.
+  if (!materialConsent) {
+    for (const readAccount of lockedAccountReaders) recordLockedAccount(readAccount());
+    if (visibleUsernameEl) visibleUsername.value = String(visibleUsernameEl.value || "");
   }
 
   if (modalConsent === null && visiblePassword === null && visibleUsername === null && !mfaDetected) {
@@ -895,12 +940,12 @@ export const NON_SECRET_LOGIN_PROBE_EXPRESSION = `(() => {
     anyPasswordInputCount,
     opaqueIframeCount,
     visiblePassword,
-    visibleUsername,
+    visibleUsername: materialConsent ? null : visibleUsername,
     lockedAccountIdentifier,
     lockedAccountConflict,
-    submitButton,
+    submitButton: materialConsent ? null : submitButton?.pt ?? null,
     mfaDetected,
-    consentGate: modalConsent || pageConsent,
+    consentGate: materialConsent || modalConsent || pageConsent,
     loginRejected,
   };
 })()`;

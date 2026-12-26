@@ -1665,7 +1665,122 @@ function runProbeExpression(expression: string, doc: object): Record<string, unk
   }) as Record<string, unknown>;
 }
 
+function probeLoginContainer(
+  modal: boolean,
+  text: string,
+  { label = "Continue", aria = "", usernameOnly = false, hidden = false, adjacent = false } = {},
+) {
+  const submit = makeMockHitEl("BUTTON", {
+    text: label,
+    attrs: { type: "submit", "aria-label": aria },
+  });
+  const input = {
+    ...makeMockHitEl("INPUT"),
+    type: usernameOnly ? "email" : "password",
+    form: null as object | null,
+    matches: (selector: string) => selector === ":-webkit-autofill",
+    closest: () => null,
+    get value(): never {
+      throw new Error("Login value accessed");
+    },
+  };
+  const lockedUsername = {
+    ...makeMockHitEl("INPUT", { attrs: { name: "username" } }),
+    type: "hidden",
+    get value(): never {
+      throw new Error("Locked username accessed");
+    },
+  };
+  const hiddenButton = makeMockHitEl("BUTTON", { text: "Accept terms", opacity: "0" });
+  const container = {
+    ...makeMockHitEl(modal ? "DIALOG" : "FORM", { text }),
+    textContent: hidden ? "Accept terms" : text,
+    contains: (node: unknown) => node === input || node === submit,
+    querySelectorAll: (sel: string) => {
+      if (sel === "input") return [input];
+      if (!adjacent && sel.includes("button")) return hidden ? [hiddenButton, submit] : [submit];
+      return [];
+    },
+  };
+  if (!modal) input.form = container;
+  return runProbeExpression(NON_SECRET_LOGIN_PROBE_EXPRESSION, {
+    readyState: "complete",
+    body: { innerText: "Unrelated billing information" },
+    elementFromPoint: () => submit,
+    querySelector: (sel: string) => (sel === "form" ? input.form : null),
+    querySelectorAll: (sel: string) => {
+      if (sel === "input") return usernameOnly ? [lockedUsername, input] : [input];
+      if (modal && sel.includes("dialog[open]")) return [container];
+      if (sel.includes('button[type="submit"]')) return [submit];
+      return [];
+    },
+  });
+}
+
 describe("non-secret DOM probe expressions", () => {
+  test("material login form submit outside the form also blocks submission", () => {
+    const probe = probeLoginContainer(false, "Sign in", {
+      label: "Continue and grant new permissions",
+      adjacent: true,
+    });
+    expect(probe.consentGate).toEqual({
+      isModal: false,
+      containerText: "new permission",
+      buttons: [],
+    });
+    expect(probe.submitButton).toBeNull();
+  });
+
+  for (const modal of [true, false]) {
+    const kind = modal ? "dialog" : "form";
+    test(`material login ${kind} text overrides a routine grant without exposing the prompt`, async () => {
+      const text = `Keep this browser session active ${".".repeat(2000)} New TERMS_of-Service private-marker`;
+      const probe = probeLoginContainer(modal, text);
+      expect(probe.consentGate).toEqual({
+        isModal: modal,
+        containerText: "terms of service",
+        buttons: [],
+      });
+      expect(probe.submitButton).toBeNull();
+      expect(JSON.stringify(probe)).not.toContain("private-marker");
+
+      const chrome = new FakeChrome();
+      const tabId = chrome.openUserTab("about:blank");
+      chrome.respondToCommand = (method) =>
+        method === "Runtime.evaluate" ? { result: { value: probe } } : {};
+      const { report } = await runAuthorizedLogin(
+        baseRequest({ allowedRoutineConsents: [consentGrant()] }),
+        tabId,
+        true,
+        setupRunner(chrome).deps,
+      );
+      expect(report.outcome).toBe("owner_handoff_required");
+      expect(report.handoff_reason).toBe("material_consent_required");
+      expect(report.consent_accepted).toBe(false);
+      expect(chrome.commands.some((cmd) => cmd.method.startsWith("Input."))).toBe(false);
+    });
+
+    test(`material login ${kind} button blocks even without visible prompt text`, () => {
+      for (const button of [
+        { aria: "Continue and grant_admin private-marker" },
+        { label: "Continue and accept terms private-marker" },
+      ]) {
+        const probe = probeLoginContainer(modal, "", { usernameOnly: true, ...button });
+        expect(probe.consentGate).toMatchObject({ isModal: modal, buttons: [] });
+        expect(probe.submitButton).toBeNull();
+        expect(JSON.stringify(probe)).not.toContain("private-marker");
+      }
+    });
+
+    test(`ordinary login ${kind} ignores hidden and unrelated material terms`, () => {
+      for (const text of ["", "Sign in to Coffee Feedback. Stay signed in?"]) {
+        const probe = probeLoginContainer(modal, text, { hidden: true });
+        expect(probe.consentGate).toBeNull();
+        expect(probe.submitButton).toEqual({ x: 150, y: 220 });
+      }
+    });
+  }
+
   test("treats password-toggled autocomplete=current-password/new-password inputs as password inputs and never reads their values", () => {
     const form = { querySelectorAll: () => [] };
     const doc = makeMockDomDocument([
