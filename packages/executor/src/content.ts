@@ -224,11 +224,14 @@ function isOpenDialogPortal(node: SemanticElementNode): boolean {
   return role === "dialog" || role === "alertdialog";
 }
 
-function collectOpenDialogPortalsOutside(
+function collectMarkdownRoots(
   root: SemanticElementNode,
   targetRoot: SemanticElementNode,
   includeChrome: boolean,
-): SemanticElementNode[] {
+): { primary: SemanticElementNode; portals: SemanticElementNode[] } {
+  let primary = targetRoot;
+  const containsTarget = (node: SemanticDomNode): boolean =>
+    node === targetRoot || (node.kind === "element" && node.children.some(containsTarget));
   const portals: SemanticElementNode[] = [];
 
   const walk = (node: SemanticElementNode): void => {
@@ -239,7 +242,13 @@ function collectOpenDialogPortalsOutside(
       return;
     }
     if (node !== root && isOpenDialogPortal(node)) {
-      portals.push(node);
+      // Render an enclosing portal in place of its primary subtree, preserving
+      // both the surrounding content and the position of nested dialogs.
+      if (containsTarget(node)) {
+        primary = node;
+      } else {
+        portals.push(node);
+      }
       return;
     }
     for (const child of node.children) {
@@ -250,7 +259,7 @@ function collectOpenDialogPortalsOutside(
   };
 
   walk(root);
-  return portals;
+  return { primary, portals };
 }
 
 function isChromeNode(node: SemanticElementNode): boolean {
@@ -869,6 +878,16 @@ function renderBlocks(nodes: readonly SemanticDomNode[], ctx: RenderContext): st
   return blocks.join("\n\n");
 }
 
+const MARKDOWN_TRUNCATED = "\n\n...[truncated]";
+
+function truncateContent(text: string, limit: number, marker: string): string {
+  // Keep a useful prefix when the entire marker cannot fit.
+  if (limit < marker.length) {
+    return text.slice(0, Math.max(0, limit));
+  }
+  return text.slice(0, limit - marker.length) + marker;
+}
+
 /**
  * Pure converter from a Shadow-pierced `SemanticDomNode` tree into clean GitHub-Flavored Markdown.
  */
@@ -890,26 +909,27 @@ export function renderSemanticTreeToMarkdown(
   const targetRoot =
     options.mainContentOnly !== false ? (findPrimaryContentNode(root) ?? root) : root;
 
+  const { primary, portals } =
+    targetRoot === root
+      ? { primary: root, portals: [] }
+      : collectMarkdownRoots(root, targetRoot, ctx.includeChrome);
+
   const sections: string[] = [];
-  const mainMarkdown = normalizeMarkdownLines(renderBlocks(targetRoot.children, ctx));
+  const mainMarkdown = normalizeMarkdownLines(renderBlocks(primary.children, ctx));
   if (mainMarkdown.length > 0) {
     sections.push(mainMarkdown);
   }
-  if (targetRoot !== root) {
-    const portals = collectOpenDialogPortalsOutside(root, targetRoot, ctx.includeChrome);
-    for (const portal of portals) {
-      const portalMarkdown = normalizeMarkdownLines(renderBlocks([portal], ctx));
-      if (portalMarkdown.length > 0) {
-        sections.push(portalMarkdown);
-      }
+  for (const portal of portals) {
+    const portalMarkdown = normalizeMarkdownLines(renderBlocks([portal], ctx));
+    if (portalMarkdown.length > 0) {
+      sections.push(portalMarkdown);
     }
   }
 
   let markdown = normalizeMarkdownLines(sections.join("\n\n"));
 
   if (options.maxChars !== undefined && markdown.length > options.maxChars) {
-    const marker = "\n\n...[truncated]";
-    markdown = `${markdown.slice(0, Math.max(0, options.maxChars - marker.length))}${marker}`;
+    markdown = truncateContent(markdown, options.maxChars, MARKDOWN_TRUNCATED);
   }
 
   const wordCount =
@@ -1110,29 +1130,80 @@ export function cleanHtmlString(rawHtml: string): string {
   return normalizeMarkdownLines(chunks.join("").replace(/[ \t]{2,}/g, " "));
 }
 
+// Count visits (including attributes and skipped nodes) separately from string
+// data. Neither limit alone bounds a very wide tree or a single giant text node.
+interface CaptureLimits {
+  readonly work: number;
+  readonly chars: number;
+  readonly timeMs: number;
+  readonly metadataChars: number;
+}
+
 interface CapturedSemanticDom {
   readonly tree: SemanticElementNode;
   readonly title: string;
   readonly url: string;
+  readonly usage?: { work: number; chars: number; truncated: boolean };
 }
 
 function captureDomInBrowser({
   selector,
   pierceShadow,
+  limits,
 }: {
   readonly selector: string | null;
   readonly pierceShadow: boolean;
+  readonly limits?: CaptureLimits;
 }): CapturedSemanticDom {
   const SKIP = new Set(["script", "style", "noscript", "template", "svg", "canvas", "head"]);
+  const deadline = limits ? performance.now() + limits.timeMs : Infinity;
+  const usage = { work: 0, chars: 0, truncated: false };
+
+  function visit(): boolean {
+    if (!limits) {
+      return true;
+    }
+    if (usage.work >= limits.work || usage.chars >= limits.chars || performance.now() >= deadline) {
+      usage.truncated = true;
+      return false;
+    }
+    usage.work++;
+    return true;
+  }
+
+  function serializeChildren(
+    nodes: Iterable<Node>,
+    shadow: boolean,
+    depth: number,
+  ): SemanticDomNode[] {
+    const children: SemanticDomNode[] = [];
+    for (const node of nodes) {
+      const child = serializeNode(node, shadow, depth + 1);
+      if (child !== null) {
+        children.push(child);
+      }
+      if (usage.truncated) {
+        break;
+      }
+    }
+    return children;
+  }
 
   function serializeNode(node: Node, fromShadow: boolean, depth: number): SemanticDomNode | null {
-    if (depth > 40) {
+    if (!visit() || depth > 40) {
       return null;
     }
     if (node.nodeType === Node.TEXT_NODE) {
-      const text = node.textContent ?? "";
+      let text = node.textContent ?? "";
       if (text.length === 0) {
         return null;
+      }
+      if (limits) {
+        if (text.length > limits.chars - usage.chars) {
+          text = text.slice(0, limits.chars - usage.chars);
+          usage.truncated = true;
+        }
+        usage.chars += text.length;
       }
       return { kind: "text", text };
     }
@@ -1140,6 +1211,10 @@ function captureDomInBrowser({
       return null;
     }
     const el = node as Element;
+    if (limits && el.tagName.length > limits.chars - usage.chars) {
+      usage.truncated = true;
+      return null;
+    }
     const tag = el.tagName.toLowerCase();
     if (SKIP.has(tag)) {
       return null;
@@ -1151,52 +1226,47 @@ function captureDomInBrowser({
     if (cs.display === "none" || cs.visibility === "hidden") {
       return null;
     }
+    usage.chars += tag.length;
 
     // Resolve <slot> projection inside Shadow DOM cleanly.
     if (pierceShadow && tag === "slot" && el instanceof HTMLSlotElement) {
-      const assigned = el.assignedNodes({ flatten: true });
-      const projected: SemanticDomNode[] = [];
-      for (const item of assigned) {
-        const converted = serializeNode(item, false, depth + 1);
-        if (converted !== null) {
-          projected.push(converted);
-        }
-      }
       return {
         kind: "element",
         tag: "span",
         attrs: {},
-        children: projected,
+        children: serializeChildren(el.assignedNodes({ flatten: true }), false, depth),
       };
     }
 
     const attrs: Record<string, string> = {};
-    for (const attr of Array.from(el.attributes)) {
+    for (const attr of el.attributes) {
+      if (!visit()) {
+        break;
+      }
+      if (limits) {
+        const size = attr.name.length + attr.value.length;
+        if (size > limits.chars - usage.chars) {
+          // Never truncate a URL or a control attribute into a different value.
+          usage.truncated = true;
+          break;
+        }
+        usage.chars += size;
+      }
       attrs[attr.name] = attr.value;
     }
 
-    const children: SemanticDomNode[] = [];
-    if (pierceShadow && el.shadowRoot !== null) {
-      const shadowChildren: SemanticDomNode[] = [];
-      for (const child of Array.from(el.shadowRoot.childNodes)) {
-        const converted = serializeNode(child, true, depth + 1);
-        if (converted !== null) {
-          shadowChildren.push(converted);
-        }
-      }
-      children.push({
-        kind: "element",
-        tag: "div",
-        attrs: {},
-        children: shadowChildren,
-        fromShadowRoot: true,
-      });
-    } else {
-      for (const child of Array.from(el.childNodes)) {
-        const converted = serializeNode(child, false, depth + 1);
-        if (converted !== null) {
-          children.push(converted);
-        }
+    let children: SemanticDomNode[] = [];
+    if (!usage.truncated) {
+      if (pierceShadow && el.shadowRoot !== null) {
+        children.push({
+          kind: "element",
+          tag: "div",
+          attrs: {},
+          children: serializeChildren(el.shadowRoot.childNodes, true, depth),
+          fromShadowRoot: true,
+        });
+      } else {
+        children = serializeChildren(el.childNodes, false, depth);
       }
     }
 
@@ -1204,7 +1274,8 @@ function captureDomInBrowser({
     if (el instanceof HTMLInputElement) {
       if (el.type === "checkbox" || el.type === "radio") {
         extra.checked = el.checked;
-      } else if (el.type !== "password") {
+      } else if (!limits && el.type !== "password") {
+        // Child renderers use only checked state.
         extra.value = el.value;
       }
     }
@@ -1230,20 +1301,28 @@ function captureDomInBrowser({
       ? serialized
       : { kind: "element", tag: "body", attrs: {}, children: [] };
 
+  const metadata = (value: string): string =>
+    limits && value.length > limits.metadataChars ? "" : value;
   return {
     tree,
-    title: document.title,
-    url: window.location.href,
+    title: metadata(document.title),
+    url: metadata(window.location.href),
+    ...(limits ? { usage } : {}),
   };
 }
 
 async function captureSemanticDomTree(
   target: Page | Frame,
-  options: { readonly selector?: string; readonly pierceShadowDom?: boolean } = {},
+  options: {
+    readonly selector?: string;
+    readonly pierceShadowDom?: boolean;
+    readonly limits?: CaptureLimits;
+  } = {},
 ): Promise<CapturedSemanticDom> {
   const args = {
     selector: options.selector ?? null,
     pierceShadow: options.pierceShadowDom !== false,
+    ...(options.limits ? { limits: options.limits } : {}),
   };
   if ("mainFrame" in target) {
     return await target.evaluate(captureDomInBrowser, args);
@@ -1257,38 +1336,75 @@ interface ChildFrameMetadata {
   readonly src: string;
 }
 
-async function inspectChildFrameElement(frame: Frame): Promise<ChildFrameMetadata> {
-  const fallbackName = typeof frame.name === "function" ? frame.name().trim() : "";
-  const fallbackUrl = typeof frame.url === "function" ? frame.url().trim() : "";
-  if (typeof frame.frameElement !== "function") {
-    return { visible: true, title: fallbackName, src: fallbackUrl };
+const MAX_CHILD_FRAMES = 8;
+const MAX_CHILD_CANDIDATES = 32;
+const FRAME_WORK = 4_096;
+const FRAME_CHARS = 65_536;
+const FRAME_METADATA_CHARS = 4_096;
+const FRAME_TIME_MS = 500;
+const TOTAL_WORK = 16_384;
+const TOTAL_CHARS = 262_144;
+const TOTAL_TIME_MS = 2_000;
+
+const FRAME_TIMEOUT = new Error("Frame capture deadline reached");
+
+async function beforeDeadline<T>(deadline: number, run: () => Promise<T>): Promise<T> {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) {
+    throw FRAME_TIMEOUT;
   }
-  const handle = await frame.frameElement().catch(() => null);
-  if (handle === null) {
-    return { visible: true, title: fallbackName, src: fallbackUrl };
-  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await handle.evaluate((el: Element) => {
-      if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
-        return { visible: false, title: "", src: "" };
-      }
-      const cs = window.getComputedStyle(el);
-      if (cs.display === "none" || cs.visibility === "hidden") {
-        return { visible: false, title: "", src: "" };
-      }
-      const rect = el.getBoundingClientRect();
-      const visible = rect.width > 0 && rect.height > 0;
-      const title = (
-        el.getAttribute("title") ??
-        el.getAttribute("aria-label") ??
-        el.getAttribute("name") ??
-        ""
-      ).trim();
-      const src = (el.getAttribute("src") ?? "").trim();
-      return { visible, title, src };
-    });
-  } catch {
-    return { visible: true, title: fallbackName, src: fallbackUrl };
+    return await Promise.race([
+      run(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(FRAME_TIMEOUT), Math.ceil(remaining));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function frameMetadata(value: string): string {
+  return value.length <= FRAME_METADATA_CHARS ? value.trim() : "";
+}
+
+async function inspectChildFrameElement(
+  frame: Frame,
+  deadline: number,
+): Promise<ChildFrameMetadata> {
+  const handle = typeof frame.frameElement === "function" ? await frame.frameElement() : null;
+  if (!handle) {
+    return { visible: true, title: "", src: "" };
+  }
+  // Keep ownership even if acquisition finishes after the outer deadline. Also
+  // bound evaluation separately so a stalled handle still reaches disposal.
+  try {
+    return await beforeDeadline(deadline, () =>
+      handle.evaluate((el: Element, maxChars: number) => {
+        if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
+          return { visible: false, title: "", src: "" };
+        }
+        const cs = window.getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") {
+          return { visible: false, title: "", src: "" };
+        }
+        const rect = el.getBoundingClientRect();
+        const visible = rect.width > 0 && rect.height > 0;
+        const title =
+          el.getAttribute("title") ??
+          el.getAttribute("aria-label") ??
+          el.getAttribute("name") ??
+          "";
+        const src = el.getAttribute("src") ?? "";
+        return {
+          visible,
+          title: title.length <= maxChars ? title.trim() : "",
+          src: src.length <= maxChars ? src.trim() : "",
+        };
+      }, FRAME_METADATA_CHARS),
+    );
   } finally {
     await handle.dispose().catch(() => {});
   }
@@ -1300,40 +1416,107 @@ interface CapturedChildFrame {
   readonly src: string;
 }
 
-async function captureVisibleChildFrames(
-  page: Page,
+async function appendVisibleChildFrames(
+  page: Page | undefined,
   pierceShadowDom: boolean,
-): Promise<readonly CapturedChildFrame[]> {
-  if (typeof page.frames !== "function" || typeof page.mainFrame !== "function") {
-    return [];
+  main: string,
+  maxChars: number | undefined,
+  separator: string,
+  marker: string,
+  render: (child: CapturedChildFrame) => string,
+): Promise<string> {
+  // A default ceiling applies only to additional child content. Leave a large
+  // main document intact unless the caller explicitly requested truncation.
+  const requested = maxChars === undefined || Number.isNaN(maxChars) ? Infinity : maxChars;
+  const limit = Math.min(requested, main.length + TOTAL_CHARS);
+  let output = main;
+  let truncated = false;
+  if (
+    main.length >= limit ||
+    typeof page?.frames !== "function" ||
+    typeof page.mainFrame !== "function"
+  ) {
+    return main.length > limit ? truncateContent(main, limit, marker) : main;
   }
+  const deadline = performance.now() + TOTAL_TIME_MS;
   const mainFrame = page.mainFrame();
-  const candidates = page.frames().filter((frame) => frame !== mainFrame && !frame.isDetached());
-  const captured: CapturedChildFrame[] = [];
+  let work = TOTAL_WORK;
+  let chars = TOTAL_CHARS;
+  let candidates = 0;
+  let captures = 0;
 
-  for (const frame of candidates) {
+  for (const frame of page.frames()) {
+    if (frame === mainFrame) {
+      continue;
+    }
+    const remaining = limit - output.length;
+    const now = performance.now();
+    if (
+      remaining <= 0 ||
+      work <= 0 ||
+      chars <= 0 ||
+      now >= deadline ||
+      candidates >= MAX_CHILD_CANDIDATES ||
+      captures >= MAX_CHILD_FRAMES
+    ) {
+      truncated = true;
+      break;
+    }
+    candidates++;
+    const frameDeadline = Math.min(deadline, now + FRAME_TIME_MS);
     try {
-      const frameMeta = await inspectChildFrameElement(frame);
-      if (!frameMeta.visible || frame.isDetached()) {
+      if (frame.isDetached()) {
         continue;
       }
-      const dom = await captureSemanticDomTree(frame, { pierceShadowDom });
-      const rawUrl = (dom.url || frame.url()).trim();
-      const isBlankUrl = rawUrl.length === 0 || rawUrl === "about:blank";
-      const hasVisibleText = normalizeInlineWhitespace(extractRawText(dom.tree)).trim().length > 0;
-      if (isBlankUrl && !hasVisibleText) {
+      const meta = await beforeDeadline(frameDeadline, () =>
+        inspectChildFrameElement(frame, frameDeadline),
+      );
+      if (!meta.visible || frame.isDetached()) {
         continue;
       }
-      const frameName = typeof frame.name === "function" ? frame.name().trim() : "";
-      const title = dom.title.trim() || frameMeta.title || frameName;
-      const src = rawUrl || frameMeta.src;
-      captured.push({ dom, title, src });
-    } catch {
-      // Ignore detached, cross-origin-restricted, or navigating child frames gracefully.
+      // Allow some headroom for markup and whitespace that will disappear in
+      // the rendered result. A failed or stalled frame keeps its reservation.
+      const limits = {
+        work: Math.min(work, FRAME_WORK, 128 + remaining),
+        chars: Math.min(chars, FRAME_CHARS, 1_024 + remaining * 2),
+        timeMs: frameDeadline - performance.now(),
+        metadataChars: FRAME_METADATA_CHARS,
+      };
+      work -= limits.work;
+      chars -= limits.chars;
+      captures++;
+      const dom = await beforeDeadline(frameDeadline, () =>
+        captureSemanticDomTree(frame, { pierceShadowDom, limits }),
+      );
+      if (dom.usage) {
+        work += limits.work - dom.usage.work;
+        chars += limits.chars - dom.usage.chars;
+        truncated ||= dom.usage.truncated;
+      }
+      if (frame.isDetached()) {
+        continue;
+      }
+      const rawUrl = frameMetadata(dom.url || frame.url?.() || "");
+      if ((!rawUrl || rawUrl === "about:blank") && !extractRawText(dom.tree).trim()) {
+        continue;
+      }
+      const title = frameMetadata(dom.title) || meta.title || frameMetadata(frame.name?.() ?? "");
+      const section = render({ dom, title, src: rawUrl || meta.src });
+      if (section) {
+        const chunk = output ? separator + section : section;
+        truncated ||= chunk.length > FRAME_CHARS;
+        output += chunk.slice(0, FRAME_CHARS);
+      }
+    } catch (error) {
+      // Inaccessible and navigating frames can be skipped without truncation.
+      truncated ||= error === FRAME_TIMEOUT;
     }
   }
 
-  return captured;
+  if (truncated || output.length > limit) {
+    return truncateContent(output, limit, marker);
+  }
+  return output;
 }
 
 /**
@@ -1347,18 +1530,17 @@ export async function getCleanHTML(page: Page, options: CleanHtmlOptions = {}): 
     pierceShadowDom,
   });
 
-  const sections: string[] = [];
-  const mainHtml = renderSemanticTreeToCleanHtml(tree, 0).trim();
-  if (mainHtml.length > 0) {
-    sections.push(mainHtml);
-  }
-
-  if (options.selector === undefined) {
-    const childFrames = await captureVisibleChildFrames(page, pierceShadowDom);
-    for (const child of childFrames) {
+  return await appendVisibleChildFrames(
+    options.selector === undefined ? page : undefined,
+    pierceShadowDom,
+    renderSemanticTreeToCleanHtml(tree, 0).trim(),
+    options.maxChars,
+    "\n",
+    "\n<!-- truncated -->",
+    (child) => {
       const childHtml = renderSemanticTreeToCleanHtml(child.dom.tree, 1).trim();
       if (childHtml.length === 0) {
-        continue;
+        return "";
       }
       const attrs: string[] = [];
       if (child.title.length > 0) {
@@ -1368,16 +1550,9 @@ export async function getCleanHTML(page: Page, options: CleanHtmlOptions = {}): 
         attrs.push(`src="${escapeHtmlAttr(scrubSensitiveText(child.src))}"`);
       }
       const attrSuffix = attrs.length > 0 ? ` ${attrs.join(" ")}` : "";
-      sections.push(`<iframe${attrSuffix}>\n  ${childHtml}\n</iframe>`);
-    }
-  }
-
-  let html = sections.join("\n").trim();
-  if (options.maxChars !== undefined && html.length > options.maxChars) {
-    const marker = "\n<!-- truncated -->";
-    html = `${html.slice(0, Math.max(0, options.maxChars - marker.length))}${marker}`;
-  }
-  return html;
+      return `<iframe${attrSuffix}>\n  ${childHtml}\n</iframe>`;
+    },
+  );
 }
 
 /**
@@ -1399,11 +1574,6 @@ export async function getPageMarkdown(
     baseUrl: options.baseUrl ?? url,
   });
 
-  const sections: string[] = [];
-  if (mainRendered.markdown.length > 0) {
-    sections.push(mainRendered.markdown);
-  }
-
   let headings = mainRendered.stats.headings;
   let tables = mainRendered.stats.tables;
   let codeBlocks = mainRendered.stats.codeBlocks;
@@ -1411,9 +1581,14 @@ export async function getPageMarkdown(
   let listItems = mainRendered.stats.listItems;
   let shadowRootsPierced = mainRendered.stats.shadowRootsPierced;
 
-  if (options.selector === undefined) {
-    const childFrames = await captureVisibleChildFrames(page, true);
-    for (const child of childFrames) {
+  const markdown = await appendVisibleChildFrames(
+    options.selector === undefined ? page : undefined,
+    true,
+    mainRendered.markdown,
+    maxChars,
+    "\n\n",
+    MARKDOWN_TRUNCATED,
+    (child) => {
       const childBaseUrl =
         child.src.length > 0 && child.src !== "about:blank" ? child.src : (options.baseUrl ?? url);
       const childRendered = renderSemanticTreeToMarkdown(child.dom.tree, {
@@ -1422,7 +1597,7 @@ export async function getPageMarkdown(
         baseUrl: childBaseUrl,
       });
       if (childRendered.markdown.length === 0) {
-        continue;
+        return "";
       }
       headings += childRendered.stats.headings;
       tables += childRendered.stats.tables;
@@ -1433,15 +1608,9 @@ export async function getPageMarkdown(
       const frameLabel = scrubSensitiveText(child.title || child.src);
       const header =
         frameLabel.length > 0 ? `## Embedded Frame: ${frameLabel}` : "## Embedded Frame";
-      sections.push(`${header}\n\n${childRendered.markdown}`);
-    }
-  }
-
-  let markdown = normalizeMarkdownLines(sections.join("\n\n"));
-  if (maxChars !== undefined && markdown.length > maxChars) {
-    const marker = "\n\n...[truncated]";
-    markdown = `${markdown.slice(0, Math.max(0, maxChars - marker.length))}${marker}`;
-  }
+      return normalizeMarkdownLines(`${header}\n\n${childRendered.markdown}`);
+    },
+  );
 
   const wordCount =
     markdown.length === 0 ? 0 : markdown.split(/\s+/).filter((w) => w.length > 0).length;
