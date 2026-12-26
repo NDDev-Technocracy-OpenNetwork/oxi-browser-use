@@ -2823,7 +2823,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 503,
         method: "POST",
         url: "http://127.0.0.1/api/checkout?api_key=leak-me",
-        headers: { "content-type": "application/json; charset=utf-8" },
+        headers: { "content-type": "application/json; charset=utf-8", "content-length": "120" },
         bodyText: async () => {
           await Bun.sleep(10);
           return JSON.stringify({
@@ -2842,7 +2842,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 422,
         method: "PUT",
         url: "http://127.0.0.1/api/order",
-        headers: { "Content-Type": "application/problem+json" },
+        headers: { "Content-Type": "application/problem+json", "Content-Length": "52" },
         bodyText: async () => '{"title":"Invalid quantity","detail":"must be >= 1"}',
       }),
     );
@@ -2854,7 +2854,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 500,
         method: "GET",
         url: "http://127.0.0.1/api/huge-error",
-        headers: { "content-type": "text/plain" },
+        headers: { "content-type": "text/plain", "content-length": "4004" },
         bodyText: async () => `ERR:${"A".repeat(4_000)}`,
       }),
     );
@@ -2867,7 +2867,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 500,
         method: "GET",
         url: "http://127.0.0.1/assets/broken.png",
-        headers: { "content-type": "image/png" },
+        headers: { "content-type": "image/png", "content-length": "10" },
         bodyText: async () => {
           binaryReadAttempted = true;
           return "binary-png";
@@ -2882,7 +2882,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 502,
         method: "GET",
         url: "http://127.0.0.1/api/closed",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "content-length": "16" },
         bodyText: async () => {
           throw new Error("Protocol error: No resource with given identifier found");
         },
@@ -2896,7 +2896,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 200,
         method: "GET",
         url: "http://127.0.0.1/api/ok",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "content-length": "11" },
         bodyText: async () => '{"ok":true}',
       }),
     );
@@ -2943,7 +2943,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
         status: 504,
         method: "GET",
         url: "http://127.0.0.1/api/stuck",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "content-length": "16" },
         bodyText: () => new Promise<string>(() => {}),
       }),
     );
@@ -2988,7 +2988,7 @@ describe("pure-DOM Markdown, cleanHTML extraction & bounded page logs", () => {
           status: 503,
           method: "POST",
           url: "http://127.0.0.1/api/submit",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", "content-length": "45" },
           bodyText: async () => {
             await Bun.sleep(25);
             return '{"code":"RETRY_LATER","detail":"maintenance"}';
