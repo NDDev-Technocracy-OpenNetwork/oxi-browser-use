@@ -653,6 +653,9 @@ pub fn validate_private_output_path(path: &Path) -> Result<(), PageDriverError> 
             "output path must include a file name".to_owned(),
         ));
     }
+    if let Some(parent) = path.parent() {
+        validate_output_ancestors(parent)?;
+    }
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -673,8 +676,15 @@ pub fn validate_private_output_path(path: &Path) -> Result<(), PageDriverError> 
             )));
         }
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        match std::fs::symlink_metadata(parent) {
+    Ok(())
+}
+
+fn validate_output_ancestors(path: &Path) -> Result<(), PageDriverError> {
+    // symlink_metadata only checks the last component without following it.
+    let mut parent = PathBuf::new();
+    for component in path.components() {
+        parent.push(component);
+        match std::fs::symlink_metadata(&parent) {
             Ok(meta) => {
                 let allowed_macos_tmp = cfg!(target_os = "macos") && parent == Path::new("/tmp");
                 if meta.file_type().is_symlink() && !allowed_macos_tmp {
@@ -688,7 +698,7 @@ pub fn validate_private_output_path(path: &Path) -> Result<(), PageDriverError> 
                     ));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => {
                 return Err(PageDriverError::InvalidInput(format!(
                     "cannot inspect output parent directory: {err}"
@@ -751,20 +761,50 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+    fn temp_dir(tag: &str) -> std::io::Result<PathBuf> {
+        let dir = std::env::temp_dir().canonicalize()?.join(format!(
             "oxi-drv-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        std::fs::create_dir(&dir)?;
+        Ok(dir)
     }
 
     #[test]
-    fn private_output_file_enforces_0600_and_refuses_symlinks_and_traversal() {
-        let root = temp_dir("out");
+    fn private_output_refuses_symlink_ancestor_above_missing_parent() -> std::io::Result<()> {
+        let root = temp_dir("missing-parent")?;
+        let target = root.join("target");
+        std::fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, root.join("link"))?;
+
+        assert!(validate_private_output_path(&target.join("new/nested/shot.png")).is_ok());
+        let result = validate_private_output_path(&root.join("link/new/nested/shot.png"));
+        assert!(!target.join("new").try_exists()?);
+        std::fs::remove_dir_all(root)?;
+        assert!(matches!(result, Err(PageDriverError::InvalidInput(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn private_output_refuses_symlink_ancestor_above_real_parent() -> std::io::Result<()> {
+        let root = temp_dir("real-parent")?;
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("nested"))?;
+        std::os::unix::fs::symlink(&target, root.join("link"))?;
+
+        assert!(validate_private_output_path(&target.join("nested/shot.png")).is_ok());
+        let result = validate_private_output_path(&root.join("link/nested/shot.png"));
+        assert!(!target.join("nested/shot.png").try_exists()?);
+        std::fs::remove_dir_all(root)?;
+        assert!(matches!(result, Err(PageDriverError::InvalidInput(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn private_output_file_enforces_0600_and_refuses_symlinks_and_traversal() -> std::io::Result<()>
+    {
+        let root = temp_dir("out")?;
         let file = root.join("nested").join("shot.png");
         write_private_output_file(&file, b"\x89PNG\r\n\x1a\n").expect("write 0600 shot");
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
@@ -789,7 +829,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, &dir_link).expect("dir_link");
         assert!(write_private_output_file(&dir_link.join("shot.png"), b"x").is_err());
 
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(root)
     }
 
     #[test]
