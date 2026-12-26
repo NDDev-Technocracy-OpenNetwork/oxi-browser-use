@@ -1349,23 +1349,19 @@ fn frame_matches(tree: &Value, id: &str, url: &str) -> bool {
     found
 }
 
+// An explicit selector is a separate command. Never substitute a lookalike
+// for a saved reference without a resolvable backend node.
+fn ref_identity(target: &SnapshotRefTarget) -> Option<(&str, &str, i64)> {
+    let id = target.frame_id.as_deref().filter(|id| !id.is_empty())?;
+    let url = target.frame_url.as_deref().filter(|url| !url.is_empty())?;
+    Some((id, url, target.backend_dom_node_id?))
+}
+
 async fn resolve_ref_to_object(
     client: &CdpClient,
     target: &SnapshotRefTarget,
 ) -> Result<ResolvedObject, PageError> {
-    // An explicit selector is a separate command. Never substitute a lookalike
-    // for a saved reference without a resolvable backend node.
-    let backend_id = target.backend_dom_node_id.ok_or_else(stale_ref)?;
-    let id = target
-        .frame_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(stale_ref)?;
-    let url = target
-        .frame_url
-        .as_deref()
-        .filter(|url| !url.is_empty())
-        .ok_or_else(stale_ref)?;
+    let (id, url, backend_id) = ref_identity(target).ok_or_else(stale_ref)?;
     let session_id = if target.session_id.is_some() {
         // A child session ID from a refs file can already name a different frame.
         client
@@ -1424,10 +1420,10 @@ impl SnapshotResult {
     pub(super) async fn bind_saved_refs(&mut self, client: &CdpClient) -> Result<(), PageError> {
         let mut frames = BTreeMap::<String, Vec<&mut SnapshotRefTarget>>::new();
         for target in self.refs.values_mut() {
-            if let Some(frame) = &target.frame_id
-                && target.backend_dom_node_id.is_some()
-            {
-                frames.entry(frame.clone()).or_default().push(target);
+            // Incomplete identities cannot be used for actions. They must not
+            // prevent other, independently identified frames from being saved.
+            if let Some((frame, _, _)) = ref_identity(target) {
+                frames.entry(frame.to_owned()).or_default().push(target);
             }
         }
         for targets in frames.into_values() {

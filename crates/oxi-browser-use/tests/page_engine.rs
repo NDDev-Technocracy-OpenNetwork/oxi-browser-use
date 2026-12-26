@@ -2335,11 +2335,12 @@ fn saved_ref_server(mode: &'static str, entry: &'static str) -> MockCdpServer {
                     "inline frame already captured"
                 );
                 return Ok(json!({"nodes":[
-                    {"nodeId":"1","frameId":"root","role":{"value":"RootWebArea"},"childIds":["2","3"]},
+                    {"nodeId":"1","frameId":"root","role":{"value":"RootWebArea"},"childIds":["2","3","6"]},
                     {"nodeId":"2","parentId":"1","role":{"value":"button"},"name":{"value":"Parent"},"backendDOMNodeId":40},
                     {"nodeId":"3","frameId":"nested","parentId":"1","role":{"value":"RootWebArea"},"childIds":["4","5"]},
                     {"nodeId":"4","frameId":"nested","parentId":"3","role":{"value":"button"},"name":{"value":"Explicit"},"backendDOMNodeId":41},
-                    {"nodeId":"5","parentId":"3","role":{"value":"button"},"name":{"value":"Inherited"},"backendDOMNodeId":42}
+                    {"nodeId":"5","parentId":"3","role":{"value":"button"},"name":{"value":"Inherited"},"backendDOMNodeId":42},
+                    {"nodeId":"6","parentId":"1","frameId":"gone","role":{"value":"button"},"name":{"value":"Gone"},"backendDOMNodeId":43}
                 ]}));
             }
             "Accessibility.getFullAXTree" => {
@@ -2413,7 +2414,14 @@ async fn inline_frame_refs_share_child_identity_and_expire_together() {
         .snapshot_for_export(SnapshotOptions::default())
         .await
         .expect("export");
-    assert_eq!(snapshot.refs.len(), 3);
+    assert_eq!(snapshot.refs.len(), 4);
+    // A missing child URL makes only that reference unusable.
+    assert!(snapshot.refs["e4"].frame_url.is_none());
+    assert!(snapshot.refs["e4"].history_entry_id.is_none());
+    assert!(matches!(
+        engine.inspect_ref("e4").await,
+        Err(PageError::TargetNotFound(_))
+    ));
     assert_eq!(
         snapshot.refs["e1"].history_entry_id.as_deref(),
         Some(ENTRY_ONE)
