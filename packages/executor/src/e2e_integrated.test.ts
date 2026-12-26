@@ -17,6 +17,7 @@ import {
   captureCleanScreenshot,
   connectSessionOverUnixSocket,
   createDaemonSessionBridge,
+  ExecutorEngine,
   getCleanHTML,
   getLatestLogs,
   getPageMarkdown,
@@ -1018,10 +1019,14 @@ function startFixtures(): Fixtures {
         return page("Hidden widget", "<p>Hidden widget line item</p>");
       }
       if (pathname === "/executor-diagnostic") {
-        return new Response("Retry later. Bearer synthetic-diagnostic-value", {
-          status: 503,
-          headers: { "content-type": "text/plain" },
-        });
+        const large = searchParams.has("large");
+        return new Response(
+          large ? "x".repeat(70_000) : "Retry later. Bearer synthetic-diagnostic-value",
+          {
+            status: large ? 502 : 503,
+            headers: { "content-type": "text/plain" },
+          },
+        );
       }
       if (pathname === "/popup-test") {
         return page(
@@ -1911,15 +1916,25 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         }
 
         await agent.evaluate(async () => {
-          const response = await fetch("/executor-diagnostic");
-          await response.text();
+          for (const path of ["/executor-diagnostic", "/executor-diagnostic?large"]) {
+            const response = await fetch(path);
+            await response.arrayBuffer();
+          }
         });
-        await waitFor("redacted HTTP error body", () => {
-          const entry = getLatestLogs(executor, { source: "network" }).find(
-            (log) => log.status === 503,
-          );
-          return entry?.responseBody?.includes("Retry later") ? true : undefined;
+        const engine = new ExecutorEngine({ session: executor });
+        const result = await engine.execute({
+          id: "error-log-compatibility",
+          code: `
+            const logs = getLatestLogs({ source: "network" });
+            const statuses = logs.map(log => log.status);
+            const settled = await logs;
+            return [statuses.includes(503), statuses.includes(502),
+              settled.some(log => log.status === 503 && log.responseBody?.includes("Retry later")),
+              settled.some(log => log.status === 502 && log.responseBody !== undefined)];
+          `,
         });
+        expect(result.ok).toBe(true);
+        expect(JSON.parse(result.output)).toEqual([true, true, true, false]);
         const diagnostics = JSON.stringify(getLatestLogs(executor, { source: "network" }));
         expect(diagnostics).toContain("[REDACTED]");
         expect(diagnostics).not.toContain("synthetic-diagnostic-value");
