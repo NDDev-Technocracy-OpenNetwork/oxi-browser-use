@@ -641,10 +641,10 @@ impl CdpClient {
 
     /// Subscribe before sampling the child so a navigation since attachment is visible
     /// even if it happened before the first snapshot enabled the Page domain.
-    pub(crate) async fn refresh_child_frame(
+    pub(crate) async fn refresh_child_frame_tree(
         &self,
         child: &AttachedTargetInfo,
-    ) -> Option<AttachedTargetInfo> {
+    ) -> Option<(AttachedTargetInfo, Value)> {
         let sid = Some(child.session_id.as_str());
         self.send_on_session(sid, "Page.enable", json!({}))
             .await
@@ -670,7 +670,7 @@ impl CdpClient {
         if live.url == child.url {
             live.url = frame_url(frame)?;
         }
-        Some(live.clone())
+        Some((live.clone(), tree))
     }
 
     /// Return the last observed main-frame URL (raw; callers must scrub before logging).

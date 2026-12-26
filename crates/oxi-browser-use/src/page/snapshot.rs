@@ -1881,7 +1881,7 @@ pub async fn capture_accessibility_snapshot(
 
     // 2. Attached OOPIF child sessions tracked on the client.
     for oopif in client.child_iframe_sessions() {
-        let Some(oopif) = client.refresh_child_frame(&oopif).await else {
+        let Some((oopif, _tree)) = client.refresh_child_frame_tree(&oopif).await else {
             continue;
         };
         if !oopif.url.is_empty()
