@@ -5,7 +5,6 @@ use std::fs::File;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,7 +21,7 @@ use oxi_browser_use_transport::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -45,8 +44,8 @@ use crate::handoff::{
     AdmissionPermit, BinaryWatch, HandoffGate, HandoffGuard, HandoffScope, RegistrationKey,
 };
 use crate::link::{
-    OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput, SessionLoginParams,
-    wait_for_flag, write_frame,
+    OutboundFrame, OwnerTabAttachParams, OwnerTabDetachReply, ProfileLink, RelayInput,
+    SessionLoginParams, wait_for_flag, write_frame,
 };
 use crate::paths::{HostPaths, bind_private_socket, ensure_private_dir, random_hex};
 use crate::security::{check_navigation_url, generate_session_token};
@@ -317,7 +316,16 @@ impl Drop for OwnerHandoffGuard<'_> {
 #[derive(Debug, Default)]
 struct LoginBarrier {
     blind_login_active: bool,
+    // A resolver refusal has no browser UI to dismiss. Only another authorized
+    // login can replace this hold with a verified result or a browser handoff.
+    resolver_handoff: bool,
     pending_login_handoff_tabs: HashSet<i64>,
+}
+
+impl LoginBarrier {
+    fn awaiting_handoff(&self) -> bool {
+        self.resolver_handoff || !self.pending_login_handoff_tabs.is_empty()
+    }
 }
 
 struct BlindLoginGuard<'a> {
@@ -416,9 +424,24 @@ impl SessionEntry {
         lock(&self.login_barrier).blind_login_active
     }
 
+    fn hold_for_resolver(&self, requested: Option<i64>) -> Result<i64, Refusal> {
+        // Recheck ownership after the asynchronous lookup. Never substitute a
+        // different tab if the requested one disappeared.
+        let ledger = lock(&self.ledger);
+        if ledger.phase != SessionPhase::Active {
+            return Err(unavailable("session_not_active"));
+        }
+        let tab = ledger
+            .owned_tabs()
+            .find(|tab| tab.tab_id > 0 && requested.is_none_or(|id| id == tab.tab_id))
+            .ok_or_else(|| unavailable("no_owned_login_tab"))?;
+        lock(&self.login_barrier).resolver_handoff = true;
+        Ok(tab.tab_id)
+    }
+
     fn is_cdp_event_blocked(&self, _tab_id: i64) -> bool {
         let barrier = lock(&self.login_barrier);
-        barrier.blind_login_active || !barrier.pending_login_handoff_tabs.is_empty()
+        barrier.blind_login_active || barrier.awaiting_handoff()
     }
 
     fn cdp_barrier(&self, _tab_id: Option<i64>) -> Option<Refusal> {
@@ -428,7 +451,7 @@ impl SessionEntry {
                 reason: "session is in secret-isolated authorized login".to_owned(),
             });
         }
-        if !barrier.pending_login_handoff_tabs.is_empty() {
+        if barrier.awaiting_handoff() {
             return Some(Refusal::UnauthorizedCaller {
                 reason: "session is awaiting owner login handoff".to_owned(),
             });
@@ -459,7 +482,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Identity, link, and outbound queue of a freshly registered profile.
-type Registration = (RegistrationKey, Arc<ProfileLink>, mpsc::Receiver<Vec<u8>>);
+type Registration = (
+    RegistrationKey,
+    Arc<ProfileLink>,
+    mpsc::Receiver<OutboundFrame>,
+);
 
 /// Reply of either protocol layer.
 #[derive(Debug, Serialize)]
@@ -770,7 +797,7 @@ impl Inner {
             profile: hello.profile_key.clone(),
             install_id: hello.install_id.clone(),
         };
-        let (link, queue) = ProfileLink::new(self.options.timing.reply_timeout);
+        let (link, queue) = ProfileLink::for_bridge(self.options.timing.reply_timeout);
         let link = Arc::new(link);
         let previous = {
             let mut profiles = lock(&self.profiles);
@@ -1870,7 +1897,9 @@ impl Inner {
                     target: &resolver_target,
                     caller: &caller,
                 };
-                match resolve_credential(resolver_cfg, &resolver_req).await {
+                let mut bounded = resolver_cfg.clone();
+                bounded.timeout_ms = bounded.timeout_ms.min(timeout_ms);
+                match resolve_credential(&bounded, &resolver_req).await {
                     ResolverOutcome::Matched(credential) => Some(credential),
                     ResolverOutcome::NotFound => None,
                     outcome @ (ResolverOutcome::Ambiguous | ResolverOutcome::DeniedOrFailed) => {
@@ -1880,15 +1909,7 @@ impl Inner {
                             }
                             _ => AuthorizedLoginHandoffReason::NoSavedCredential,
                         };
-                        let safe_tab_id = request
-                            .tab_id
-                            .or_else(|| {
-                                lock(&entry.ledger)
-                                    .owned_tabs()
-                                    .next()
-                                    .map(|tab| tab.tab_id)
-                            })
-                            .unwrap_or(0);
+                        let safe_tab_id = entry.hold_for_resolver(request.tab_id)?;
                         let report = AuthorizedLoginReport {
                             session_id: entry.id.clone(),
                             tab_id: safe_tab_id,
@@ -1931,6 +1952,13 @@ impl Inner {
                 None
             };
 
+        // Share the original workflow budget. Keep the existing response grace
+        // for browser cleanup and delivery, outside the browser's work budget.
+        let spent_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let remaining_ms = timeout_ms.saturating_sub(spent_ms);
+        if remaining_ms == 0 {
+            return Err(Refusal::Timeout { timeout_ms });
+        }
         let params = SessionLoginParams {
             allowed_origin: canonical_origin,
             allowed_auth_origins: canonical_auth_origins,
@@ -1940,10 +1968,10 @@ impl Inner {
             account_hint: trimmed_account_hint,
             purpose: trimmed_purpose,
             allowed_routine_consents: grants,
-            timeout_ms,
+            timeout_ms: remaining_ms,
             credential: resolved_credential,
         };
-        let rpc_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(5_000));
+        let rpc_timeout = Duration::from_millis(u64::from(remaining_ms)) + Duration::from_secs(5);
         let waiting = link.session_login(&request_id, &snapshot, params, rpc_timeout);
         tokio::pin!(waiting);
         let mut keep_alive = tokio::time::interval(Duration::from_secs(1));
@@ -1957,6 +1985,7 @@ impl Inner {
         // Update pending_login_handoff_tabs BEFORE dropping `_blind_guard` so there is zero gap.
         let notify_safe_tab = if let Ok(report) = &outcome {
             let mut barrier = lock(&entry.login_barrier);
+            barrier.resolver_handoff = false;
             match report.outcome {
                 AuthorizedLoginOutcome::OwnerHandoffRequired => {
                     barrier.pending_login_handoff_tabs.insert(report.tab_id);
@@ -2001,6 +2030,7 @@ impl Inner {
 
         self.metadata(&entry.key, "session_login", started, 1, &outcome);
         let mut report = outcome?;
+        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(ref id) = report.credential_id
             && validate_credential_id(id).is_err()
         {
@@ -2379,15 +2409,14 @@ impl Inner {
     }
 }
 
-async fn write_bridge(
-    write: &mut OwnedWriteHalf,
-    mut queue: mpsc::Receiver<Vec<u8>>,
+pub(super) async fn write_bridge(
+    write: &mut (impl AsyncWrite + Unpin),
+    mut queue: mpsc::Receiver<OutboundFrame>,
 ) -> Result<(), HostError> {
-    while let Some(mut frame) = queue.recv().await {
-        let written = write_frame(write, &frame).await.map_err(TransportError::Io);
-        frame.fill(0);
-        compiler_fence(Ordering::SeqCst);
-        written?;
+    while let Some(frame) = queue.recv().await {
+        write_frame(write, &frame)
+            .await
+            .map_err(TransportError::Io)?;
     }
     Ok(())
 }
@@ -2648,6 +2677,25 @@ mod tests {
             detached: Mutex::default(),
             login_barrier: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn resolver_handoff_requires_a_live_owned_tab_and_survives_a_cancelled_retry() {
+        let entry = test_session_entry();
+        let guard = entry.begin_blind_login().expect("begin");
+        assert!(entry.hold_for_resolver(None).is_err());
+        lock(&entry.ledger).record_owned(TabInfo {
+            tab_id: 42,
+            ..TabInfo::default()
+        });
+        assert!(entry.hold_for_resolver(Some(43)).is_err());
+        assert_eq!(entry.hold_for_resolver(None), Ok(42));
+        drop(guard);
+        assert!(entry.cdp_barrier(None).is_some());
+        assert!(entry.is_cdp_event_blocked(42));
+        drop(entry.begin_blind_login().expect("retry"));
+        assert!(entry.cdp_barrier(Some(43)).is_some());
+        assert!(entry.is_cdp_event_blocked(43));
     }
 
     #[test]

@@ -2036,7 +2036,10 @@ async fn daemon_credential_resolver_handles_ok_not_found_ambiguous_denied_withou
     std::fs::write(
         &script_path,
         format!(
-            "#!/bin/sh\ncat >/dev/null\nmode=$(cat '{}')\ncase \"$mode\" in\n\
+            "#!/bin/sh\ncat >/dev/null\nmode=$(cat '{}')\n\
+             if [ \"$mode\" = delayed ]; then sleep 0.2; mode=ok; fi\n\
+             if [ \"$mode\" = slow ]; then sleep 1.5; mode=ok; fi\n\
+             case \"$mode\" in\n\
              ok) printf '{{\"status\":\"ok\",\"matched_origin\":\"https://app.example\",\"username\":\"ops@app.example\",\"password\":\"DaemonSecretPass!98\",\"credential_id\":\"acct:daemon-1\"}}\\n' ;;\n\
              not_found) printf '{{\"status\":\"not_found\"}}\\n' ;;\n\
              ambiguous) printf '{{\"status\":\"ambiguous\"}}\\n' ;;\n\
@@ -2117,6 +2120,10 @@ async fn daemon_credential_resolver_handles_ok_not_found_ambiguous_denied_withou
             .is_none()
     );
 
+    // A preflight handoff holds the same session until a verified retry or close.
+    let mut executor = host.executor(&opened).await;
+    let version = executor.call(None, "Browser.getVersion", json!({})).await;
+    assert!(version.get("result").is_some());
     // 3. ambiguous -> fails closed in daemon BEFORE touching extension
     std::fs::write(&mode_file, "ambiguous").expect("mode ambiguous");
     let Reply::SessionLogin(amb_report) = host.send(login_req()).await.expect("ambiguous login")
@@ -2136,6 +2143,10 @@ async fn daemon_credential_resolver_handles_ok_not_found_ambiguous_denied_withou
         Some(AuthorizedLoginCredentialSource::None)
     );
     assert_eq!(browser.state().session_logins.len(), 2);
+
+    assert_eq!(amb_report.tab_id, 100);
+    let blocked = executor.call(None, "Browser.getVersion", json!({})).await;
+    assert_eq!(blocked["error"]["data"], "unauthorized_caller");
 
     // 4. denied & wrong_origin -> fail closed in daemon with no_saved_credential, zero extension call
     for mode in ["denied", "wrong_origin"] {
@@ -2160,7 +2171,46 @@ async fn daemon_credential_resolver_handles_ok_not_found_ambiguous_denied_withou
             "{mode}"
         );
         assert_eq!(browser.state().session_logins.len(), 2, "{mode}");
+        assert_eq!(fail_report.tab_id, 100);
+        let blocked = executor.call(None, "Browser.getVersion", json!({})).await;
+        assert_eq!(blocked["error"]["data"], "unauthorized_caller");
     }
+
+    // The simulated extension reports only its own 25 ms. Include the resolver wait
+    // in the host report and deduct it from the forwarded five-second budget.
+    std::fs::write(&mode_file, "delayed").expect("delayed success");
+    let Reply::SessionLogin(retry) = host.send(login_req()).await.expect("retry login") else {
+        panic!("expected SessionLogin reply");
+    };
+    assert_eq!(retry.outcome, AuthorizedLoginOutcome::Authenticated);
+    assert!(retry.elapsed_ms >= 150);
+    let budget = browser.state().session_logins[2]["timeout_ms"]
+        .as_u64()
+        .expect("budget");
+    assert!((1_000..=4_850).contains(&budget));
+    let resumed = executor.call(None, "Browser.getVersion", json!({})).await;
+    assert!(resumed.get("result").is_some());
+
+    // The workflow's one-second limit wins over the resolver's three seconds.
+    std::fs::write(&mode_file, "slow").expect("slow resolver");
+    let mut short = login_req();
+    if let Request::SessionLogin { request, .. } = &mut short {
+        request.timeout_ms = 1_000;
+    }
+    let Reply::SessionLogin(expired) = host.send(short).await.expect("resolver timeout") else {
+        panic!("expected SessionLogin reply");
+    };
+    assert_eq!(
+        expired.outcome,
+        AuthorizedLoginOutcome::OwnerHandoffRequired
+    );
+    assert_eq!(
+        expired.handoff_reason,
+        Some(AuthorizedLoginHandoffReason::NoSavedCredential)
+    );
+    assert_eq!(browser.state().session_logins.len(), 3);
+    let held = executor.call(None, "Browser.getVersion", json!({})).await;
+    assert_eq!(held["error"]["data"], "unauthorized_caller");
 
     // 5. Local full-mode diagnostic journal contains ZERO resolved passwords or usernames!
     let mut journal_text = String::new();

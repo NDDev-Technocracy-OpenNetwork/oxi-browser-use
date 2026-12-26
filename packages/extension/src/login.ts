@@ -1686,7 +1686,9 @@ export async function runAuthorizedLogin(
       deps.protectedDomains,
       allowedAuthOrigins,
     );
-    const timeoutMs = clampLoginTimeoutMs(request.timeoutMs);
+    // The host already applied the public minimum before starting the resolver.
+    // Validate the remaining wire budget without granting a second minimum.
+    const timeoutMs = Math.min(request.timeoutMs, clampLoginTimeoutMs(request.timeoutMs));
     const deadline = startedAt + timeoutMs;
 
     let resolvedMatchedOrigin: string | undefined;
