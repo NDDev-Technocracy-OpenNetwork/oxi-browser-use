@@ -179,6 +179,8 @@ export interface GroupListener {
   onAdopted(sessionId: string, tab: ChromeTab): void;
   /** An owned tab was closed, or the owner moved it out of the group. */
   onReleased(sessionId: string, tabId: number): void;
+  /** A pin or group change took a tab out of session ownership. */
+  onClaimed?(sessionId: string, tabId: number): void;
   onReplaced(sessionId: string, oldTabId: number, newTabId: number): void;
   /** A closing session or discarded popup left surviving tabs that need a bounded cleanup retry. */
   onCleanupBacklog?(): void;
@@ -809,7 +811,7 @@ export class GroupRegistry {
     }
     const live = await this.liveTabs(session);
     if (!live.some((tab) => tab.id === tabId)) {
-      await this.drop(session, tabId);
+      await this.drop(session, tabId, true);
     }
   }
 
@@ -1352,8 +1354,9 @@ export class GroupRegistry {
     );
   }
 
-  private async drop(session: SessionGroup, tabId: number): Promise<void> {
+  private async drop(session: SessionGroup, tabId: number, claimed = false): Promise<void> {
     session.tabs = session.tabs.filter((tab) => tab.id !== tabId);
+    if (claimed) this.listener.onClaimed?.(session.sessionId, tabId);
     if (session.closing && session.tabs.length === 0) {
       this.forget(session);
     }

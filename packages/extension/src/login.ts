@@ -1844,11 +1844,19 @@ export async function runAuthorizedLogin(
 
     const getTab = async (tabId: number): Promise<ChromeTab> => {
       checkAbort();
-      return withTimeout(
+      if (!deps.ownedTabIds().includes(tabId)) {
+        throw new ExtensionError("browser_unavailable", "login tab released");
+      }
+      const tab = await withTimeout(
         deps.api.tabs.get(tabId),
         Math.min(COMMAND_TIMEOUT_MS, Math.max(500, remainingMs())),
         "login tab get",
       );
+      checkAbort();
+      if (!deps.ownsLiveTab(tab)) {
+        throw new ExtensionError("browser_unavailable", "login tab released");
+      }
+      return tab;
     };
 
     const assertNotProtected = (url: string): void => {
@@ -1932,6 +1940,17 @@ export async function runAuthorizedLogin(
       return tabFocus.acquire(currentTab.windowId).catch(() => false);
     };
 
+    const verifyInputTab = async (tabId: number, expectedOrigin?: string): Promise<void> => {
+      const liveUrl = currentTabUrl(await getTab(tabId));
+      assertNotProtected(liveUrl);
+      if (
+        !isAllowedIntermediateUrl(liveUrl) ||
+        (expectedOrigin !== undefined && liveCanonicalOrigin(liveUrl) !== expectedOrigin)
+      ) {
+        throw new ExtensionError("unauthorized_caller", "login tab changed origin");
+      }
+    };
+
     const dispatchKey = async (
       tabId: number,
       key: string,
@@ -1939,6 +1958,7 @@ export async function runAuthorizedLogin(
       virtualKeyCode: number,
     ): Promise<void> => {
       await ensureAttached(tabId);
+      await verifyInputTab(tabId);
       await withTimeout(
         deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
           type: "rawKeyDown",
@@ -1950,6 +1970,7 @@ export async function runAuthorizedLogin(
         COMMAND_TIMEOUT_MS,
         `login ${key} keydown`,
       );
+      checkAbort();
       await withTimeout(
         deps.api.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
           type: "keyUp",
@@ -1963,8 +1984,13 @@ export async function runAuthorizedLogin(
       );
     };
 
-    const dispatchClick = async (tabId: number, point: Point): Promise<void> => {
+    const dispatchClick = async (
+      tabId: number,
+      point: Point,
+      expectedOrigin?: string,
+    ): Promise<void> => {
       await ensureAttached(tabId);
+      await verifyInputTab(tabId, expectedOrigin);
       const base = { x: point.x, y: point.y, button: "left", clickCount: 1 };
       await withTimeout(
         deps.api.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
@@ -1975,6 +2001,7 @@ export async function runAuthorizedLogin(
         COMMAND_TIMEOUT_MS,
         "login mousePressed",
       );
+      checkAbort();
       await withTimeout(
         deps.api.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
           ...base,
@@ -2001,6 +2028,7 @@ export async function runAuthorizedLogin(
         "select username field",
       );
       await dispatchKey(tabId, "Backspace", "Backspace", 8);
+      await verifyInputTab(tabId);
       await withTimeout(
         deps.api.debugger.sendCommand({ tabId }, "Input.insertText", { text: hint }),
         COMMAND_TIMEOUT_MS,
@@ -2028,6 +2056,7 @@ export async function runAuthorizedLogin(
         return false;
       }
       await dispatchKey(tabId, "Backspace", "Backspace", 8);
+      await verifyInputTab(tabId, resolvedMatchedOrigin);
       await withTimeout(
         deps.api.debugger.sendCommand({ tabId }, "Input.insertText", { text: username }),
         COMMAND_TIMEOUT_MS,
@@ -2307,7 +2336,11 @@ export async function runAuthorizedLogin(
         };
       }
       handledConsentKeys.add(key);
-      await dispatchClick(tabId, { x: evalResult.button.x, y: evalResult.button.y });
+      await dispatchClick(
+        tabId,
+        { x: evalResult.button.x, y: evalResult.button.y },
+        evalResult.grant.origin,
+      );
       consentAccepted = true;
       await sleep(Math.min(POST_ACTION_SETTLE_MS, remainingMs()));
       return { status: "clicked" };
@@ -2731,6 +2764,7 @@ export async function runAuthorizedLogin(
           // Clear any stale characters and insert the password strictly via CDP Input.insertText
           // (never in Runtime.evaluate JS source, never reading .value or .value.length).
           await dispatchKey(primaryTabId, "Backspace", "Backspace", 8);
+          await verifyInputTab(primaryTabId, resolvedMatchedOrigin);
           await withTimeout(
             deps.api.debugger.sendCommand({ tabId: primaryTabId }, "Input.insertText", {
               text: credential.password,
@@ -2763,7 +2797,7 @@ export async function runAuthorizedLogin(
             return await finishHandoff(primaryTabId, "login_rejected", preSubmitUrl);
           }
 
-          await dispatchClick(primaryTabId, postFillProbe.submitButton);
+          await dispatchClick(primaryTabId, postFillProbe.submitButton, resolvedMatchedOrigin);
           passwordSubmitted = true;
           passwordSubmittedAt = now();
           lastSubmittedUrlKey = formAttemptKey(preSubmitUrl);
