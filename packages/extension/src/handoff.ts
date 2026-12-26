@@ -11,6 +11,7 @@ import { withTimeout } from "./restore.ts";
 const PERSONAL_KEY = "personalTab";
 const PENDING_KEY = "pendingHandoffs";
 const STORAGE_TIMEOUT_MS = 5_000;
+const HANDOFF_UI_TIMEOUT_MS = 500;
 const MAX_MESSAGE_LENGTH = 500;
 const BADGE_COLOR = "#b3261e";
 const NOTIFICATION_PREFIX = "handoff:";
@@ -292,6 +293,14 @@ interface PendingHandoff {
   readonly message: string;
 }
 
+// Chrome can leave a script or notification pending indefinitely. Bound only the UI wait,
+// since cleanup holds the session queue and a timeout says nothing about owner completion.
+async function waitForHandoffUi(...operations: Promise<unknown>[]): Promise<void> {
+  await withTimeout(Promise.allSettled(operations), HANDOFF_UI_TIMEOUT_MS, "handoff UI").catch(
+    () => undefined,
+  );
+}
+
 function isPending(value: unknown): value is PendingHandoff {
   return (
     isObject(value) &&
@@ -336,19 +345,19 @@ export class HandoffRequests {
     this.pending.set(tabId, entry);
     await this.save();
     // The notification also covers pages where Chrome does not allow the card.
-    await Promise.allSettled([
+    await waitForHandoffUi(
       this.draw(entry),
       notifyOwner(this.api, `${NOTIFICATION_PREFIX}${tabId}`, entry.message, [
         this.api.i18n.getMessage("handoffDone"),
       ]),
-    ]);
+    );
   }
 
   /** The card disappears with its page; a pending step stays visible after a navigation. */
   async pageLoaded(tabId: number): Promise<void> {
     const entry = this.pending.get(tabId);
     if (entry !== undefined) {
-      await this.draw(entry).catch(() => undefined);
+      await waitForHandoffUi(this.draw(entry));
     }
   }
 
@@ -380,7 +389,7 @@ export class HandoffRequests {
       return;
     }
     await this.save();
-    await Promise.allSettled([
+    await waitForHandoffUi(
       this.api.notifications.clear(`${NOTIFICATION_PREFIX}${tabId}`),
       this.api.scripting.executeScript({
         target: { tabId },
@@ -388,7 +397,7 @@ export class HandoffRequests {
         func: removeHandoffCard,
         args: [],
       }),
-    ]);
+    );
   }
 
   private async finish(tabId: number): Promise<void> {
