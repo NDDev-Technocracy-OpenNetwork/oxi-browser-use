@@ -77,6 +77,44 @@ describe("personal tab", () => {
 });
 
 describe("handoff requests", () => {
+  test("a stalled card draw or redraw leaves the request pending for the owner", async () => {
+    const chrome = new FakeChrome();
+    const tab = chrome.openUserTab("https://example.com/");
+    const done: number[] = [];
+    const requests = new HandoffRequests(chrome.api, (_session, tabId) => done.push(tabId));
+    const execute = chrome.api.scripting.executeScript;
+    chrome.api.scripting.executeScript = () => new Promise<never>(() => undefined);
+
+    await requests.request("s1", tab, "Sign in");
+    expect(chrome.notifications.get(`handoff:${tab}`)?.message).toBe("Sign in");
+    await requests.load();
+    expect(requests.count).toBe(1);
+    await requests.pageLoaded(tab);
+    expect(done).toEqual([]);
+
+    chrome.api.scripting.executeScript = execute;
+    await requests.notificationDone(`handoff:${tab}`);
+    expect(done).toEqual([tab]);
+    expect(chrome.session.data.pendingHandoffs).toEqual([]);
+  }, 2_500);
+
+  test("stalled notifications still allow explicit card completion exactly once", async () => {
+    const chrome = new FakeChrome();
+    const tab = chrome.openUserTab("https://example.com/");
+    const done: number[] = [];
+    const requests = new HandoffRequests(chrome.api, (_session, tabId) => done.push(tabId));
+    chrome.api.notifications.create = () => new Promise<never>(() => undefined);
+    chrome.api.notifications.clear = () => new Promise<never>(() => undefined);
+
+    await requests.request("s1", tab, "Sign in");
+    const card = chrome.scripts.at(-1)?.args[0] as HandoffCard;
+    expect(done).toEqual([]);
+    await requests.cardDone(tab, card.handoffId);
+    await requests.cardDone(tab, card.handoffId);
+    expect(done).toEqual([tab]);
+    expect(chrome.session.data.pendingHandoffs).toEqual([]);
+  }, 2_500);
+
   test("shows a card and a notification, and accepts Done only for the right request", async () => {
     const chrome = new FakeChrome();
     const tab = chrome.openUserTab("https://example.com/");
