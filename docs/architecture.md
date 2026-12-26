@@ -32,3 +32,22 @@ Minimal MV3 Chromium Extension (`packages/extension`)
 - **`oxi-browser-use-client`:** Pure async SDK (`OxiBrowserUse` trait). Holds bounded concurrency semaphores and cancellation tokens; installs no global tracing subscriber.
 - **`oxi-browser-use`:** Binary & host library providing CLI, `daemon`, `native-bridge`, `router`, optional `mcp`, `install`, `doctor`, and atomic `previous`/`current` upgrade handoff.
 - **`oxi-browser-use-tools`:** Pure-Rust CRX3 signing (`aws-lc-rs` + `prost`), Omaha v2 `update.xml` generation (`quick-xml`), `ts-rs` drift verification, and release artifact assembly.
+
+## Executor logs and extraction
+
+In a snippet, `getLatestLogs()` returns an immediate array snapshot. Use
+`await getLatestLogs()` to wait up to 250 ms for pending HTTP error diagnostics and
+receive a refreshed snapshot. The exported `getLatestLogs(session, options)` stays synchronous.
+
+The collector retains status information even when it omits a body. It reads at most four
+error bodies concurrently and requires a known, uncompressed size of at most 64 KiB
+(16 KiB without a media type). It scrubs diagnostic text before retaining up to 2,048
+characters. A timed-out Playwright operation keeps its slot until it settles.
+
+`getPageMarkdown()` and `getCleanHTML()` skip child extraction when a selector scopes
+the request or the main output already fills `maxChars`. Otherwise they inspect at most
+32 child candidates and capture up to eight visible frames. Each child has a 500 ms
+deadline and limits of 4,096 traversal steps and 65,536 characters. The shared limits
+are two seconds, 16,384 steps and 262,144 characters. These limits apply to child work.
+They cannot cancel a browser call already in progress. Truncated output includes a
+marker when space permits.

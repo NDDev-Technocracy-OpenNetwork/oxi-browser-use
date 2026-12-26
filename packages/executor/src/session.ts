@@ -33,7 +33,9 @@ const DEFAULT_LOG_CAPACITY = 500;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const MAX_CAPTURED_ERROR_BODY_CHARS = 2_048;
 const MAX_ABSENT_CONTENT_TYPE_BYTES = 16_384;
-const MAX_RAW_ERROR_BODY_SCAN_CHARS = 65_536;
+const MAX_ERROR_BODY_BYTES = 65_536;
+const MAX_IN_FLIGHT_ERROR_BODIES = 4;
+const ERROR_BODY_TIMEOUT_MS = 250;
 
 /** RFC 6455 normal closure status code (`1000`): daemon preserves the session for reuse. */
 export const WS_CLOSE_NORMAL = 1000;
@@ -698,17 +700,18 @@ function isReadableErrorContentType(contentType: string | undefined): boolean {
   );
 }
 
+function isSmallBody(bytes: number, limit: number): boolean {
+  return Number.isSafeInteger(bytes) && bytes > 0 && bytes <= limit;
+}
+
 function formatScrubbedErrorBody(rawBody: string): string {
   const normalized = rawBody.trim();
   if (normalized.length === 0) {
     return "";
   }
-  const clippedRaw = normalized.length > MAX_RAW_ERROR_BODY_SCAN_CHARS;
-  const scrubbed = scrubSensitiveText(
-    clippedRaw ? normalized.slice(0, MAX_RAW_ERROR_BODY_SCAN_CHARS) : normalized,
-  );
+  const scrubbed = scrubSensitiveText(normalized);
   const suffix = "...[truncated]";
-  if (clippedRaw || scrubbed.length > MAX_CAPTURED_ERROR_BODY_CHARS) {
+  if (scrubbed.length > MAX_CAPTURED_ERROR_BODY_CHARS) {
     const keepLen = Math.max(0, MAX_CAPTURED_ERROR_BODY_CHARS - suffix.length);
     return `${scrubbed.slice(0, keepLen)}${suffix}`;
   }
@@ -722,7 +725,13 @@ export class PageLogCollector {
   private readonly capacity: number;
   private readonly entries: MutableCapturedPageLog[] = [];
   private readonly attachedPages = new WeakSet<Page>();
-  private readonly pendingBodyReads = new Set<Promise<void>>();
+  // A timeout ends the wait for diagnostics. Playwright calls cannot be cancelled,
+  // so each one holds its slot until it actually settles.
+  private inFlightBodies = 0;
+  private readonly pendingBodyReads = new Map<
+    MutableCapturedPageLog,
+    { done: Promise<void>; finish: () => void }
+  >();
 
   constructor(capacity = DEFAULT_LOG_CAPACITY) {
     this.capacity = Math.max(10, capacity);
@@ -776,7 +785,8 @@ export class PageLogCollector {
       if (status < 400) {
         return;
       }
-      const method = res.request().method();
+      const request = res.request();
+      const method = request.method();
       const requestUrl = scrubSensitiveText(res.url());
       const baseText = scrubSensitiveText(`${method} ${requestUrl} -> HTTP ${status}`);
       const entry: MutableCapturedPageLog = {
@@ -791,46 +801,77 @@ export class PageLogCollector {
       };
       this.pushMutable(entry);
 
-      const headers = typeof res.headers === "function" ? res.headers() : {};
-      const contentType = getHeaderCaseInsensitive(headers, "content-type");
-      const contentLengthRaw = getHeaderCaseInsensitive(headers, "content-length");
-      const contentLength =
-        contentLengthRaw !== undefined ? Number.parseInt(contentLengthRaw, 10) : Number.NaN;
-      const hasAbsentContentType = contentType === undefined || contentType.trim().length === 0;
-      const shouldReadBody =
-        isReadableErrorContentType(contentType) &&
-        (!hasAbsentContentType ||
-          Number.isNaN(contentLength) ||
-          contentLength <= MAX_ABSENT_CONTENT_TYPE_BYTES);
-
-      if (shouldReadBody && typeof res.text === "function") {
-        const readPromise = (async () => {
-          try {
-            const rawBody = await res.text();
-            if (rawBody.length === 0 || (hasAbsentContentType && rawBody.includes("\0"))) {
-              return;
-            }
-            const body = formatScrubbedErrorBody(rawBody);
-            if (body.length === 0) {
-              return;
-            }
-            entry.responseBody = body;
-            entry.text = `${baseText} | body: ${body}`;
-          } catch {
-            // Ignore unavailable error bodies (aborted requests, redirects, or closed pages).
-          }
-        })();
-        this.pendingBodyReads.add(readPromise);
-        void readPromise.finally(() => {
-          this.pendingBodyReads.delete(readPromise);
+      if (method !== "HEAD" && this.inFlightBodies < MAX_IN_FLIGHT_ERROR_BODIES) {
+        void this.captureErrorBody(res, request, entry).catch(() => {
+          // Missing metadata, aborted requests and closed pages retain the status log.
         });
       }
     });
   }
 
+  private trackBodyRead(entry: MutableCapturedPageLog): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const finish = () => {
+      clearTimeout(timer);
+      this.pendingBodyReads.delete(entry);
+      resolve();
+    };
+    const timer = setTimeout(finish, ERROR_BODY_TIMEOUT_MS);
+    timer.unref?.();
+    this.pendingBodyReads.set(entry, { done: promise, finish });
+    return finish;
+  }
+
+  private async captureErrorBody(
+    res: Response,
+    request: Request,
+    entry: MutableCapturedPageLog,
+  ): Promise<void> {
+    if (typeof res.headers !== "function" || typeof res.text !== "function") return;
+    const headers = res.headers();
+    const type = getHeaderCaseInsensitive(headers, "content-type")?.trim();
+    if (!isReadableErrorContentType(type)) return;
+
+    // Both Content-Length and Request.sizes() describe encoded bytes. Neither
+    // bounds the decoded text of a compressed response.
+    const encoding = getHeaderCaseInsensitive(headers, "content-encoding");
+    if (encoding !== undefined && encoding.trim().toLowerCase() !== "identity") return;
+    const transfer = getHeaderCaseInsensitive(headers, "transfer-encoding")?.trim().toLowerCase();
+    const length = getHeaderCaseInsensitive(headers, "content-length")?.trim();
+    if (transfer !== undefined && (length !== undefined || transfer !== "chunked")) return;
+    const limit = type ? MAX_ERROR_BODY_BYTES : MAX_ABSENT_CONTENT_TYPE_BYTES;
+    if (length === undefined) {
+      if (typeof res.finished !== "function" || typeof request.sizes !== "function") return;
+    } else if (!/^\d+$/.test(length) || !isSmallBody(Number(length), limit)) {
+      return;
+    }
+
+    const finish = this.trackBodyRead(entry);
+    this.inFlightBodies++;
+    try {
+      if (length === undefined) {
+        if ((await res.finished()) !== null || !this.pendingBodyReads.has(entry)) return;
+        const { responseBodySize } = await request.sizes();
+        if (!isSmallBody(responseBodySize, limit) || !this.pendingBodyReads.has(entry)) return;
+      }
+      const raw = await res.text();
+      if (!this.pendingBodyReads.has(entry) || raw.length > limit) return;
+      if ((!type && raw.includes("\0")) || Buffer.byteLength(raw) > limit) return;
+      const body = formatScrubbedErrorBody(raw);
+      if (body.length > 0) {
+        entry.responseBody = body;
+        entry.text += ` | body: ${body}`;
+      }
+    } finally {
+      this.inFlightBodies--;
+      finish();
+    }
+  }
+
   private pushMutable(entry: MutableCapturedPageLog): void {
     if (this.entries.length >= this.capacity) {
-      this.entries.shift();
+      const removed = this.entries.shift();
+      if (removed) this.pendingBodyReads.get(removed)?.finish();
     }
     this.entries.push(entry);
   }
@@ -839,23 +880,25 @@ export class PageLogCollector {
     this.pushMutable({ ...entry });
   }
 
-  async flushPendingBodies(timeoutMs = 250): Promise<void> {
+  /** A caller can stop waiting early without discarding diagnostics for other readers. */
+  async flushPendingBodies(timeoutMs = ERROR_BODY_TIMEOUT_MS): Promise<void> {
     if (this.pendingBodyReads.size === 0) {
       return;
     }
-    const snapshot = Array.from(this.pendingBodyReads);
-    const allSettled = Promise.allSettled(snapshot).then(() => undefined);
-    if (timeoutMs <= 0) {
-      await allSettled;
+    const snapshot = Promise.all(Array.from(this.pendingBodyReads.values(), (read) => read.done));
+    if (timeoutMs <= 0 || timeoutMs >= ERROR_BODY_TIMEOUT_MS) {
+      await snapshot;
       return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
-    });
     try {
-      await Promise.race([allSettled, timeoutPromise]);
+      await Promise.race([
+        snapshot,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -868,6 +911,7 @@ export class PageLogCollector {
   }
 
   clear(): void {
+    for (const read of this.pendingBodyReads.values()) read.finish();
     this.entries.length = 0;
   }
 }
