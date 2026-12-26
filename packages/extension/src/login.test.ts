@@ -2850,11 +2850,12 @@ describe("host-side credential resolver UI fill and same-URL SPA settle guards",
     }
   });
 
-  for (const [scenario, reason, elapsedMs] of [
-    ["explicit rejection", "login_rejected", 450],
-    ["opaque iframe", "login_rejected", 1_550],
-    ["unresolved password form", "login_timeout", 3_013],
-    ["late loading shell", "login_timeout", 3_013],
+  for (const [scenario, reason, elapsedMs, budgetMs] of [
+    ["explicit rejection", "login_rejected", 450, 3_013],
+    ["opaque iframe", "login_rejected", 1_550, 3_013],
+    ["unresolved password form", "login_timeout", 3_013, 3_013],
+    ["late loading shell", "login_timeout", 3_013, 3_013],
+    ["remaining host budget", "login_timeout", 503, 503],
   ] as const) {
     test(`same-URL SPA after native submit handles ${scenario} without resubmission`, async () => {
       const chrome = new FakeChrome();
@@ -2885,7 +2886,7 @@ describe("host-side credential resolver UI fill and same-URL SPA settle guards",
 
       const { deps } = setupRunner(chrome);
       const { report } = await runAuthorizedLogin(
-        baseRequest({ authenticatedUrlPrefix: "/", timeoutMs: 3_013 }),
+        baseRequest({ authenticatedUrlPrefix: "/", timeoutMs: budgetMs }),
         tabId,
         true,
         {
