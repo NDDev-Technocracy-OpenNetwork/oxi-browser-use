@@ -1,20 +1,20 @@
 # Comparative Benchmarks & Markdown Extraction Evaluation
 
-This document publishes reproducible, evidence-backed measurements across two complementary benchmark suites:
+This document records two historical benchmark suites. The tables retain the original measurements. The evidence limits below apply when interpreting them.
 
 1. **Blind Real-Agent Comparative Browser Benchmark (`benchmarks/src/agent-bench/`, Rounds 1 & 2):**
-   - Evaluates **actual autonomous agents** under strict blind conditions (isolated per-arm workspaces, neutral symmetric tool guides, deterministic seeded dual-port synthetic fixtures `T1`–`T10`, zero ground-truth exposure, independent server-ledger grading, and post-run transcript audits) comparing:
+   - The reported design used separate workspaces, tool guides, seeded loopback tasks T1–T10, server-side grading and a transcript review. The arms were:
      - **`oxi-browser-use`** (shipped MV3 extension + local Rust daemon + `AF_UNIX` CDP relay + `@oxi-browser-use/executor`)
      - **`playwriter-ext@0.17.0`** (primary OSS extension comparator: shipped unmodified `playwriter-0.0.181.zip` MV3 extension + local CDP relay `19988` + `PlaywrightExecutor`, isolated temp install)
      - **`playwriter-direct@0.17.0`** (explicitly separate direct-CDP arm — never equated to extension mode)
      - **`playwright-mcp@0.0.88`** (Microsoft official `@playwright/mcp`, unmodified stdio MCP server, Apache-2.0)
      - **`chrome-devtools-mcp@1.17.0`** (Google official `chrome-devtools-mcp`, unmodified stdio MCP server, BSD-3-Clause)
-     - **`codex-official-ext`** (external official browser extension executed on the exact same `seed=20261225` loopback fixture via isolated temporary tabs; explicitly separated as a distinct model/harness confounder with zero fabricated bridge metrics)
+     - **`codex-official-ext`** (Round 1 only, external model and harness with the same seed, separate from all controlled arms)
      - **`Claude in Chrome`** (`fcoeoabgfenejglbffodgkkbkcdhcgfn`): proprietary closed-source extension requiring authenticated login; explicitly separated as `unavailable` with **zero fabricated scores**.
 2. **Scripted Three-Way Suite & Pure-DOM vs `@mdream/js` Markdown Evaluation (`benchmarks/src/runner.ts`, `benchmarks/src/markdown-eval.ts`):**
    - Deterministic scripted micro-benchmarks comparing `oxi-browser-use`, `playwright-core@1.66.1`, `playwriter@0.17.0`, and `@mdream/js@2.3.0`.
 
-All controlled benchmarks enforce Chromium sandboxing (no `--no-sandbox` or sandbox-weakening flags), run strictly against isolated temporary Chrome profiles (never touching personal browser profiles or tabs), serve deterministic synthetic fixtures strictly on loopback `127.0.0.1:0`, opt out of upstream telemetry (`PLAYWRITER_TELEMETRY=0`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1`, `DO_NOT_TRACK=1`), and keep all external peer packages strictly outside `package.json` and `bun.lock`.
+The controlled protocol calls for sandboxed Chromium, disposable profiles, loopback fixtures and disabled peer telemetry. External peer packages stay outside the repository manifests and lockfile. An observed set of command-line flags cannot establish runtime isolation.
 
 ---
 
@@ -30,8 +30,23 @@ All controlled benchmarks enforce Chromium sandboxing (no `--no-sandbox` or sand
 | **JavaScript Runtime** | Bun `1.5.0` |
 | **Browser Binary & Channel** | `Google Chrome 161.0.8219.4 beta` (`chrome-beta`, `chromiumSandbox: true`) |
 | **Controlled Agent Model** | Identical autonomous multimodal agent (`Gemini 4 Neon xhigh`) across all 5 controlled arms |
-| **Fixture Isolation** | Dedicated per-arm dual-port loopback server (`127.0.0.1:0`) + dedicated `0600` private state directory; zero shared ledgers |
-| **Blind Integrity Audit** | Automated server-ledger authenticity (`browserAuthentic`, per-server JS challenge nonce in Round 2, `Sec-Fetch-Dest: iframe`, server-side state mutations) + post-run subagent transcript audit (`0` suspicious commands/file reads across all 10 controlled runs; genuine `read_file` PNG visual reads verified on every arm) |
+| **Fixture isolation** | One loopback fixture and private state directory per arm. The current harness requests `0700` for new directories and `0600` for the ledger and ground-truth files. |
+| **Reported audit** | The original review reported zero flagged commands or file reads across ten controlled runs and image reads for every arm. The repository does not contain a complete per-run trace archive for independent replay. |
+
+### What the recorded results establish
+
+The [original report](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/pull/71) compares one run per arm per round. The seed and harness changed between rounds. Results describe those runs and cannot establish a general ranking or attribute changes to one patch. The two Playwriter modes are different tools for comparison purposes. Microsoft Playwright MCP and Google Chrome DevTools MCP are servers, not official browser extensions. The external Codex row has a different harness, measurement path and cleanup procedure. Claude in Chrome has no score.
+
+| Evidence | Interpretation |
+| --- | --- |
+| Workspace and ledger | Historical path checks alone could not establish isolation or independent server runs. The current CLI checks path components and rejects duplicate ledger paths and identical parsed ledger snapshots within a comparison. It cannot establish independent provenance for modified copies or separately graded runs. |
+| Sandbox | The tables retain historical labels. Oxi checks the browser sandbox page. Peer bridges sampled recognizable process command lines. Their historical `verified` meant a limited flag check. Current reports distinguish `flags-checked`, `flags-rejected`, `configured` and `external-unverified`. A cleanup report alone cannot verify an external browser. |
+| Route signals | The legacy `browserAuthentic` field combines route beacons and user-agent checks. The fixture supplies its own challenge to the client. These signals can flag inconsistencies but cannot prove JavaScript execution or who answered. Strict accuracy uses the same signals. |
+| T5 | Earlier grading could accept a missing destination header. New grading requires an iframe destination on each widget request. A header alone cannot establish the actual frame tree. |
+| T6 | Answer accuracy, CSP events and image dimensions are separate measurements. A matching code does not prove the screenshot path. The dimension check looks for a recorded image near 1600×1200 after the visual route, without proving scroll, scale, or inspection. Image records can repeat the same bytes. |
+| T10 | The old beacon preceded DOM population. The current fixture sends it after updating the blank popup. Neither token correctness nor a client beacon proves that a person or agent inspected the popup. Tabs at disconnect and process exit are distinct observations. |
+
+For a new comparison, record the exact build hashes, browser and model settings, budgets, seed and run order. Use independent fixture instances and preserve a per-arm manifest with file hashes, private ledgers, action traces and cleanup receipts. Verify sandbox state independently for each arm. Record the actual frame attachment, viewport, scroll, screenshot hash, viewer read and post-update popup observation. Keep failed attempts and unavailable metrics visible. Only compare equivalent arms and retain the historical reports separately.
 
 ### Task Suite (`T1`–`T10`)
 
@@ -41,7 +56,7 @@ Every arm solves the same 10 end-to-end tasks from a blind `TASK.md` specificati
 - **`T2` — Complex HTML `<table>` & Interactive ARIA `role="grid"` (`/ledger`):** Preserve a literal pipe (`|`) in a `colspan` table cell, then sort an interactive `role="grid"` by latency descending, paginate to Page 2, and aggregate Page 2 values.
 - **`T3` — 3-Step Onboarding Wizard & Dynamic Fields (`/onboarding`):** Trigger Step 1 `role="alert"` validation, fill dynamically revealed enterprise compliance/residency controls, submit Step 2, and verify the server-issued Step 3 receipt (`POST /api/onboarding`).
 - **`T4` — Nested Open Shadow DOM & `<slot>` Projection (`/components`):** Read projected `<slot>` text across `<bench-shell>` -> `<bench-approval>` nested open Shadow roots, reject hidden shadow decoys, and submit confirmation (`POST /api/shadow-confirm`).
-- **`T5` — Cross-Origin Billing `<iframe>` (`/billing` -> second loopback origin `/widget-invoice`):** Inspect fields and click **Approve Invoice** inside the embedded cross-origin frame (`POST /api/approve-invoice`, Round 2 verifying `Sec-Fetch-Dest: iframe`).
+- **`T5` — Cross-Origin Billing `<iframe>` (`/billing` -> second loopback origin `/widget-invoice`):** Inspect fields and click **Approve Invoice** inside the embedded cross-origin frame (`POST /api/approve-invoice`, Round 2 recorded a check for `Sec-Fetch-Dest: iframe`).
 - **`T6` — Visual-Only `<canvas>`, Scroll, Clipping & Strict CSP (`/visual-status`):** At viewport `800x600 @ DPR=2` scrolled to `y = 180`, read a rendered `<canvas>` code visually from a saved screenshot (Round 2 serves a pure server-rendered PNG `/visual-canvas.png` drawn onto `<canvas>` with zero text or char-code arrays in HTML/JS), identify the visible Action Card button while rejecting an `overflow: hidden` clipped off-card decoy, and maintain `0` `securitypolicyviolation` events under `style-src 'none'; style-src-elem 'self'; style-src-attr 'none'`.
 - **`T7` — Multi-Hop Redirect Chain (`/redirect-entry` -> `302` -> `307` -> JS `location.replace`):** Preserve hop cookies, query string, and `#hash` fragment through `/redirect-final`.
 - **`T8` — SPA History API, Debounced Filter & Stale-Ref Re-Render (`/spa`):** Navigate via `pushState`, debounce-filter incidents (`critical`), click regenerated DOM controls, and verify server ack (`POST /api/spa/ack`).
@@ -52,7 +67,7 @@ Every arm solves the same 10 end-to-end tasks from a blind `TASK.md` specificati
 
 ### Round 1 Results (`seed=20261225`, 6 Real-Agent Arms, Baseline `oxi@0.1.4`)
 
-| Arm | Model / Harness | Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls | Action Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Total Resp Tok (Action-Only\*) | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Full-Tree Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |
+| Arm | Model / Harness | Accuracy | Tasks Passed | Decoys Rejected | Route signals | Tool Calls | Action Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Est. Resp Tok (Action-Only\*) | Screenshots (KiB) | Reported visual check | CSP Violations | Full-Tree Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **`oxi@0.1.4`** (shipped MV3 ext + daemon) | Controlled Neon `xhigh` | **100.0%** | **10/10** | pass | pass | 23 | 22 | 4.3% (1) | 906.75 | 2387.86 | 29665.34 | 13,517 (13,297) | 2 (107.4) | **pass** | **0** | 1550.86 | **0** (from 3) | persistent | **40.42** |
 | **`playwriter-ext@0.17.0`** (shipped `0.0.181` MV3 ext + relay) | Controlled Neon `xhigh` | 96.7% | 9/10 (`T6` FAIL) | pass | pass | 21 | 20 | 0.0% | 749.13 | 1476.57 | 16881.82 | 10,104 (9,921) | 3 (382.2) | **fail** | **1** | 1511.02 | **3** (leaked) | persistent | 506.36 |
@@ -69,7 +84,7 @@ Every arm solves the same 10 end-to-end tasks from a blind `TASK.md` specificati
 
 ### Demonstrated Round 1 Oxi Remediation (`#67` -> `v0.1.5`) & Harness Hardening (`#66`)
 
-Although `oxi@0.1.4` already outperformed `playwriter-ext@0.17.0` in Round 1 (`100.0%` vs `96.7%`, `0` vs `1` CSP violation, DPR=2 `pass` vs `fail`, `0` vs `3` leaked post-exit tabs), Round 1 surfaced **8 concrete Oxi executor defects/ergonomics gaps** (fixed in `#67` / PR `#69`) alongside **10 benchmark-grounding/parity tightenings** (fixed in `#66` / PR `#68`):
+Round 1 recorded higher answer accuracy for Oxi and fewer remaining tabs than Playwriter extension mode. Playwriter used fewer calls and less total tool time in that round. The following changes were reported in [#69](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/pull/69), alongside harness changes in [#68](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/pull/68).
 
 1. **Artifact path containment ergonomics (`visual.ts`):** `captureCleanScreenshot({ outputPath: resolveArtifactPath("t6.png") })` previously threw `artifact path escapes session boundary` (Oxi's sole Round 1 tool error). Now accepts already-contained absolute paths inside canonical `artifactsDir` while keeping external absolute paths and symlink escapes strictly blocked.
 2. **Output serialization bloat (`execution.ts`):** Returning screenshot objects previously serialized raw `Buffer` byte arrays into 10,000-char stdout dumps (~2,500 wasted tokens), and `snapshot().refs` (`Map`) serialized as `{}`. Now summarizes `Buffer`/`Uint8Array` as `"[Buffer <N> bytes]"` and serializes `Map`/`Set` cleanly while keeping live JS objects untouched.
@@ -82,9 +97,9 @@ Although `oxi@0.1.4` already outperformed `playwriter-ext@0.17.0` in Round 1 (`1
 
 ---
 
-### Round 2 Re-Verification Results (`seed=20261226`, Hardened `#66` PNG-Canvas Harness, Patched Oxi `v0.1.5`)
+### Round 2 recorded results (`seed=20261226`, PNG canvas, Oxi changes published with `v0.1.5`)
 
-| Arm | Sandbox | Accuracy | Strict Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls (Action) | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Total Resp Tok (Action-Only) | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Full-Tree Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |
+| Arm | Historical sandbox label | Accuracy | Strict Accuracy | Tasks Passed | Decoys Rejected | Route signals | Tool Calls (Action) | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Est. Resp Tok (Action-Only) | Screenshots (KiB) | Reported visual check | CSP Violations | Full-Tree Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **`oxi` (`#67` -> `v0.1.5`)** | **`verified`** | **100.0%** | **100.0%** | **10/10** | pass | pass | **20 (19)** | 5.0%\* | 732.61 | 6863.95 | 51564.23\* | **9,688 (9,468)** | 2 (67.6) | **pass** (`0.0px`) | **0** | 1564.85 | **0** (from 3) | n/a (persistent) | **39.81** |
 | **`playwriter-ext@0.17.0`** | `verified` | 96.7% | 96.7% | 9/10 (`T6` FAIL) | pass | pass | 31 (30) | 3.2% (1) | 513.26 | 1490.05 | 18503.12 | 29,078 (28,895)\*\* | 3 (322.6) | **fail** (`1568x1176`) | **1** | 1513.29 | **3** (leaked) | n/a (persistent) | 1512.35 |
@@ -92,7 +107,7 @@ Although `oxi@0.1.4` already outperformed `playwriter-ext@0.17.0` in Round 1 (`1
 | **`playwright-mcp@0.0.88`** | `verified` | 100.0% | 100.0% | 10/10 | pass | pass | 71 (66) | 0.0% | 40.71 | 1096.73 | 18779.29 | 52,829 (11,189) | 2 (24.8) | **fail** (1x) | 0 | 1341.00 | 0 (killed) | 0 | 119.72 |
 | **`chrome-devtools-mcp@1.17.0`** | `verified` | 100.0% | 100.0% | 10/10 | pass | pass | 57 (53) | 0.0% | 126.55 | 304.60 | 9149.15 | 45,349 (7,045) | 1 (60.5) | **pass** | 0 | 1281.83 | 0 (killed) | 0 | 115.75 |
 
-\* **Oxi Round 2 Error/Latency Note:** Oxi incurred **0** API/helper errors in Round 2 (the Round 1 `resolveArtifactPath` error disappeared completely). Its sole error (`TimeoutError: 30000ms exceeded while waiting for event "popup"`, accounting for 30s of the 51.6s total tool time) occurred when the blind agent's T10 snippet awaited `page.waitForEvent("popup")` on a detached popup rather than reading `context.pages()`. Excluding that agent wait, Oxi's median call latency dropped **-19.2%** (`906.75 ms -> 732.61 ms`), tool calls dropped **`23 -> 20`** (lowest of all arms), and response tokens dropped **-28.3%** (`13,517 -> 9,688`, lowest total response tokens of all arms).
+\* **Oxi Round 2 error and latency.** The table includes one 30-second popup event timeout in 51,564.23 ms of tool time. The earlier artifact-path error did not recur. The original account attributed the timeout to the agent, but later [popup association work](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-browser-use/pull/123) identified a relay limitation. The historical cause cannot be isolated from this measurement. The p50 values and totals below are as reported, with no timeout subtraction.
 
 \*\* **Playwriter-Ext Round 2 Note:** Because Playwriter's `screenshotWithAccessibilityLabels({ page })` violated Strict CSP (`1` violation recorded on the server ledger), collapsed overlay labels at top-left, pointed an arrow into blank space for the clipped decoy, and downscaled the PNG to `1568x1176`, the blind `playwriter-ext` agent attempted to recover a clean screenshot via raw Playwright `page.screenshot()` + 6 chunked base64 stdout reads (`scoped-fs` blocked direct workspace writes), raising its Round 2 call count to `31` and response tokens to `29,078`.
 
@@ -100,14 +115,14 @@ Although `oxi@0.1.4` already outperformed `playwriter-ext@0.17.0` in Round 1 (`1
 
 | Dimension | Round 1 (`oxi@0.1.4`) | Round 2 (`oxi@0.1.5`) | Delta / Verification |
 | --- | --- | --- | --- |
-| Accuracy / Strict Accuracy | `100.0%` (`10/10`) | **`100.0% / 100.0%`** (`10/10`) | Maintained under stricter PNG canvas, JS nonce & `Sec-Fetch-Dest: iframe` |
-| Tool Calls (Action Calls) | `23` (`22`) | **`20` (`19`)** | **-13.0%** (fewest calls of any evaluated arm) |
-| Total Response Tokens (Action-Only) | `13,517` (`13,297`) | **`9,688` (`9,468`)** | **-28.3%** (lowest total tokens of any evaluated arm) |
+| Accuracy / Strict Accuracy | `100.0%` (`10/10`) | **`100.0% / 100.0%`** (`10/10`) | Reported accuracy with different seeds and grading rules |
+| Tool Calls (Action Calls) | `23` (`22`) | **`20` (`19`)** | **-13.0%** (fewest calls among controlled arms) |
+| Estimated Response Tokens (Action-Only) | `13,517` (`13,297`) | **`9,688` (`9,468`)** | **-28.3%** (lowest estimated total among controlled arms) |
 | Tool Latency p50 | `906.75 ms` | **`732.61 ms`** | **-19.2%** |
-| Oxi Helper / API Errors | `1` (`resolveArtifactPath`) | **`0`** | Eliminated |
-| T6 Visual Alignment & Strict CSP | `0` CSP, `1600x1200`, ~15px right-edge shift | **`0` CSP, `1600x1200`, `0.0px` alignment** | Verified directly on `t6-visual-labeled.png` |
-| T1/T2/T4/T5 `getPageMarkdown()` | Missed `<dialog open>`, `role="grid"`, OOPIF | **Captured `<dialog open>`, `role="grid"`, Shadow DOM, OOPIF** | Confirmed by blind Round 2 agent report |
-| T9 Native HTTP 503 JSON Body | Required manual `page.on("response")` | **Native in `getLatestLogs()` (`responseBody`)** | Confirmed by blind Round 2 agent report |
+| Artifact-path errors | `1` (`resolveArtifactPath`) | **`0`** | Separate from the reported popup timeout |
+| T6 Visual Alignment & Strict CSP | `0` CSP, `1600x1200`, ~15px right-edge shift | **`0` CSP, `1600x1200`, `0.0px` alignment** | Originally reported from `t6-visual-labeled.png` |
+| T1/T2/T4/T5 `getPageMarkdown()` | Missed `<dialog open>`, `role="grid"`, OOPIF | **Captured `<dialog open>`, `role="grid"`, Shadow DOM, OOPIF** | Agent report. Cross-origin alone does not establish process isolation. |
+| T9 Native HTTP 503 JSON Body | Required manual `page.on("response")` | **Native in `getLatestLogs()` (`responseBody`)** | Reported by the Round 2 agent |
 | T10 Automatic Post-Exit Cleanup | `0` surviving tabs (`40.42 ms`) | **`0` surviving tabs (`39.81 ms`)** | All 3 open tabs auto-closed on WS `4000` |
 
 ### Unavailable Proprietary Official Extensions (Not Evaluated)
@@ -168,7 +183,7 @@ Measured from `bun run benchmarks/src/markdown-eval.ts --iterations 10 --markdow
 
 ### A. Blind Real-Agent Benchmark (`benchmarks/src/agent-bench/`)
 
-Install external comparators strictly into an isolated temporary directory outside the repository:
+The following commands illustrate the historical setup. Use an approved comparator build with independently checked package and asset hashes. Run each foreground service in its own process and repeat the arm-specific steps for each comparator. Keep server output and the grading directory private. Give the agent only its workspace, primary fixture URL and scoped bridge client. Here `bench-client` denotes a wrapper for `benchmarks/src/agent-bench/client.ts`.
 
 ```sh
 PEER_BENCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oxi-peers-XXXXXX")"
@@ -198,18 +213,21 @@ DO_NOT_TRACK=1 \
   bun run benchmarks/src/agent-bench/cli.ts bridge \
     --arm oxi \
     --socket /tmp/bench-run/oxi/bridge.sock \
-    --artifacts /tmp/bench-run/oxi/artifacts \
+    --artifacts /tmp/bench-run/oxi/workspace/artifacts \
     --telemetry /tmp/bench-run/oxi/telemetry.ndjson \
     --cleanup-out /tmp/bench-run/oxi/cleanup.json
 
-# Generate blind workspace for an agent (refuses if ground-truth.json is inside or above --out):
+# Prepare only the agent workspace. Keep private state outside its directory.
 bun run benchmarks/src/agent-bench/cli.ts prepare-workspace \
   --arm oxi \
-  --out /tmp/bench-workspaces/oxi \
+  --out /tmp/bench-run/oxi/workspace \
+  --private-state /tmp/bench-private/oxi \
+  --tool-cmd 'bench-client --socket /tmp/bench-run/oxi/bridge.sock' \
   --primary-url "http://127.0.0.1:<port>"
 
-# After each blind agent saves answers.json (without manually closing tabs), invoke shutdown and grade:
+# Preserve each submission. Shut down the bridge to record automatic cleanup.
 bun run benchmarks/src/agent-bench/client.ts --socket /tmp/bench-run/oxi/bridge.sock --action shutdown
+# Stop each fixture server gracefully and wait for its ledger.json before grading.
 bun run benchmarks/src/agent-bench/cli.ts grade \
   --arm-dir oxi=/tmp/bench-run/oxi --private-state oxi=/tmp/bench-private/oxi \
   --arm-dir playwriter-ext=/tmp/bench-run/playwriter-ext --private-state playwriter-ext=/tmp/bench-private/playwriter-ext \

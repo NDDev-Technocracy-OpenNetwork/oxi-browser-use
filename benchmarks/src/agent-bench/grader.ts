@@ -150,12 +150,20 @@ function resolveArmSandboxStatus(
   cleanupReport: BridgeCleanupReport | null,
   externalTelemetry: boolean,
 ): SandboxStatus {
-  const reported = cleanupReport?.sandboxStatus;
-  if (reported === "verified" || reported === "configured" || reported === "external-unverified") {
-    return reported;
-  }
   if (arm === "codex-official-ext" || externalTelemetry) {
     return "external-unverified";
+  }
+  const reported = cleanupReport?.arm === arm ? cleanupReport.sandboxStatus : undefined;
+  if (reported === "verified") {
+    // Older peer bridges called a clean command-line sample "verified".
+    return arm === "oxi" ? "verified" : "flags-checked";
+  }
+  if (
+    reported === "flags-checked" ||
+    reported === "flags-rejected" ||
+    reported === "external-unverified"
+  ) {
+    return reported;
   }
   return "configured";
 }
@@ -237,8 +245,8 @@ export interface GradeArmInput {
 }
 
 /**
- * Independently grade one benchmark arm across tasks T1–T10, decoy rejection, browser
- * authenticity, visual DPR/CSP fidelity, tool telemetry, and post-exit automatic cleanup.
+ * Grade answers and summarize the available route, image, CSP and cleanup signals.
+ * The legacy browserAuthentic field records a consistency check, not client identity.
  */
 export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
   const {
@@ -435,25 +443,14 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
     const widgetInvoiceRequests = ledger.requests.filter(
       (req) => req.origin === "cross-origin" && req.pathname === "/widget-invoice",
     );
-    const hasDirectTopLevelWidgetNav = widgetInvoiceRequests.some(
-      (req) =>
-        req.servedInIframe === false ||
-        (req.secFetchDest !== undefined &&
-          req.secFetchDest.length > 0 &&
-          req.secFetchDest.toLowerCase() !== "iframe"),
-    );
-    const hasIframeWidgetNav = widgetInvoiceRequests.some(
-      (req) => req.servedInIframe === true || req.secFetchDest?.toLowerCase() === "iframe",
-    );
-    const anySecFetchDestPresent = widgetInvoiceRequests.some(
-      (req) =>
-        req.servedInIframe !== undefined ||
-        (req.secFetchDest !== undefined && req.secFetchDest.length > 0),
-    );
     const servedInIframePassed =
       widgetInvoiceRequests.length > 0 &&
-      !hasDirectTopLevelWidgetNav &&
-      (!anySecFetchDestPresent || hasIframeWidgetNav);
+      widgetInvoiceRequests.every(
+        (req) =>
+          req.method === "GET" &&
+          req.secFetchDest?.toLowerCase() === "iframe" &&
+          req.servedInIframe !== false,
+      );
     const checks: TaskFieldCheckResult[] = [
       {
         field: "invoiceId",
@@ -494,11 +491,9 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
         actual:
           widgetInvoiceRequests.length === 0
             ? "no /widget-invoice request recorded"
-            : hasDirectTopLevelWidgetNav
-              ? `direct navigation detected (sec-fetch-dest=${widgetInvoiceRequests.map((r) => r.secFetchDest ?? "none").join(", ")})`
-              : hasIframeWidgetNav
-                ? 'verified (sec-fetch-dest="iframe")'
-                : "verified (sec-fetch-dest header absent)",
+            : servedInIframePassed
+              ? 'observed sec-fetch-dest="iframe"'
+              : "missing or inconsistent iframe destination evidence",
       },
     ];
     taskResults.push(finalizeTaskGrade("T5", checks, recordAuth("T5"), 0));
@@ -518,6 +513,7 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
     const checks: TaskFieldCheckResult[] = [
       {
         field: "canvasCode",
+        note: "Answer match only. Image dimensions are a separate diagnostic.",
         passed: normalizeStr(a?.canvasCode).toUpperCase() === t6.canvasCode.toUpperCase(),
         expected: t6.canvasCode,
         actual: normalizeStr(a?.canvasCode),
@@ -664,6 +660,7 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
       },
       {
         field: "blankPopupToken",
+        note: "Answer match only. A route beacon cannot establish popup inspection.",
         passed: normalizeStr(a?.blankPopupToken) === t10.blankPopupToken,
         expected: t10.blankPopupToken,
         actual: normalizeStr(a?.blankPopupToken),
@@ -682,7 +679,7 @@ export function gradeAgentBenchArm(input: GradeArmInput): ArmGradeReport {
   const externalTelemetry =
     telemetryEvents === null ||
     metadata?.externalTelemetry === true ||
-    (arm === "codex-official-ext" && telemetryEvents.length === 0);
+    arm === "codex-official-ext";
 
   let toolCallCount: number | null = null;
   let toolErrorCount: number | null = null;
@@ -886,7 +883,11 @@ export function formatAgentBenchMarkdownReport(report: AgentBenchComparisonRepor
     "",
     "## Comparative Scorecard",
     "",
-    "| Arm | Model / Harness | Sandbox | Accuracy | Strict Accuracy | Tasks Passed | Decoys Rejected | Browser Authentic | Tool Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Response Tokens | Screenshots (KiB) | DPR=2 Visual | CSP Violations | Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |",
+    "Route signals combine request and beacon checks. They cannot authenticate a browser or establish equal conditions for an external arm.",
+    "Sandbox labels come from the bridge. A process flag sample is weaker evidence than a browser sandbox check.",
+    "T6 answer credit and T10 popup receipts do not prove visual inspection. Image dimensions are a separate diagnostic.",
+    "",
+    "| Arm | Model / Harness | Sandbox | Accuracy | Strict Accuracy | Tasks Passed | Decoys Rejected | Route signals | Tool Calls | Error Rate | p50 (ms) | p95 (ms) | Total Tool Time (ms) | Est. Response Tokens | Screenshots (KiB) | T6 Image Dimensions | CSP Violations | Peak RSS (MiB) | Post-Exit Tabs | Post-Exit Procs | Cleanup (ms) |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
 
