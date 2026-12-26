@@ -2163,8 +2163,9 @@ export async function runAuthorizedLogin(
       let latestUrl = initialUrl;
       let latestProbe = initialProbe;
       while (now() < settleEnd) {
-        await sleep(Math.min(pollStepMs, Math.max(10, settleEnd - now())));
+        await sleep(Math.min(pollStepMs, Math.max(0, settleEnd - now())));
         checkAbort();
+        if (now() >= deadline) break;
         const liveTab = await getTab(tabId);
         latestUrl = currentTabUrl(liveTab);
         assertNotProtected(latestUrl);
@@ -2193,7 +2194,8 @@ export async function runAuthorizedLogin(
       return {
         url: latestUrl,
         probe: latestProbe,
-        settled: isVerifiedSafeAuthenticated(latestUrl, latestProbe),
+        // A loading shell that first appeared near the deadline hasn't proved a safe release.
+        settled: now() < deadline && isVerifiedSafeAuthenticated(latestUrl, latestProbe),
         wrongOrigin: false,
       };
     };
@@ -2498,11 +2500,14 @@ export async function runAuthorizedLogin(
         (probe.anyPasswordInputCount > 0 || probe.opaqueIframeCount > 0) &&
         passwordSubmitted
       ) {
-        const sameUrlPendingAsync =
-          !probe.loginRejected &&
-          (isSameLoginPageUrl(url, loginUrl) || formAttemptKey(url) === lastSubmittedUrlKey) &&
+        const onSubmittedPage = formAttemptKey(url) === lastSubmittedUrlKey;
+        const stillSettling =
+          (onSubmittedPage || isSameLoginPageUrl(url, loginUrl)) &&
           now() - passwordSubmittedAt < spaSettleMs;
-        if (!sameUrlPendingAsync) {
+        // A form can stay mounted until an async response replaces it with an MFA challenge.
+        // Only the submitted page without opaque frames may keep waiting past settlement.
+        const pendingPassword = onSubmittedPage && probe.opaqueIframeCount === 0;
+        if (probe.loginRejected || (!stillSettling && !pendingPassword)) {
           return await finishHandoff(primaryTabId, "login_rejected", url);
         }
         await sleep(Math.min(pollStepMs, remainingMs()));

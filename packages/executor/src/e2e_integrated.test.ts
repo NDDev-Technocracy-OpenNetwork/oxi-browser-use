@@ -3717,7 +3717,7 @@ document.addEventListener("keydown", (ev) => {
     const onePagePosts: { username: string; password: string }[] = [];
     const twoStepUsers: string[] = [];
     const twoStepPasswords: string[] = [];
-    const spaPosts: { username: string; password: string }[] = [];
+    const spaPosts: { username: string; password: string; delayed: boolean }[] = [];
     let mfaHits = 0;
     let ambigHits = 0;
     let deniedHits = 0;
@@ -3941,8 +3941,14 @@ document.addEventListener("keydown", (ev) => {
                  form.addEventListener("submit", async (ev) => {
                    ev.preventDefault();
                    const payload = JSON.stringify({ username: email.value, password: pw.value });
-                   root.textContent = "Submitting...";
-                   const res = await fetch("/api/auth/login", {
+                   if (location.search === "?delayed") {
+                     email.readOnly = true;
+                     pw.readOnly = true;
+                     btn.disabled = true;
+                   } else {
+                     root.textContent = "Submitting...";
+                   }
+                   const res = await fetch("/api/auth/login" + location.search, {
                      method: "POST",
                      headers: { "content-type": "application/json" },
                      body: payload,
@@ -3976,11 +3982,13 @@ document.addEventListener("keydown", (ev) => {
         }
         if (url.pathname === "/api/auth/login" && req.method === "POST") {
           const body = (await req.json()) as { username?: string; password?: string };
+          const delayed = url.search === "?delayed";
           spaPosts.push({
             username: String(body.username ?? ""),
             password: String(body.password ?? ""),
+            delayed,
           });
-          await Bun.sleep(250);
+          await Bun.sleep(delayed ? 2_000 : 250);
           return Response.json({ mfa_required: true }, { status: 202 });
         }
         return new Response("not found", { status: 404 });
@@ -4355,13 +4363,15 @@ process.stdout.write(JSON.stringify(out) + "\\n");
 
       // 8a. Synthetic same-URL SPA ('/' matches both login_url and authenticated_url_prefix):
       //     250ms loading shell -> async 401 mounts email+password -> resolver fills & submits ->
-      //     async 202 mounts autocomplete="one-time-code" -> fails closed user_presence_or_mfa_required
+      //     250ms spinner or 2s read-only form -> async 202 mounts autocomplete="one-time-code" -> MFA handoff
       //     with blind barrier armed (NEVER premature already_authenticated, NEVER false authenticated)!
-      {
+      for (const delayed of [false, true]) {
         spaAuthedMode = false;
-        const session = await stack.open(chrome, "res-spa-otp");
-        const spy = await connectRawCdpSpy(session.socketPath, session.token);
+        const postsBefore = spaPosts.length;
+        const session = await stack.open(chrome, delayed ? "res-spa-delayed" : "res-spa-otp");
+        let spy: RawCdpSpy | undefined;
         try {
+          spy = await connectRawCdpSpy(session.socketPath, session.token);
           const started = performance.now();
           const spaOtp = await stack.cli(
             "session",
@@ -4372,14 +4382,17 @@ process.stdout.write(JSON.stringify(out) + "\\n");
             "--origin",
             spaOrigin,
             "--login-url",
-            `${spaOrigin}/`,
+            delayed ? `${spaOrigin}/?delayed` : `${spaOrigin}/`,
             "--authenticated-prefix",
             "/",
             "--purpose",
             "Same-URL SPA async login and OTP gate",
             ...stack.targetArgs(chrome),
           );
-          recordResolverLatency("same_url_spa_step1_to_otp", started);
+          recordResolverLatency(
+            delayed ? "same_url_spa_delayed_otp" : "same_url_spa_step1_to_otp",
+            started,
+          );
           recordedReports.push(spaOtp);
           expect(spaOtp).toMatchObject({
             outcome: "owner_handoff_required",
@@ -4387,9 +4400,12 @@ process.stdout.write(JSON.stringify(out) + "\\n");
             credential_source: "none",
             autofill_used: false,
           });
-          expect(spaPosts).toContainEqual({
+          const posts = spaPosts.slice(postsBefore);
+          expect(posts).toHaveLength(1);
+          expect(posts).toContainEqual({
             username: "spa-ops@synth.example",
             password: "SynthResSpa!9803",
+            delayed,
           });
 
           // Blind barrier MUST remain armed on the OTP screen!
@@ -4400,7 +4416,7 @@ process.stdout.write(JSON.stringify(out) + "\\n");
           );
           spyFramesDump.push(JSON.stringify(spy.frames));
         } finally {
-          await spy.close().catch(() => undefined);
+          await spy?.close().catch(() => undefined);
           await closeResolverSession(session);
         }
       }
