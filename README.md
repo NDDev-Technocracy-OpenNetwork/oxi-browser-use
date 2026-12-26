@@ -55,7 +55,8 @@ oxi-browser-use --local [--socket <path>]                        # One-shot stdi
 
 oxi-browser-use [--fleet <path>] status [--device <id>] [--json]
 oxi-browser-use [--fleet <path>] targets list [--device <id>] [--json]
-oxi-browser-use [--fleet <path>] session new --browser chrome-beta --profile Default [--device <id>] [--cdp]
+oxi-browser-use [--fleet <path>] session new --browser chrome-beta --profile Default [--device <id>]
+oxi-browser-use session new --browser chrome-beta --profile Default --cdp  # Local daemon only
 oxi-browser-use session list                                     # Local daemon only
 oxi-browser-use session ownership <session_id>                   # Local daemon only
 oxi-browser-use [--fleet <path>] session close <session_id> --digest <digest> --browser chrome-beta --profile Default [--device <id>] [--keep-tabs]

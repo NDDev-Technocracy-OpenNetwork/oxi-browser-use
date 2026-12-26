@@ -886,6 +886,48 @@ fn caller_device(paths: &HostPaths, route: &Route) -> Result<String, HostError> 
     }
 }
 
+// Return an endpoint or roll back only this open: the caller has no receipt yet.
+async fn new_session_endpoint(
+    socket: &Path,
+    target: TargetRef,
+    session_id: String,
+    recovery_digest: String,
+) -> Result<Value, HostError> {
+    let endpoint = HostRequest::CdpEndpoint {
+        session_id: session_id.clone(),
+        recovery_digest: recovery_digest.clone(),
+    };
+    let failure = match host_request(socket, &endpoint, CONTROL_TIMEOUT).await {
+        Ok(HostReply::CdpEndpoint { socket_path, path }) => {
+            return Ok(json!({"socket_path": socket_path, "path": path}));
+        }
+        Ok(_) => HostError::Invalid(UNEXPECTED_REPLY.into()),
+        Err(err) => err,
+    };
+    let close = Request::CloseSession {
+        target,
+        session_id: session_id.clone(),
+        recovery_digest,
+        keep_tabs: false,
+    };
+    match oxi_browser_use::control::request(socket, &close).await {
+        Ok(Reply::SessionClosed(report)) if report.session_id == session_id => {
+            if report.surviving_tabs == 0 {
+                Err(failure)
+            } else {
+                Err(Refusal::CleanupUnconfirmed {
+                    surviving_tabs: report.surviving_tabs,
+                }
+                .into())
+            }
+        }
+        Err(err @ HostError::Refused(Refusal::CleanupUnconfirmed { .. })) => Err(err),
+        _ => Err(HostError::Invalid(
+            "CDP endpoint unavailable and session cleanup unconfirmed".into(),
+        )),
+    }
+}
+
 async fn run_session(
     command: SessionCommand,
     paths: &HostPaths,
@@ -901,8 +943,26 @@ async fn run_session(
             cdp,
         } => {
             let route = args.open(paths, target.device.as_deref())?;
-            // Checked before anything opens: the CDP socket exists only beside the browser.
-            let cdp = cdp.then(|| route.socket()).transpose()?;
+            let cdp = if cdp {
+                let socket = route.socket()?;
+                // A socket can also serve a router, which cannot issue local endpoints.
+                match host_request(socket, &HostRequest::DaemonInfo, CONTROL_TIMEOUT).await {
+                    Ok(HostReply::DaemonInfo {
+                        protocol_version: PROTOCOL_VERSION,
+                        ..
+                    }) => {}
+                    Err(HostError::Refused(Refusal::InvalidConfiguration { .. })) | Ok(_) => {
+                        return Err(HostError::Invalid(
+                            "session new --cdp requires a compatible local daemon socket".into(),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+                Some(socket)
+            } else {
+                None
+            };
+            let target = target.into_target(&route);
             let open = Request::OpenSession {
                 caller: TaskIdentity {
                     caller_device: caller_device(paths, &route)?,
@@ -910,7 +970,7 @@ async fn run_session(
                     task_id,
                     scoped_ci_task: false,
                 },
-                target: target.into_target(&route),
+                target: target.clone(),
                 session_label: label,
             };
             let Reply::SessionOpened {
@@ -925,15 +985,8 @@ async fn run_session(
                 "recovery_digest": recovery_digest,
             });
             if let Some(socket) = cdp {
-                let endpoint = HostRequest::CdpEndpoint {
-                    session_id,
-                    recovery_digest,
-                };
-                if let HostReply::CdpEndpoint { socket_path, path } =
-                    host_request(socket, &endpoint, CONTROL_TIMEOUT).await?
-                {
-                    opened["cdp"] = json!({"socket_path": socket_path, "path": path});
-                }
+                opened["cdp"] =
+                    new_session_endpoint(socket, target, session_id, recovery_digest).await?;
             }
             print_json(&opened)
         }

@@ -433,20 +433,23 @@ mod tests {
     #[tokio::test]
     async fn confirms_only_after_live_read_back_and_preserves_user_tabs() {
         let browser = FakeBrowser::with_tabs(&[1, 2, 9]);
-        let verdict = verified_cleanup(
-            &browser,
-            &session(&[1, 2], &[9]),
-            CloseReason::Normal,
-            false,
-            POLICY,
-        )
-        .await;
+        let owned = session(&[1, 2], &[9]);
+        let verdict = verified_cleanup(&browser, &owned, CloseReason::Normal, false, POLICY).await;
         let report = verdict.outcome.expect("confirmed");
         assert_eq!((report.closed_tabs, report.surviving_tabs), (2, 0));
         // One shared tab plus an unverified group of two.
         assert_eq!(report.preserved_tabs, 3);
         assert_eq!(verdict.owner_review.expect("groups")[0].group_id, "77");
         assert!(browser.live.lock().expect("live").contains(&9));
+
+        // A caller that missed the first receipt may repeat the same close.
+        let retry = verified_cleanup(&browser, &owned, CloseReason::Normal, false, POLICY)
+            .await
+            .outcome
+            .expect("repeat verified");
+        assert_eq!((retry.closed_tabs, retry.surviving_tabs), (0, 0));
+        assert_eq!(retry.preserved_tabs, report.preserved_tabs);
+        assert_eq!(*browser.live.lock().expect("live"), BTreeSet::from([9]));
     }
 
     #[tokio::test]
