@@ -1331,11 +1331,15 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
           const ref = findRefByName(refs, "button", "Remote Widget Action") ?? "";
           const target = refs[ref];
           expect(isObject(target) && typeof target.session_id === "string").toBe(true);
-          expect((await inspectRef(ref)).structured.id).toBe("widget-btn");
-          return { refs, ref, url: isObject(target) ? target.frame_url : null };
+          const inspection = await inspectRef(ref);
+          return {
+            refs,
+            ref,
+            id: inspection.structured.id,
+            url: isObject(target) ? target.frame_url : null,
+          };
         };
         const initial = await readWidget();
-        expect(initial.url).toBe(`${fixtures.widgetOrigin}/widget-frame`);
         await advance("#advance-widget", "child advanced");
         const oldChild = await inspectRef(initial.ref);
         const current = await readWidget();
@@ -1344,16 +1348,23 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         await advance("#advance-page", "page advanced");
         const oldMain = await inspectRef(mainRef);
         expect({
+          initialId: initial.id,
+          initialUrl: initial.url,
           childRefExpired: oldChild.isError,
+          childId: current.id,
           childUrl: current.url,
           mainRefExpired: oldMain.isError,
         }).toEqual({
+          initialId: "widget-btn",
+          initialUrl: `${fixtures.widgetOrigin}/widget-frame`,
           childRefExpired: true,
+          childId: "widget-btn",
           childUrl: `${fixtures.widgetOrigin}/widget-frame?step=2`,
           mainRefExpired: true,
         });
         expect(JSON.stringify(oldMain.structured)).toContain("fresh snapshot");
         const refreshed = await readWidget();
+        expect(refreshed.id).toBe("widget-btn");
         const freshRef = findRefByName(refreshed.refs, "button", "Toggle Banner") ?? "";
         expect((await inspectRef(freshRef)).structured.id).toBe("mutate-btn");
 

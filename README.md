@@ -95,5 +95,10 @@ See [Deployment, Fleet Routing & Rollback](docs/deployment.md) for full `config.
 just check     # Formatting, hygiene, Clippy, rustdoc, cargo-deny, TS/Bun check
 just test      # Rust workspace tests + TS/Bun tests
 just build     # Release build of oxi-browser-use + extension bundle
-just verify    # Full local verification suite
+just verify    # Run check, test and build
+just e2e       # Run the integrated and page parity suites with temporary Chrome profiles
 ```
+
+The Linux release build also runs selected sandboxed Chrome tests on pull requests.
+They check form actions, password refusal, focus, and snapshot references across
+frames and history changes. Run `just e2e` for the full browser suite.
