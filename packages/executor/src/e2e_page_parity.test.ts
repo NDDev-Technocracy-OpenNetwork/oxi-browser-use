@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Real sandboxed Chrome Beta 161 apples-to-apples comparative quality & non-regression suite:
+// Real sandboxed Chrome page-engine quality and regression suite:
 // exercises BOTH the pure-Rust declarative CDP page engine (`oxi-browser-use page ...` CLI and
 // `oxi-browser-use mcp` `page_*` tools) AND Bun+Playwright (`@oxi-browser-use/executor`) against
 // identical local HTML fixtures in the same Chrome Beta stack.
@@ -235,13 +235,20 @@ function iframeChildHtml(): string {
 </html>`;
 }
 
-function widgetFrameHtml(): string {
+function widgetFrameHtml(port: number): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Cross Origin Widget</title></head>
 <body>
   <h3>Widget Remote</h3>
   <button id="widget-btn" type="button">Remote Widget Action</button>
+  <script>
+    addEventListener("message", (event) => {
+      if (event.source !== parent || event.origin !== "http://127.0.0.1:${port}" || event.data !== "advance") return;
+      history.pushState(null, "", "?step=2");
+      parent.postMessage("advanced", event.origin);
+    });
+  </script>
 </body>
 </html>`;
 }
@@ -345,12 +352,28 @@ function startParityFixtureServer(): ParityFixtureServer {
     <h1>Composite Shadow &amp; Iframes</h1>
     <div id="shadow-host"></div>
     <button id="mutate-btn" type="button">Toggle Banner</button>
+    <button id="advance-widget" type="button">Advance widget</button>
+    <button id="advance-page" type="button">Advance page</button>
+    <span id="route-state">initial</span>
     <div id="dynamic-note" role="status">Banner state: initial</div>
     <iframe id="same-frame" title="Same Origin Frame" src="/iframe-child" width="420" height="140"></iframe>
     <iframe id="xorigin-frame" title="Cross Origin Widget" src="http://widget.example:${port}/widget-frame" width="420" height="140"></iframe>
   </main>
   <script>
     const host = document.getElementById("shadow-host");
+    const widget = document.getElementById("xorigin-frame");
+    const widgetOrigin = new URL(widget.src).origin;
+    const route = document.getElementById("route-state");
+    document.getElementById("advance-widget").onclick = () => widget.contentWindow.postMessage("advance", widgetOrigin);
+    addEventListener("message", (event) => {
+      if (event.source === widget.contentWindow && event.origin === widgetOrigin && event.data === "advanced") {
+        route.textContent = "child advanced";
+      }
+    });
+    document.getElementById("advance-page").onclick = () => {
+      history.pushState(null, "", "?step=2");
+      route.textContent = "page advanced";
+    };
     const root = host.attachShadow({ mode: "open" });
     root.innerHTML = [
       "<h4>Shadow Panel</h4>",
@@ -423,9 +446,43 @@ function startParityFixtureServer(): ParityFixtureServer {
             headers: { "content-type": "text/html; charset=utf-8" },
           });
         case "/widget-frame":
-          return new Response(widgetFrameHtml(), {
+          return new Response(widgetFrameHtml(port), {
             headers: { "content-type": "text/html; charset=utf-8" },
           });
+        case "/focus": {
+          const markup = `<!doctype html>
+            <input aria-label="Fallback" id="fallback" type="unrecognized">
+            <input aria-label="Padded" id="padded" type=" text ">
+            <input aria-label="Cancel" id="cancel">
+            <input aria-label="Move focus" id="move">
+            <input aria-label="Other" id="other" value="unchanged">
+            <div id="host"></div>
+            <output id="result"></output>
+            <output id="events"></output>
+            <script>
+              const events = document.querySelector("#events");
+              document.querySelector("#cancel").addEventListener("beforeinput", event => {
+                event.preventDefault();
+                events.textContent += "cancel";
+              });
+              document.querySelector("#move").addEventListener("beforeinput", () => {
+                document.querySelector("#other").focus();
+                events.textContent += "move";
+              });
+              const inner = document.createElement("input");
+              inner.setAttribute("aria-label", "Inner control");
+              document.querySelector("#host").attachShadow({mode:"closed"}).append(inner);
+              const fields = [inner, document.querySelector("#fallback"), document.querySelector("#padded")];
+              for (const field of fields) {
+                field.addEventListener("change", () => {
+                  document.querySelector("#result").textContent = fields.map(el => el.value).join("|");
+                });
+              }
+            </script>`;
+          return new Response(markup, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
         case "/logs-and-secrets":
           return new Response(logsHtml(), {
             headers: { "content-type": "text/html; charset=utf-8" },
@@ -699,7 +756,7 @@ function assertValidPngBytes(bytes: Uint8Array): { width: number; height: number
 }
 
 describe.skipIf(process.env.OXI_E2E !== "1")(
-  "pure-Rust page engine vs Bun+Playwright executor quality parity (real Chrome Beta)",
+  "pure-Rust page engine vs Bun+Playwright executor quality parity (sandboxed Chrome)",
   () => {
     let stack: IntegratedStack;
     let chrome: ChromeProfile;
@@ -744,6 +801,54 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
       fixtures?.close();
       await stack?.dispose();
     }, 60_000);
+
+    test("page fill reaches a closed shadow control and browser text fallbacks", async () => {
+      const session = await stack.open(chrome, "parity-focus");
+      try {
+        const nav = await runRustPageCli(stack, session, ["navigate", `${fixtures.origin}/focus`]);
+        expect(nav.exitCode).toBe(0);
+        const path = join(stack.root, "focus-refs.json");
+        const snapshot = await runRustPageCli(stack, session, ["snapshot", "--refs-out", path]);
+        expect(snapshot.exitCode).toBe(0);
+        const refs = isObject(snapshot.json?.refs) ? snapshot.json.refs : {};
+        const inner = findRefByName(refs, "textbox", "Inner control");
+        expect(inner).toBeDefined();
+        const outcomes: number[] = [];
+        for (const [target, value] of [
+          [["--ref-id", inner ?? "", "--refs-file", path], "alpha"],
+          [["--selector", "#fallback"], "beta"],
+          [["--selector", "#padded"], "gamma"],
+        ] as const) {
+          const fill = await runRustPageCli(stack, session, ["fill", ...target, "--stdin"], value);
+          outcomes.push(fill.exitCode);
+        }
+        const result = await runRustPageCli(stack, session, ["inspect", "--selector", "#result"]);
+        expect({ outcomes, values: result.json?.text_preview }).toEqual({
+          outcomes: [0, 0, 0],
+          values: "alpha|beta|gamma",
+        });
+        // A synchronous event is the ordering barrier. Both calls must fail
+        // even though each control passed the initial focus check.
+        for (const selector of ["#cancel", "#move"]) {
+          const fill = await runRustPageCli(
+            stack,
+            session,
+            ["fill", "--selector", selector, "--stdin"],
+            "sample",
+          );
+          expect(fill.exitCode).not.toBe(0);
+        }
+        const events = await runRustPageCli(stack, session, ["inspect", "--selector", "#events"]);
+        expect(events.json?.text_preview).toBe("cancelmove");
+        for (const selector of ["#cancel", "#move", "#other"]) {
+          const probe = await runRustPageCli(stack, session, ["inspect", "--selector", selector]);
+          const state = probe.json?.input_state;
+          expect(isObject(state) && state.value).toBe(selector === "#other" ? "unchanged" : "");
+        }
+      } finally {
+        await stack.closeSession(chrome, session);
+      }
+    }, 90_000);
 
     test("1. complex table, EN/RU/KK Unicode, code fences, chrome stripping, form actions & blind password refusal", async () => {
       const rustSession = await stack.open(chrome, "parity-rust-complex");
@@ -1234,6 +1339,65 @@ describe.skipIf(process.env.OXI_E2E !== "1")(
         });
         expect(mcpHtmlNoShadow.isError).toBe(false);
         expect(String(mcpHtmlNoShadow.structured.html ?? "")).not.toContain("Shadow Panel");
+
+        // Keep the same DOM nodes across both history changes. A missing node
+        // must not be the reason a stale reference is refused.
+        const inspectRef = (ref: string) =>
+          mcp.callTool("page_inspect", { session_id: mcpSessionId, ref_id: ref });
+        const advance = async (selector: string, marker: string) => {
+          const click = await mcp.callTool("page_click", { session_id: mcpSessionId, selector });
+          expect(click.isError).toBe(false);
+          await waitFor(marker, async () => {
+            const status = await mcp.callTool("page_inspect", {
+              session_id: mcpSessionId,
+              selector: "#route-state",
+            });
+            return status.structured.text_preview === marker ? true : undefined;
+          });
+        };
+        const readWidget = async () => {
+          const snap = await mcp.callTool("page_snapshot", { session_id: mcpSessionId });
+          expect(snap.isError).toBe(false);
+          const refs = isObject(snap.structured.refs) ? snap.structured.refs : {};
+          const ref = findRefByName(refs, "button", "Remote Widget Action") ?? "";
+          const target = refs[ref];
+          expect(isObject(target) && typeof target.session_id === "string").toBe(true);
+          const inspection = await inspectRef(ref);
+          return {
+            refs,
+            ref,
+            id: inspection.structured.id,
+            url: isObject(target) ? target.frame_url : null,
+          };
+        };
+        const initial = await readWidget();
+        await advance("#advance-widget", "child advanced");
+        const oldChild = await inspectRef(initial.ref);
+        const current = await readWidget();
+        const mainRef = findRefByName(current.refs, "button", "Toggle Banner") ?? "";
+        expect((await inspectRef(mainRef)).structured.id).toBe("mutate-btn");
+        await advance("#advance-page", "page advanced");
+        const oldMain = await inspectRef(mainRef);
+        expect({
+          initialId: initial.id,
+          initialUrl: initial.url,
+          childRefExpired: oldChild.isError,
+          childId: current.id,
+          childUrl: current.url,
+          mainRefExpired: oldMain.isError,
+        }).toEqual({
+          initialId: "widget-btn",
+          initialUrl: `${fixtures.widgetOrigin}/widget-frame`,
+          childRefExpired: true,
+          childId: "widget-btn",
+          childUrl: `${fixtures.widgetOrigin}/widget-frame?step=2`,
+          mainRefExpired: true,
+        });
+        expect(JSON.stringify(oldMain.structured)).toContain("fresh snapshot");
+        const refreshed = await readWidget();
+        expect(refreshed.id).toBe("widget-btn");
+        const freshRef = findRefByName(refreshed.refs, "button", "Toggle Banner") ?? "";
+        expect((await inspectRef(freshRef)).structured.id).toBe("mutate-btn");
 
         // Navigate to logs fixture on the SAME warm MCP session and TS page to compare live logs.
         const logsUrl = `${fixtures.origin}/logs-and-secrets`;

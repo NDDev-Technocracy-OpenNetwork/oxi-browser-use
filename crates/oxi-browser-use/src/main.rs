@@ -17,13 +17,13 @@ use oxi_browser_use::doctor::run_doctor;
 use oxi_browser_use::error::{HostError, refusal_code};
 use oxi_browser_use::install::{Platform, install, manifest_path, replace_binary, rollback_binary};
 use oxi_browser_use::native_bridge::{self, DaemonStart, is_browser_invocation};
+use oxi_browser_use::page::driver::PrivateOutput;
 use oxi_browser_use::page::{
     CdpClientConfig, CleanHtmlOptions, GetLatestLogsOptions, MarkdownExtractionOptions, PageEngine,
     PageError, RustCdpPageDriver, ScreenshotFormat, ScreenshotOptions, SnapshotOptions,
     SnapshotRefTarget, ViewportOverride, WaitForPageLoadOptions, click_ref, fill_ref, inspect_ref,
     map_page_error, normalize_snapshot_ref, parse_log_level, parse_log_source,
-    read_safe_input_file, select_option_ref, validate_private_output_path,
-    write_private_output_file,
+    read_safe_input_file, select_option_ref,
 };
 use oxi_browser_use::paths::{HostPaths, ensure_private_dir, home_dir};
 use oxi_browser_use::route::{Route, answer_stdio, load_fleet, serve_router};
@@ -1614,25 +1614,19 @@ async fn run_page(
     let (socket_path, session_token) = resolve_cli_page_endpoint(endpoint).await?;
 
     // Validate local file paths and CLI-only arguments before opening a CDP socket.
-    match &command {
+    let output_path = match &command {
         PageCommand::Screenshot { out, format, .. } => {
             let _ = parse_screenshot_format(format)?;
-            if let Some(out_path) = out {
-                validate_private_output_path(out_path).map_err(driver_error_to_host)?;
-            }
+            out.clone()
         }
-        PageCommand::Snapshot {
-            refs_out: Some(refs_path),
-            ..
-        } => {
-            validate_private_output_path(refs_path).map_err(driver_error_to_host)?;
-        }
+        PageCommand::Snapshot { refs_out, .. } => refs_out.clone(),
         PageCommand::Fill { value, stdin, .. } => {
             if value.is_none() && !stdin {
                 return Err(HostError::Invalid(
                     "page fill requires --value <text> or --stdin".to_owned(),
                 ));
             }
+            None
         }
         PageCommand::Logs { level, source, .. } => {
             for item in level {
@@ -1641,9 +1635,15 @@ async fn run_page(
             for item in source {
                 parse_log_source(item).map_err(driver_error_to_host)?;
             }
+            None
         }
-        _ => {}
-    }
+        _ => None,
+    };
+    let output = output_path
+        .as_deref()
+        .map(PrivateOutput::prepare)
+        .transpose()
+        .map_err(driver_error_to_host)?;
 
     let engine = PageEngine::connect_unix(&socket_path, &session_token, CdpClientConfig::default())
         .await
@@ -1652,6 +1652,7 @@ async fn run_page(
     let outcome = execute_page_command(
         &engine,
         command,
+        output,
         &session_token,
         protected_domains,
         json_out,
@@ -1667,6 +1668,7 @@ async fn run_page(
 async fn execute_page_command(
     engine: &PageEngine,
     command: PageCommand,
+    output: Option<PrivateOutput<'_>>,
     token: &str,
     protected_domains: Vec<String>,
     json_out: bool,
@@ -1704,7 +1706,7 @@ async fn execute_page_command(
             context_lines,
             max_depth,
             previous_file,
-            refs_out,
+            refs_out: _,
         } => {
             let previous_snapshot = previous_file
                 .as_deref()
@@ -1726,9 +1728,9 @@ async fn execute_page_command(
                 .snapshot(options)
                 .await
                 .map_err(|err| page_error_to_host(err, token, None))?;
-            if let Some(refs_path) = refs_out {
+            if let Some(destination) = output {
                 let encoded = serde_json::to_vec_pretty(&result.refs)?;
-                write_private_output_file(&refs_path, &encoded).map_err(driver_error_to_host)?;
+                destination.write(&encoded).map_err(driver_error_to_host)?;
             }
             show(&result, json_out, |res| res.text.clone())
         }
@@ -1812,7 +1814,10 @@ async fn execute_page_command(
                 .map_err(|err| page_error_to_host(err, token, None))?;
             let byte_len = shot.bytes.len();
             let output_path = if let Some(out_path) = out {
-                write_private_output_file(&out_path, &shot.bytes).map_err(driver_error_to_host)?;
+                output
+                    .ok_or_else(|| HostError::Invalid("missing screenshot destination".to_owned()))?
+                    .write(&shot.bytes)
+                    .map_err(driver_error_to_host)?;
                 Some(out_path.display().to_string())
             } else {
                 None

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::PageError;
-use super::cdp_client::{CdpClient, collect_frame_tree_children};
+use super::cdp_client::{CdpClient, collect_frame_tree_children, frame_url};
 use super::content::{is_secret_input_descriptor, scrub_sensitive_text};
 
 const INTERACTIVE_ROLES: &[&str] = &[
@@ -1731,12 +1731,11 @@ pub async fn capture_accessibility_snapshot(
 
     let mut cdp_child_frames = Vec::new();
     if let Ok(frame_tree) = &frame_tree_res {
-        if let Some(u) = frame_tree
-            .pointer("/frameTree/frame/url")
-            .and_then(Value::as_str)
-            && !u.is_empty()
-        {
-            u.clone_into(&mut main_url);
+        if let Some(frame) = frame_tree.pointer("/frameTree/frame") {
+            client.remember_main_frame(sid, frame);
+            if let Some(url) = frame_url(frame).filter(|u| !u.is_empty()) {
+                main_url = url;
+            }
         }
         cdp_child_frames = collect_frame_tree_children(frame_tree, &mut seen_frame_ids);
     }
@@ -1789,6 +1788,9 @@ pub async fn capture_accessibility_snapshot(
 
     // 2. Attached OOPIF child sessions tracked on the client.
     for oopif in client.child_iframe_sessions() {
+        let Some(oopif) = client.refresh_child_frame(&oopif).await else {
+            continue;
+        };
         if !oopif.url.is_empty()
             && (oopif.url == "about:blank" || covered_urls.contains(&oopif.url))
         {

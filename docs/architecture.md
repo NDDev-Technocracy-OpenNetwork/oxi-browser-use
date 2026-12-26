@@ -5,6 +5,26 @@
 1. **Standalone OSS entry (`oxi-browser-use`):** CLI, optional opt-in stdio MCP (`oxi-browser-use mcp`), per-user local multi-profile daemon, Chrome Native Messaging bridge, generic hub router, and `oxi-browser-use-client` Rust SDK.
 2. **Embedded / fleet CLI entry:** External orchestrators or fleet CLIs depend directly on `oxi-browser-use-contract`, `oxi-browser-use-transport`, and `oxi-browser-use-client` without duplicating the engine or coupling core crates to host infrastructure.
 
+## Page actions and local artifacts
+
+The Rust page engine fills a resolved non-secret control directly. It checks the
+focus chain through shadow hosts and rechecks the control after the cancelable
+`beforeinput` event. Input notifications are synthetic. A refused edit can leave
+the original field cleared. Check the result before continuing a form workflow.
+The separate blind login implementation is unchanged.
+
+Capture a new snapshot after a main-frame history change, even if the same nodes
+remain on screen. For an out-of-process iframe, the engine subscribes to page
+events and matches the child frame tree to the attached target. An unavailable
+or mismatched tree causes that child to be omitted from the snapshot.
+
+For CLI snapshot reference files and CLI or MCP screenshots, the host holds
+directory handles from preflight through publication. Linux requires accessible
+`/proc/self/fd` to resolve children relative to the verified handles. macOS
+checks directory identities and refuses symlinks during opens. Its directory
+creation and final rename use pathnames, so use a directory tree under your
+exclusive control. Files are published with mode `0600`.
+
 ## Component Boundaries
 
 ```text
