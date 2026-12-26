@@ -10,6 +10,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { type BrowserContext, chromium } from "playwright-core";
+import { startAgentBenchServer } from "../../../benchmarks/src/agent-bench/server.ts";
 import {
   buildMinimalExecutorEnv,
   captureAccessibilitySnapshot,
@@ -1837,6 +1838,48 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
     }
   }, 90_000);
 
+  test("delivers seeded T10 popup events to the opener before reading either child", async () => {
+    const server = startAgentBenchServer({ seed: 122 });
+    try {
+      const session = await stack.open(chrome, "popup-events");
+      try {
+        const executor = await stack.connect(session);
+        try {
+          const parent = await executor.ensurePage();
+          await parent.goto(`${server.primaryUrl}/popups`);
+          let events = 0;
+          parent.on("popup", () => {
+            events += 1;
+          });
+          const expected = server.groundTruth.tasks.T10;
+          for (const [button, field, token] of [
+            ["#open-report-popup", "#popup-detail-token", expected.popupDetailToken],
+            ["#open-blank-popup", "#blank-token", expected.blankPopupToken],
+          ] as const) {
+            await parent.bringToFront();
+            const start = performance.now();
+            const [child] = await Promise.all([
+              parent.waitForEvent("popup", { timeout: 4_000 }),
+              parent.locator(button).press("Enter"),
+            ]);
+            console.info(`[oxi-popup-event] ${button} ${(performance.now() - start).toFixed(1)}ms`);
+            expect(await child.opener()).toBe(parent);
+            expect(await child.locator(field).innerText({ timeout: 4_000 })).toBe(token);
+          }
+          expect(events).toBe(2);
+          expect(await stack.ownedTabs(session)).toHaveLength(3);
+          expect(server.getLedgerSnapshot().cspViolations).toHaveLength(0);
+        } finally {
+          await executor.close();
+        }
+      } finally {
+        await closeAndVerify(session);
+      }
+    } finally {
+      await server.close();
+    }
+  }, 90_000);
+
   test("closes blank window.open('') and delayed popups while an independent concurrent session and user new tab survive", async () => {
     const victim = await stack.open(chrome, "popup-victim");
     const survivor = await stack.open(chrome, "concurrent-survivor");
@@ -1855,7 +1898,49 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       await survivorPage.goto(`${fixtures.url}/app`);
 
       // 1. Trigger a same-window blank popup (`window.open("", "_blank")`) -> adopted into victim.
-      await victimPage.locator("#open-blank").click();
+      // Background tabs can spend several seconds waiting for click actionability. Observe
+      // before the click, and measure delivery separately from the time to send the input.
+      const observed: (typeof victimPage)[] = [];
+      victimPage.on("popup", (child) => observed.push(child));
+      const openPopup = async (selector: string) => {
+        const index = observed.length;
+        const start = performance.now();
+        await victimPage.locator(selector).click();
+        const clicked = performance.now();
+        console.info(`[oxi-popup-click] ${selector} ${(clicked - start).toFixed(1)}ms`);
+        const child = await waitFor(
+          `opener event for ${selector}`,
+          () => observed[index],
+          4_000,
+        ).catch(async (error: unknown) => {
+          const ids = await stack.ownedTabs(victim);
+          const pages = victimPage.context().pages();
+          const links = await Promise.all(
+            pages.map(async (candidate) => (await candidate.opener()) === victimPage),
+          );
+          const state = await chrome.inExtension(`(async () => {
+            const targets = await chrome.debugger.getTargets();
+            return (await chrome.tabs.query({})).map(t => ({
+              owned: ${JSON.stringify(ids)}.includes(t.id),
+              source: t.id === ${victimTabId},
+              hasOpener: t.openerTabId !== undefined,
+              fromSource: t.openerTabId === ${victimTabId},
+              blank: t.url === "about:blank",
+              active: t.active,
+              targets: targets.filter(target => target.tabId === t.id).length
+            }));
+          })()`);
+          console.info("[oxi-popup-state]", JSON.stringify({ links, state }));
+          throw error;
+        });
+        console.info(
+          `[oxi-popup-after-click] ${selector} ${(performance.now() - clicked).toFixed(1)}ms`,
+        );
+        return child;
+      };
+      const blank = await openPopup("#open-blank");
+      expect(await blank.opener()).toBe(victimPage);
+      expect(blank.url()).toBe("about:blank");
       const blankPopupId = await waitFor("blank popup adoption", async () => {
         const ids = await stack.ownedTabs(victim);
         return ids.find((id) => id !== victimTabId);
@@ -1864,7 +1949,10 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       expect((await chrome.tabs()).some(({ id }) => id === blankPopupId)).toBe(true);
 
       // 2. Trigger a separate blank popup window (`window.open("", "", "popup=yes")`) -> adopted via tabs.onCreated.
-      await victimPage.locator("#open-blank-window").click();
+      const separate = await openPopup("#open-blank-window");
+      expect(await separate.opener()).toBe(victimPage);
+      expect(separate).not.toBe(blank);
+      expect(observed).toHaveLength(2);
       const blankWindowPopupId = await waitFor("blank popup window adoption", async () => {
         const ids = await stack.ownedTabs(victim);
         return ids.find((id) => id !== victimTabId && id !== blankPopupId);

@@ -432,6 +432,11 @@ describe("sessions and CDP", () => {
     }
     await settle();
 
+    const created = chrome.port.ofType("tab_event").filter(({ event }) => event === "created");
+    expect(created.map(({ tab }) => tab)).toMatchObject([
+      { tab_id: navPopupId, opener_target_id: `target-${tabId}` },
+      { tab_id: blankPopupId, opener_target_id: `target-${tabId}` },
+    ]);
     // Extension itself made zero `tabs.group` or `tabGroups.update` calls.
     expect(chrome.groupCalls).toBe(callsAfterOwnerGroup);
     expect(chrome.groupUpdateCalls).toBe(0);
@@ -899,14 +904,70 @@ describe("sessions and CDP", () => {
     const popupTab = chrome.openUserTab("https://example.com/popup");
     const target = { sourceTabId: tabId, tabId: popupTab, url: "https://example.com/popup" };
     chrome.events.navigationTarget.emit(target);
+    chrome.events.navigationTarget.emit(target);
     await settle();
     await chrome.api.tabs.remove([popupTab]);
     await settle();
     const events = chrome.port.ofType("tab_event").filter(({ event }) => event !== "updated");
     expect(events).toMatchObject([
-      { event: "created", tab: { tab_id: popupTab, target_id: `target-${popupTab}` } },
+      {
+        event: "created",
+        tab: {
+          tab_id: popupTab,
+          target_id: `target-${popupTab}`,
+          opener_target_id: `target-${tabId}`,
+        },
+      },
       { event: "removed", tab: { tab_id: popupTab } },
     ]);
+  });
+
+  test("uses the verified navigation source, never an unrelated active tab", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const unrelated = chrome.openUserTab("https://example.com/other");
+    const child = chrome.openUserTab("about:blank", -1, unrelated);
+    chrome.events.navigationTarget.emit({ sourceTabId: tabId, tabId: child, url: "about:blank" });
+    await settle();
+    expect(chrome.port.ofType("tab_event").at(-1)?.tab).toMatchObject({
+      tab_id: child,
+      opener_target_id: `target-${tabId}`,
+    });
+  });
+
+  test("rechecks the live opener after asynchronous target lookup", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const url = "https://example.com/popup";
+    const child = chrome.openUserTab(url);
+    const getTargets = chrome.api.debugger.getTargets;
+    chrome.api.debugger.getTargets = async () => {
+      const targets = await getTargets();
+      const opener = chrome.tabs.get(tabId);
+      if (opener) opener.pinned = true;
+      return targets;
+    };
+    chrome.events.navigationTarget.emit({ sourceTabId: tabId, tabId: child, url });
+    await settle();
+    const events = chrome.port.ofType("tab_event").filter(({ event }) => event === "created");
+    expect(events).toHaveLength(1);
+    expect(events[0]?.tab).toMatchObject({ tab_id: child });
+    expect(events[0]?.tab).not.toHaveProperty("opener_target_id");
+  });
+
+  test("a popup with a protected destination never reports an opener", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const child = chrome.openUserTab("about:blank");
+    chrome.events.navigationTarget.emit({
+      sourceTabId: tabId,
+      tabId: child,
+      url: "https://bank.example/",
+    });
+    await settle();
+    for (const event of chrome.port.ofType("tab_event")) {
+      expect(event.tab).not.toHaveProperty("opener_target_id");
+    }
   });
 
   test("canceling the debugging bar stops the agent until the session ends", async () => {

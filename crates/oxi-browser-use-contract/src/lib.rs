@@ -946,6 +946,10 @@ pub struct WireTabInfo {
     /// CDP target identifier.
     #[serde(default)]
     pub target_id: String,
+    /// Verified opener in this session, never authority to adopt a tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub opener_target_id: Option<String>,
     /// Current URL.
     #[serde(default)]
     pub url: String,
@@ -2010,6 +2014,22 @@ mod tests {
         let encoded = serde_json::to_string(&req).expect("serialize request");
         let decoded: Request = serde_json::from_str(&encoded).expect("deserialize request");
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn wire_tab_opener_is_optional_for_mixed_versions() {
+        for json in [r#"{"tab_id":3}"#, r#"{"tab_id":3,"opener_target_id":null}"#] {
+            let mut tab: WireTabInfo = serde_json::from_str(json).expect("old tab");
+            assert_eq!(tab.opener_target_id, None);
+            let encoded = serde_json::to_value(&tab).expect("serialize");
+            assert!(encoded.get("opener_target_id").is_none());
+            tab.opener_target_id = Some("parent".to_owned());
+            let value = serde_json::to_value(&tab).expect("serialize");
+            assert_eq!(
+                serde_json::from_value::<WireTabInfo>(value).expect("new tab"),
+                tab
+            );
+        }
     }
 
     #[test]

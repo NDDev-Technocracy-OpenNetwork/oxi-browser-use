@@ -126,10 +126,11 @@ impl OwnedSession {
 
     /// Record a tab created by the agent. A tab shared by the owner never becomes agent-owned.
     pub fn record_owned(&mut self, tab: TabInfo) {
-        if let Some(shared) = self.shared.get_mut(&tab.tab_id) {
-            *shared = tab;
+        if self.shared.contains_key(&tab.tab_id) || self.owned.contains_key(&tab.tab_id) {
+            self.update(tab);
         } else {
             self.owned.insert(tab.tab_id, tab);
+            self.prune_openers();
         }
     }
 
@@ -138,20 +139,55 @@ impl OwnedSession {
     /// The grant wins over an earlier `tab_event` for the same tab, because the two messages may
     /// arrive in either order and a tab of the owner must never be closed.
     pub fn record_shared(&mut self, tab: TabInfo) {
-        let known = self.owned.remove(&tab.tab_id);
-        self.shared
-            .entry(tab.tab_id)
-            .or_insert(known.unwrap_or(tab));
+        let mut known = self.owned.remove(&tab.tab_id).unwrap_or(tab);
+        known.opener_target_id = None;
+        self.shared.entry(known.tab_id).or_insert(known);
+        self.prune_openers();
     }
 
     /// Update URL and title of a known tab.
-    pub fn update(&mut self, tab: TabInfo) {
-        if let Some(known) = self
+    pub fn update(&mut self, mut tab: TabInfo) {
+        let Some(known) = self
             .owned
             .get_mut(&tab.tab_id)
             .or_else(|| self.shared.get_mut(&tab.tab_id))
-        {
-            *known = tab;
+        else {
+            return;
+        };
+        if tab.target_id.is_empty() {
+            tab.target_id.clone_from(&known.target_id);
+        }
+        tab.opener_target_id = None;
+        if known.target_id.is_empty() || known.target_id == tab.target_id {
+            tab.opener_target_id = known.opener_target_id.take();
+            if tab.url.is_empty() {
+                tab.url.clone_from(&known.url);
+            }
+        }
+        *known = tab;
+        self.prune_openers();
+    }
+
+    /// An executor can reconnect after an opener disappeared or its ID was reused.
+    /// Discard lost or ambiguous links at the transition, not only at snapshot time.
+    fn prune_openers(&mut self) {
+        let mut invalid = Vec::new();
+        for child in self.owned.values() {
+            let Some(id) = &child.opener_target_id else {
+                continue;
+            };
+            if id.is_empty()
+                || *id == child.target_id
+                || self.owned.values().filter(|t| t.target_id == *id).count() != 1
+                || self.shared.values().any(|t| t.target_id == *id)
+            {
+                invalid.push(child.tab_id);
+            }
+        }
+        for id in invalid {
+            if let Some(tab) = self.owned.get_mut(&id) {
+                tab.opener_target_id = None;
+            }
         }
     }
 
@@ -159,6 +195,7 @@ impl OwnedSession {
     pub fn forget(&mut self, tab_id: i64) {
         self.owned.remove(&tab_id);
         self.shared.remove(&tab_id);
+        self.prune_openers();
     }
 
     /// Agent-owned tabs.
@@ -519,6 +556,44 @@ mod tests {
         let report = verdict.outcome.expect("released");
         assert_eq!((report.closed_tabs, report.preserved_tabs), (0, 4));
         assert_eq!(browser.live.lock().expect("live").len(), 2);
+    }
+
+    #[test]
+    fn opener_snapshot_survives_sparse_updates_but_not_identity_loss() {
+        let parent = TabInfo {
+            tab_id: 1,
+            target_id: "parent".into(),
+            ..TabInfo::default()
+        };
+        let child = TabInfo {
+            tab_id: 2,
+            target_id: "popup".into(),
+            opener_target_id: Some("parent".into()),
+            url: "about:blank".into(),
+            ..TabInfo::default()
+        };
+        let mut ledger = session(&[], &[]);
+        ledger.record_owned(parent.clone());
+        ledger.record_owned(child.clone());
+        ledger.update(TabInfo {
+            tab_id: 2,
+            ..TabInfo::default()
+        });
+        assert_eq!(ledger.owned.get(&2), Some(&child));
+        for shared in [true, false] {
+            let mut snapshot = ledger.clone();
+            if shared {
+                snapshot.record_shared(TabInfo {
+                    tab_id: 9,
+                    ..parent.clone()
+                });
+                snapshot.forget(9);
+            } else {
+                snapshot.forget(1);
+                snapshot.record_owned(parent.clone());
+            }
+            assert_eq!(snapshot.owned[&2].opener_target_id, None);
+        }
     }
 
     #[test]

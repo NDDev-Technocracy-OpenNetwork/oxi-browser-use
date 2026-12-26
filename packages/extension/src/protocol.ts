@@ -20,6 +20,7 @@ const PART_TTL_MS = 30_000;
 export interface TabInfo {
   tab_id: number;
   target_id: string;
+  opener_target_id?: string;
   url: string;
   title: string;
 }
