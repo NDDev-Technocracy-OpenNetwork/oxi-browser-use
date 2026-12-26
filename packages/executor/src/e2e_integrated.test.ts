@@ -993,7 +993,10 @@ function startFixtures(): Fixtures {
       }
       if (pathname === "/iframe-secret") {
         iframeSecretLoads.count += 1;
-        return page("Cross-origin iframe", "<h1>Cross-Origin Secret Token 9482</h1>");
+        return page(
+          "Cross-origin iframe",
+          "<h1>Cross-Origin Secret Token 9482</h1><p>Violet orchard inventory</p>",
+        );
       }
       if (pathname === "/owner") {
         return page("Owner page", "<h1>Private notes of the owner</h1>");
@@ -1823,6 +1826,7 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       const borrowedHtml = await getCleanHTML(iframeAgent);
       for (const rendered of [borrowedMarkdown.markdown, borrowedHtml]) {
         expect(rendered).toContain("Orders");
+        expect(rendered).not.toContain("Violet orchard inventory");
         expect(rendered).not.toContain("Cross-Origin Secret Token 9482");
         expect(rendered).not.toContain("Private notes of the owner");
       }
@@ -1926,17 +1930,27 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
           expect(output.match(/Visible widget line item/g)).toHaveLength(1);
           expect(output).toContain("Additional dialog instructions");
           expect(output).not.toContain("Hidden widget line item");
+          expect(output).not.toContain("Violet orchard inventory");
           expect(output).not.toContain("Cross-Origin Secret Token 9482");
           expect(output).not.toContain("Private notes of the owner");
         }
 
+        const engine = new ExecutorEngine({ session: executor });
+        const creator = await engine.execute({
+          id: "save-diagnostics",
+          code: `
+            state.saved = getLatestLogs({ source: "network", search: "/executor-diagnostic" });
+            return state.saved.length;
+          `,
+        });
+        expect(creator.ok).toBe(true);
+        expect(creator.output).toBe("0");
         await agent.evaluate(async () => {
           for (const path of ["/executor-diagnostic", "/executor-diagnostic?large"]) {
             const response = await fetch(path);
             await response.arrayBuffer();
           }
         });
-        const engine = new ExecutorEngine({ session: executor });
         const result = await engine.execute({
           id: "error-log-compatibility",
           code: `
@@ -1950,6 +1964,17 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         });
         expect(result.ok).toBe(true);
         expect(JSON.parse(result.output)).toEqual([true, true, true, false]);
+        const consumer = await engine.execute({
+          id: "refresh-diagnostics",
+          code: `
+            const [a, b] = await Promise.all([state.saved, state.saved]);
+            return [state.saved.length, a === b, a.map(log => log.status).sort()];
+          `,
+        });
+        expect(consumer.ok).toBe(true);
+        expect(JSON.parse(consumer.output)).toEqual([0, true, [502, 503]]);
+        expect(consumer.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+        expect(creator.steps).toEqual([]);
         const diagnostics = JSON.stringify(getLatestLogs(executor, { source: "network" }));
         expect(diagnostics).toContain("[REDACTED]");
         expect(diagnostics).not.toContain("synthetic-diagnostic-value");
