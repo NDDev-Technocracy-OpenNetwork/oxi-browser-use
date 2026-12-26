@@ -9,7 +9,9 @@ import type { Browser, BrowserContext, Page } from "playwright-core";
 import { serializeValueForOutput } from "./execution.ts";
 import { ExecutorEngine, ExecutorSession, getLatestLogs } from "./index.ts";
 
-test("snippet log snapshots support array operations immediately and refresh only on await", async () => {
+async function withLogSession(
+  run: (engine: ExecutorEngine, session: ExecutorSession) => Promise<void>,
+): Promise<void> {
   const artifactsDir = mkdtempSync(join(tmpdir(), "oxi-log-snapshot-"));
   try {
     const page = Object.assign(new EventEmitter(), {
@@ -24,7 +26,14 @@ test("snippet log snapshots support array operations immediately and refresh onl
       context: { pages: () => [page], on: () => {} } as unknown as BrowserContext,
       page: page as unknown as Page,
     });
-    const engine = new ExecutorEngine({ session });
+    await run(new ExecutorEngine({ session }), session);
+  } finally {
+    rmSync(artifactsDir, { recursive: true, force: true });
+  }
+}
+
+test("snippet log snapshots support array operations immediately and refresh only on await", async () => {
+  await withLogSession(async (engine, session) => {
     const flushes: number[] = [];
     session.logs.flushPendingBodies = async (timeoutMs) => {
       flushes.push(timeoutMs ?? 0);
@@ -101,9 +110,126 @@ test("snippet log snapshots support array operations immediately and refresh onl
       `,
     });
     expect(JSON.parse(handled.output)).toEqual(["body read failed", true]);
-  } finally {
-    rmSync(artifactsDir, { recursive: true, force: true });
-  }
+  });
+});
+
+test("saved log snapshots refresh once per consumer and leave the creator's steps unchanged", async () => {
+  await withLogSession(async (engine, session) => {
+    const flushes: number[] = [];
+    session.logs.flushPendingBodies = async (timeoutMs) => {
+      flushes.push(timeoutMs ?? 0);
+      session.logs.push({
+        timestampMs: flushes.length,
+        pageUrl: "about:blank",
+        source: "console",
+        level: "info",
+        text: `update ${flushes.length}`,
+      });
+    };
+    const creator = await engine.execute({
+      id: "creator",
+      code: "state.logs = getLatestLogs({ limit: 1 }); return [state.logs];",
+    });
+    expect(JSON.parse(creator.output)).toEqual([[]]);
+    expect(flushes).toEqual([]);
+
+    const first = await engine.execute({
+      id: "consumer",
+      code: `
+        const [a, b] = await Promise.all([state.logs, state.logs]);
+        const c = await state.logs.finally(() => { state.settled = true; });
+        return [a[0].text, a === b, b === c, state.settled, state.logs];
+      `,
+    });
+    expect(JSON.parse(first.output)).toEqual(["update 1", true, true, true, []]);
+    expect(flushes).toEqual([250]);
+    expect(creator.steps).toEqual([]);
+    expect(first.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+
+    // Reusing a request ID still starts a separate execution.
+    const second = await engine.execute({ id: "consumer", code: "return state.logs;" });
+    expect(flushes).toEqual([250, 250]);
+    expect(JSON.parse(second.output)).toEqual(getLatestLogs(session, { limit: 1 }));
+    expect(second.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+    expect(first.steps).toHaveLength(1);
+    expect(creator.steps).toEqual([]);
+  });
+});
+
+test("a direct return can refresh logs saved by a timed-out creator", async () => {
+  await withLogSession(async (engine, session) => {
+    const creator = await engine.execute({
+      id: "timed-out",
+      code: "state.logs = getLatestLogs(); await new Promise(() => {});",
+      timeout_ms: 30,
+    });
+    expect(creator.timed_out).toBe(true);
+    const consumer = await engine.execute({ id: "direct", code: "return state.logs;" });
+    expect(consumer.ok).toBe(true);
+    expect(JSON.parse(consumer.output)).toEqual([]);
+    expect(consumer.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+    expect(creator.steps).toEqual([]);
+
+    session.logs.flushPendingBodies = async () => {
+      throw new Error("Bearer fixture");
+    };
+    const handled = await engine.execute({
+      id: "caught",
+      code: "return state.logs.catch(error => error.message);",
+    });
+    expect(handled.output).toContain("Bearer [REDACTED]");
+    expect(handled.steps.map((step) => step.status)).toEqual(["error"]);
+    expect(JSON.stringify(handled)).not.toContain("fixture");
+  });
+});
+
+test("aborting one consumer of saved logs leaves concurrent and later consumers independent", async () => {
+  await withLogSession(async (engine, session) => {
+    const creator = await engine.execute({ id: "save", code: "state.logs = getLatestLogs();" });
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let flushes = 0;
+    session.logs.flushPendingBodies = async () => {
+      if (++flushes === 1) {
+        started.resolve();
+        await release.promise;
+      }
+    };
+    const pending = engine.execute({
+      id: "pending",
+      code: "await state.logs.catch(error => { state.reason = error.message; });",
+    });
+    try {
+      await started.promise;
+      const parallel = await engine.execute({
+        id: "parallel",
+        code: "return await state.logs;",
+        timeout_ms: 500,
+      });
+      expect(engine.abort("pending", "Bearer fixture")).toBe(true);
+      const aborted = await pending;
+      expect(aborted.aborted).toBe(true);
+      expect(aborted.steps).toHaveLength(1);
+      expect(aborted.steps[0]).toMatchObject({
+        name: "getLatestLogs",
+        status: "aborted",
+        error: "Bearer [REDACTED]",
+      });
+      expect(parallel.ok).toBe(true);
+      expect(parallel.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+      const later = await engine.execute({ id: "later", code: "return state.logs;" });
+      expect(later.ok).toBe(true);
+      expect(later.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+      expect(engine.state.reason).toBe("Bearer fixture");
+      expect(flushes).toBe(3);
+      release.resolve();
+      await Bun.sleep(0);
+      expect(aborted.steps).toHaveLength(1);
+      expect(creator.steps).toEqual([]);
+    } finally {
+      release.resolve();
+    }
+  });
 });
 
 test("non-byte views retain native JSON output", () => {
