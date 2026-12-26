@@ -25,7 +25,7 @@ use oxi_browser_use_contract::{
 };
 use oxi_browser_use_transport::{
     CONTROL_PAYLOAD_LIMIT, CONTROL_REQUEST_LIMIT, RemoteTransport, TransportError,
-    ValidatedSocketPath, read_json_line, write_json_line,
+    ValidatedSocketPath, cleanup_transport_timeout, read_json_line, write_json_line,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,7 +38,7 @@ pub use telemetry_adapter::{
     OtlpResourceMetadata, sanitize_bounded_label,
 };
 
-/// Default control-plane RPC deadline.
+/// Default control-plane deadline for ordinary RPCs.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Maximum byte length permitted for bounded string fields inside [`TelemetryEvent`].
@@ -691,7 +691,7 @@ where
 #[derive(Clone)]
 pub struct LocalClient {
     socket: ValidatedSocketPath,
-    timeout: Duration,
+    timeout: ClientTimeout,
     permits: Arc<Semaphore>,
     telemetry: Arc<dyn TelemetryObserver>,
     telemetry_mode: Arc<AtomicU8>,
@@ -713,7 +713,7 @@ impl LocalClient {
         let socket = ValidatedSocketPath::new(socket_path)?;
         Ok(Self {
             socket,
-            timeout: DEFAULT_CONTROL_TIMEOUT,
+            timeout: ClientTimeout::Default(DEFAULT_CONTROL_TIMEOUT),
             permits: Arc::new(Semaphore::new(MAX_SESSIONS_PER_PROFILE)),
             telemetry: Arc::new(NoopTelemetryObserver),
             telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
@@ -722,10 +722,17 @@ impl LocalClient {
         })
     }
 
-    /// Override the per-request control deadline.
+    /// Set the ordinary deadline while retaining extra time for cleanup and login.
+    #[must_use]
+    pub fn with_default_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = ClientTimeout::Default(timeout);
+        self
+    }
+
+    /// Override the per-request control deadline, including cleanup.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = ClientTimeout::Override(timeout);
         self
     }
 
@@ -1082,7 +1089,7 @@ impl OxiBrowserUse for LocalClient {
 #[derive(Clone)]
 pub struct RemoteClient {
     transport: Arc<dyn RemoteTransport>,
-    timeout: Duration,
+    timeout: ClientTimeout,
     permits: Arc<Semaphore>,
     telemetry: Arc<dyn TelemetryObserver>,
     telemetry_mode: Arc<AtomicU8>,
@@ -1105,7 +1112,7 @@ impl RemoteClient {
     pub fn new(transport: Arc<dyn RemoteTransport>) -> Self {
         Self {
             transport,
-            timeout: DEFAULT_CONTROL_TIMEOUT,
+            timeout: ClientTimeout::Default(DEFAULT_CONTROL_TIMEOUT),
             permits: Arc::new(Semaphore::new(MAX_SESSIONS_PER_PROFILE)),
             telemetry: Arc::new(NoopTelemetryObserver),
             telemetry_mode: Arc::new(AtomicU8::new(encode_telemetry_mode(
@@ -1114,10 +1121,10 @@ impl RemoteClient {
         }
     }
 
-    /// Override the per-request RPC deadline.
+    /// Override the per-request RPC deadline, including cleanup.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = ClientTimeout::Override(timeout);
         self
     }
 
@@ -1436,7 +1443,25 @@ impl OxiBrowserUse for RemoteClient {
     }
 }
 
-fn effective_request_timeout(base: Duration, request: &Request) -> Duration {
+#[derive(Clone, Copy, Debug)]
+enum ClientTimeout {
+    Default(Duration),
+    Override(Duration),
+}
+
+/// Deadline for a client that may reach a router over a control socket.
+/// Allow five seconds beyond the transport budget to return the cleanup reply.
+#[must_use]
+pub fn default_client_timeout(base: Duration, request: &Request) -> Duration {
+    effective_request_timeout(ClientTimeout::Default(base), request)
+}
+
+fn effective_request_timeout(timeout: ClientTimeout, request: &Request) -> Duration {
+    let base = match timeout {
+        ClientTimeout::Default(base) => cleanup_transport_timeout(request)
+            .map_or(base, |budget| base.max(budget + Duration::from_secs(5))),
+        ClientTimeout::Override(base) => base,
+    };
     match request {
         Request::SessionLogin { request, .. } => {
             let login_ms = u64::from(request.effective_timeout_ms()).saturating_add(10_000);
@@ -1671,6 +1696,61 @@ mod tests {
     use oxi_browser_use_contract::PROTOCOL_VERSION;
     use std::sync::Mutex;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn cleanup_deadline_covers_transport_in_both_clients() -> Result<(), ClientError> {
+        let local = LocalClient::new(PathBuf::from("/tmp/fixture.sock"))?;
+        let remote = RemoteClient::new(Arc::new(
+            oxi_browser_use_transport::SleepingTransport::new("fixture"),
+        ));
+        let cli = local.clone().with_default_timeout(Duration::from_secs(45));
+        for timeout in [local.timeout, remote.timeout] {
+            assert_eq!(
+                effective_request_timeout(timeout, &Request::ListTargets),
+                Duration::from_secs(20)
+            );
+        }
+        assert_eq!(
+            effective_request_timeout(cli.timeout, &Request::ListTargets),
+            Duration::from_secs(45)
+        );
+        let target = TargetRef {
+            device: "fixture".into(),
+            browser: BrowserChannel::Chromium,
+            profile: "Default".into(),
+        };
+        for request in [
+            Request::CloseSession {
+                target: target.clone(),
+                session_id: "fixture".into(),
+                recovery_digest: "0".repeat(64),
+                keep_tabs: false,
+            },
+            Request::Revoke {
+                target,
+                reason: "fixture".into(),
+            },
+        ] {
+            for timeout in [local.timeout, remote.timeout, cli.timeout] {
+                assert_eq!(
+                    effective_request_timeout(timeout, &request),
+                    Duration::from_secs(65)
+                );
+            }
+            for seconds in [1, 20, 45, 90] {
+                let value = Duration::from_secs(seconds);
+                for timeout in [
+                    local.clone().with_timeout(value).timeout,
+                    remote.clone().with_timeout(value).timeout,
+                ] {
+                    assert_eq!(effective_request_timeout(timeout, &request), value);
+                }
+            }
+            let longer = Duration::from_secs(90);
+            assert_eq!(default_client_timeout(longer, &request), longer);
+        }
+        Ok(())
+    }
 
     #[derive(Default)]
     struct RecordingObserver {

@@ -22,10 +22,11 @@ pub use health::{
     DEFAULT_FAILURE_THRESHOLD, DEFAULT_MAX_BACKOFF, DeviceAdmission, DeviceHealthTracker,
 };
 pub use tunnel::{
-    DEFAULT_REMOTE_CLI, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TRANSPORT_TIMEOUT,
-    DeclaredTarget, DeviceTransportConfig, FleetConfig, FleetDeviceConfig, ForwardedUnixTransport,
-    LocalUnixTransport, RemoteTransport, SleepingTransport, SshStdioConfig, SshStdioTransport,
-    TransportFuture, shell_single_quote, validate_device_id, validate_ssh_alias,
+    CLEANUP_CONTROL_TIMEOUT, DEFAULT_REMOTE_CLI, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    DEFAULT_TRANSPORT_TIMEOUT, DeclaredTarget, DeviceTransportConfig, FleetConfig,
+    FleetDeviceConfig, ForwardedUnixTransport, LocalUnixTransport, RemoteTransport,
+    SleepingTransport, SshStdioConfig, SshStdioTransport, TransportFuture,
+    cleanup_transport_timeout, shell_single_quote, validate_device_id, validate_ssh_alias,
 };
 
 /// Chrome Native Messaging host-to-extension hard limit (1 MiB).
