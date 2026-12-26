@@ -206,11 +206,11 @@ impl PageEngine {
                 "snapshot ref {key:?} not found in latest snapshot (capture a fresh snapshot)"
             ))
         })?;
-        if target
-            .frame_id
-            .as_deref()
-            .is_none_or(|id| !self.client.frame_is_current(id))
-        {
+        if target.frame_id.as_deref().is_none_or(|id| {
+            !self
+                .client
+                .frame_is_current(id, target.session_id.as_deref())
+        }) {
             return Err(PageError::TargetNotFound(
                 "stale snapshot target (capture a fresh snapshot)".to_owned(),
             ));

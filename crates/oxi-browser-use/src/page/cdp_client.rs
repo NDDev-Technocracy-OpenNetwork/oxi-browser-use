@@ -190,9 +190,9 @@ struct SharedState {
     nav_epoch: u64,
     // Child navigation must expire that frame's refs without marking the page as reloaded.
     frame_epoch: u64,
-    // Frame ID to owning flat child session (None for the default page).
+    // Frame ID and owning flat child session (None for the default page).
     // Only retain the most recent snapshot's identities.
-    current_frames: HashMap<String, Option<String>>,
+    current_frames: HashSet<(String, Option<String>)>,
     dom_content_loaded: bool,
     load_event_fired: bool,
     inflight: HashMap<String, InflightRequest>,
@@ -210,7 +210,7 @@ impl SharedState {
             current_url: String::new(),
             nav_epoch: 0,
             frame_epoch: 0,
-            current_frames: HashMap::new(),
+            current_frames: HashSet::new(),
             dom_content_loaded: false,
             load_event_fired: false,
             inflight: HashMap::new(),
@@ -236,15 +236,16 @@ impl SharedState {
         false
     }
 
-    fn advance_frame(&mut self, id: &str) {
+    fn advance_frame(&mut self, id: &str, sid: Option<&str>) {
         self.frame_epoch = self.frame_epoch.saturating_add(1);
-        self.current_frames.remove(id);
+        self.current_frames
+            .remove(&(id.to_owned(), sid.map(str::to_owned)));
     }
 
     fn expire_child_session(&mut self, sid: &str) {
         self.frame_epoch = self.frame_epoch.saturating_add(1);
         self.current_frames
-            .retain(|_, owner| owner.as_deref() != Some(sid));
+            .retain(|(_, owner)| owner.as_deref() != Some(sid));
     }
 
     fn observe_child_frame(&mut self, sid: &str, id: &str, url: Option<&str>) {
@@ -261,14 +262,9 @@ impl SharedState {
                 url.clone_into(&mut target.url);
             }
             self.expire_child_session(sid);
-        } else if self
-            .current_frames
-            .get(id)
-            .is_none_or(|owner| owner.as_deref() == Some(sid))
-        {
-            // Also invalidate a capture in flight before it installs a new frame.
-            // A nested document never replaces the outer target's URL.
-            self.advance_frame(id);
+        } else {
+            // A nested navigation never replaces the outer target's URL.
+            self.advance_frame(id, Some(sid));
         }
     }
 
@@ -298,7 +294,7 @@ impl SharedState {
                 .or_else(|| target.as_ref().map(|t| t.target_id.as_str()));
             if frame.is_none() || frame != root {
                 if let Some(id) = frame {
-                    self.advance_frame(id);
+                    self.advance_frame(id, None);
                 }
                 return;
             }
@@ -600,7 +596,7 @@ impl CdpClient {
     pub(crate) fn track_snapshot(
         &self,
         epoch: SnapshotEpoch,
-        frames: HashMap<String, Option<String>>,
+        frames: HashSet<(String, Option<String>)>,
     ) -> bool {
         let mut state = self.lock_state();
         if state.nav_epoch != epoch.page || state.frame_epoch != epoch.frames {
@@ -610,8 +606,10 @@ impl CdpClient {
         true
     }
 
-    pub(crate) fn frame_is_current(&self, id: &str) -> bool {
-        self.lock_state().current_frames.contains_key(id)
+    pub(crate) fn frame_is_current(&self, id: &str, sid: Option<&str>) -> bool {
+        self.lock_state()
+            .current_frames
+            .contains(&(id.to_owned(), sid.map(str::to_owned)))
     }
 
     // Already-loaded pages need not emit frameNavigated after attachment.
@@ -1298,7 +1296,7 @@ fn handle_cdp_event(
             let is_main_frame = params.pointer("/frame/parentId").is_none_or(Value::is_null);
             if is_default_session && !is_main_frame {
                 if let Some(id) = params.pointer("/frame/id").and_then(Value::as_str) {
-                    state.advance_frame(id);
+                    state.advance_frame(id, None);
                 }
             } else if let Some(frame) = params.get("frame")
                 && let Some(url) = frame_url(frame)
@@ -1316,7 +1314,7 @@ fn handle_cdp_event(
                     Some(sid) if Some(sid) != state.default_session_id.as_deref() => {
                         state.observe_child_frame(sid, id, None)
                     }
-                    _ => state.advance_frame(id),
+                    _ => state.advance_frame(id, None),
                 }
             }
         }
@@ -1813,8 +1811,9 @@ mod navigation_tests {
             ),
         ] {
             let before = client.snapshot_epoch();
-            let tracked = HashMap::from([
+            let tracked = HashSet::from([
                 ("nested".into(), Some("child".into())),
+                ("nested".into(), None),
                 ("widget".into(), Some("child".into())),
                 ("sibling".into(), Some("child".into())),
                 ("page".into(), None),
@@ -1822,11 +1821,17 @@ mod navigation_tests {
             assert!(client.track_snapshot(before, tracked.clone()));
             handle_cdp_event(&mut client.lock_state(), Some("foreign"), method, &params);
             assert_eq!(client.snapshot_epoch(), before);
-            assert!(client.frame_is_current("nested"));
+            assert!(client.frame_is_current("nested", Some("child")));
             handle_cdp_event(&mut client.lock_state(), Some("child"), method, &params);
-            assert!(!client.frame_is_current("nested"), "{method}");
-            for id in ["widget", "sibling", "page"] {
-                assert!(client.frame_is_current(id));
+            assert!(
+                !client.frame_is_current("nested", Some("child")),
+                "{method}"
+            );
+            // The main session may use the same local frame identifier.
+            assert!(client.frame_is_current("nested", None));
+            assert!(client.frame_is_current("page", None));
+            for id in ["widget", "sibling"] {
+                assert!(client.frame_is_current(id, Some("child")));
             }
             assert_eq!(client.current_url(), MAIN);
             assert_eq!(
@@ -1840,7 +1845,7 @@ mod navigation_tests {
     #[tokio::test]
     async fn detaching_the_owning_target_expires_its_inline_descendants() {
         let (client, _) = client(CHILD);
-        let tracked = HashMap::from([
+        let tracked = HashSet::from([
             ("page".into(), None),
             ("widget".into(), Some("child".into())),
             ("nested".into(), Some("child".into())),
@@ -1852,9 +1857,9 @@ mod navigation_tests {
             "Target.detachedFromTarget",
             &json!({"sessionId":"child"}),
         );
-        assert!(client.frame_is_current("page"));
-        assert!(!client.frame_is_current("widget"));
-        assert!(!client.frame_is_current("nested"));
+        assert!(client.frame_is_current("page", None));
+        assert!(!client.frame_is_current("widget", Some("child")));
+        assert!(!client.frame_is_current("nested", Some("child")));
         assert!(client.child_target_for_ref("widget").is_none());
     }
 
@@ -1862,7 +1867,7 @@ mod navigation_tests {
     async fn frame_detach_invalidates_only_the_tracked_child_on_its_page() {
         let (client, _) = client(CHILD);
         let before = client.snapshot_epoch();
-        let frames = HashMap::from([("local".to_owned(), None), ("root".to_owned(), None)]);
+        let frames = HashSet::from([("local".to_owned(), None), ("root".to_owned(), None)]);
         assert!(client.track_snapshot(before, frames.clone()));
         let detached = json!({"frameId":"local","reason":"remove"});
         for sid in ["other", "main"] {
@@ -1872,11 +1877,11 @@ mod navigation_tests {
                 "Page.frameDetached",
                 &detached,
             );
-            assert_eq!(client.frame_is_current("local"), sid == "other");
-            assert!(client.frame_is_current("root"));
+            assert_eq!(client.frame_is_current("local", None), sid == "other");
+            assert!(client.frame_is_current("root", None));
         }
         assert!(!client.track_snapshot(before, frames));
-        assert!(!client.frame_is_current("local"));
+        assert!(!client.frame_is_current("local", None));
     }
 
     #[tokio::test]

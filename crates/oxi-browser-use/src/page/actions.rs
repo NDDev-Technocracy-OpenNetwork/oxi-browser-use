@@ -1368,7 +1368,7 @@ async fn resolve_ref_to_object(
         target
             .frame_id
             .as_deref()
-            .is_some_and(|id| client.frame_is_current(id))
+            .is_some_and(|id| client.frame_is_current(id, target.session_id.as_deref()))
     };
     if connected && !still_live() {
         return Err(stale_ref());
