@@ -202,11 +202,11 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - name: Check cross-site extraction, popup events and isolated cleanup with the release binary
+      - name: Check protected and cross-site extraction, popup events and isolated cleanup
         env:
           OXI_E2E: "1"
           OXI_E2E_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/oxi-browser-use
         run: |
           bun install --frozen-lockfile
           bun run build
-          xvfb-run -a -s "-screen 0 1600x1200x24" bun test packages/executor/src/e2e_integrated.test.ts -t 'extracts visible cross-site|delivers seeded T10|closes blank window'
+          xvfb-run -a -s "-screen 0 1600x1200x24" bun test packages/executor/src/e2e_integrated.test.ts -t 'borrows a matching owner tab|extracts visible cross-site|delivers seeded T10|closes blank window'

@@ -1006,6 +1006,7 @@ function startFixtures(): Fixtures {
           <main><p>Primary order description for extraction</p>
             <iframe id="shown" src="${widget}/shown"></iframe>
             <iframe id="hidden" hidden src="${widget}/hidden"></iframe>
+            <iframe id="protected" src="http://localhost:${port}/iframe-secret"></iframe>
           </main>
           <p>Additional dialog instructions</p>
         </dialog></body>`,
@@ -1818,6 +1819,13 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       });
       expect(iframeSnap.fullText).toContain("Save order");
       expect(iframeSnap.fullText).not.toContain("Cross-Origin Secret Token 9482");
+      const borrowedMarkdown = await getPageMarkdown(iframeAgent);
+      const borrowedHtml = await getCleanHTML(iframeAgent);
+      for (const rendered of [borrowedMarkdown.markdown, borrowedHtml]) {
+        expect(rendered).toContain("Orders");
+        expect(rendered).not.toContain("Cross-Origin Secret Token 9482");
+        expect(rendered).not.toContain("Private notes of the owner");
+      }
       const foreignFrames = iframeAgent
         .frames()
         .filter(
@@ -1878,7 +1886,12 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       const executor = await stack.connect(session);
       try {
         const agent = await executor.ensurePage();
+        const beforeProtected = fixtures.iframeSecretLoads.count;
         await agent.goto(`${fixtures.url}/executor-extract`, { waitUntil: "load" });
+        // localhost is protected in the isolated profile. Require a real request so
+        // an absent frame cannot satisfy the negative content checks by accident.
+        expect(fixtures.iframeSecretLoads.count).toBeGreaterThan(beforeProtected);
+        expect(await agent.locator("#protected").isVisible()).toBe(true);
         const widget = `${fixtures.url.replace("127.0.0.1", "widget.example")}/executor-widget`;
         // Prove that the remote document really has an out-of-process target. The fixture
         // browser is used only for this assertion. Both extractions use the agent page.
@@ -1913,6 +1926,8 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
           expect(output.match(/Visible widget line item/g)).toHaveLength(1);
           expect(output).toContain("Additional dialog instructions");
           expect(output).not.toContain("Hidden widget line item");
+          expect(output).not.toContain("Cross-Origin Secret Token 9482");
+          expect(output).not.toContain("Private notes of the owner");
         }
 
         await agent.evaluate(async () => {
