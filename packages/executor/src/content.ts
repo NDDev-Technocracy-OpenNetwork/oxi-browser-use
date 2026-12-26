@@ -1157,7 +1157,20 @@ function captureDomInBrowser({
 }): CapturedSemanticDom {
   const SKIP = new Set(["script", "style", "noscript", "template", "svg", "canvas", "head"]);
   const deadline = limits ? performance.now() + limits.timeMs : Infinity;
-  const usage = { work: 0, chars: 0, truncated: false };
+  const metadata = (value: string): string =>
+    limits && value.length > limits.metadataChars ? "" : value;
+  const title = metadata(document.title);
+  const url = metadata(window.location.href);
+  const usage = { work: 0, chars: title.length + url.length, truncated: false };
+
+  function charge(size: number): boolean {
+    if (limits && size > limits.chars - usage.chars) {
+      usage.truncated = true;
+      return false;
+    }
+    usage.chars += size;
+    return true;
+  }
 
   function visit(): boolean {
     if (!limits) {
@@ -1211,11 +1224,12 @@ function captureDomInBrowser({
       return null;
     }
     const el = node as Element;
-    if (limits && el.tagName.length > limits.chars - usage.chars) {
+    const tagName = el.tagName;
+    if (limits && tagName.length > limits.chars - usage.chars) {
       usage.truncated = true;
       return null;
     }
-    const tag = el.tagName.toLowerCase();
+    const tag = tagName.toLowerCase();
     if (SKIP.has(tag)) {
       return null;
     }
@@ -1226,7 +1240,10 @@ function captureDomInBrowser({
     if (cs.display === "none" || cs.visibility === "hidden") {
       return null;
     }
-    usage.chars += tag.length;
+    // Lowercasing can expand Unicode tag names.
+    if (!charge(tag.length)) {
+      return null;
+    }
 
     // Resolve <slot> projection inside Shadow DOM cleanly.
     if (pierceShadow && tag === "slot" && el instanceof HTMLSlotElement) {
@@ -1243,28 +1260,26 @@ function captureDomInBrowser({
       if (!visit()) {
         break;
       }
-      if (limits) {
-        const size = attr.name.length + attr.value.length;
-        if (size > limits.chars - usage.chars) {
-          // Never truncate a URL or a control attribute into a different value.
-          usage.truncated = true;
-          break;
-        }
-        usage.chars += size;
+      // Never truncate a URL or a control attribute into a different value.
+      const { name, value } = attr;
+      if (limits && !charge(name.length + value.length)) {
+        break;
       }
-      attrs[attr.name] = attr.value;
+      attrs[name] = value;
     }
 
     let children: SemanticDomNode[] = [];
     if (!usage.truncated) {
       if (pierceShadow && el.shadowRoot !== null) {
-        children.push({
-          kind: "element",
-          tag: "div",
-          attrs: {},
-          children: serializeChildren(el.shadowRoot.childNodes, true, depth),
-          fromShadowRoot: true,
-        });
+        if (charge("div".length)) {
+          children.push({
+            kind: "element",
+            tag: "div",
+            attrs: {},
+            children: serializeChildren(el.shadowRoot.childNodes, true, depth),
+            fromShadowRoot: true,
+          });
+        }
       } else {
         children = serializeChildren(el.childNodes, false, depth);
       }
@@ -1296,17 +1311,18 @@ function captureDomInBrowser({
       : (document.body ?? document.documentElement);
   const serialized = rootEl !== null ? serializeNode(rootEl, false, 0) : null;
 
-  const tree: SemanticElementNode =
-    serialized !== null && serialized.kind === "element"
-      ? serialized
-      : { kind: "element", tag: "body", attrs: {}, children: [] };
-
-  const metadata = (value: string): string =>
-    limits && value.length > limits.metadataChars ? "" : value;
+  let tree: SemanticElementNode;
+  if (serialized?.kind === "element") {
+    tree = serialized;
+  } else {
+    // The caller always leaves room for this root, even for a hidden document.
+    usage.chars += "body".length;
+    tree = { kind: "element", tag: "body", attrs: {}, children: [] };
+  }
   return {
     tree,
-    title: metadata(document.title),
-    url: metadata(window.location.href),
+    title,
+    url,
     ...(limits ? { usage } : {}),
   };
 }
@@ -1373,6 +1389,7 @@ function frameMetadata(value: string): string {
 async function inspectChildFrameElement(
   frame: Frame,
   deadline: number,
+  metadataChars: number,
 ): Promise<ChildFrameMetadata> {
   const handle = typeof frame.frameElement === "function" ? await frame.frameElement() : null;
   if (!handle) {
@@ -1403,7 +1420,7 @@ async function inspectChildFrameElement(
           title: title.length <= maxChars ? title.trim() : "",
           src: src.length <= maxChars ? src.trim() : "",
         };
-      }, FRAME_METADATA_CHARS),
+      }, metadataChars),
     );
   } finally {
     await handle.dispose().catch(() => {});
@@ -1454,7 +1471,7 @@ async function appendVisibleChildFrames(
     if (
       remaining <= 0 ||
       work <= 0 ||
-      chars <= 0 ||
+      chars < "body".length ||
       now >= deadline ||
       candidates >= MAX_CHILD_CANDIDATES ||
       captures >= MAX_CHILD_FRAMES
@@ -1468,19 +1485,27 @@ async function appendVisibleChildFrames(
       if (frame.isDetached()) {
         continue;
       }
+      // Allow headroom for markup and whitespace removed by the renderer.
+      // Leave at least half the allowance for DOM content even when all four
+      // metadata fields fit. Reserve each call before awaiting it so a failure
+      // or a late result cannot spend the same characters as a later frame.
+      const frameChars = Math.min(chars, FRAME_CHARS, Math.floor(1_024 + remaining * 2));
+      const metadataChars = Math.min(FRAME_METADATA_CHARS, Math.floor(frameChars / 8));
+      const inspectionChars = 2 * metadataChars;
+      chars -= inspectionChars;
       const meta = await beforeDeadline(frameDeadline, () =>
-        inspectChildFrameElement(frame, frameDeadline),
+        inspectChildFrameElement(frame, frameDeadline, metadataChars),
       );
+      const elementChars = meta.title.length + meta.src.length;
+      chars += inspectionChars - elementChars;
       if (!meta.visible || frame.isDetached()) {
         continue;
       }
-      // Allow some headroom for markup and whitespace that will disappear in
-      // the rendered result. A failed or stalled frame keeps its reservation.
       const limits = {
         work: Math.min(work, FRAME_WORK, 128 + remaining),
-        chars: Math.min(chars, FRAME_CHARS, 1_024 + remaining * 2),
+        chars: frameChars - elementChars,
         timeMs: frameDeadline - performance.now(),
-        metadataChars: FRAME_METADATA_CHARS,
+        metadataChars,
       };
       work -= limits.work;
       chars -= limits.chars;

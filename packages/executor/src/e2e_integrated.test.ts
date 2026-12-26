@@ -993,7 +993,10 @@ function startFixtures(): Fixtures {
       }
       if (pathname === "/iframe-secret") {
         iframeSecretLoads.count += 1;
-        return page("Cross-origin iframe", "<h1>Cross-Origin Secret Token 9482</h1>");
+        return page(
+          "Cross-origin iframe",
+          "<h1>Cross-Origin Secret Token 9482</h1><p>Violet orchard inventory</p>",
+        );
       }
       if (pathname === "/owner") {
         return page("Owner page", "<h1>Private notes of the owner</h1>");
@@ -1006,6 +1009,7 @@ function startFixtures(): Fixtures {
           <main><p>Primary order description for extraction</p>
             <iframe id="shown" src="${widget}/shown"></iframe>
             <iframe id="hidden" hidden src="${widget}/hidden"></iframe>
+            <iframe id="protected" src="http://localhost:${port}/iframe-secret"></iframe>
           </main>
           <p>Additional dialog instructions</p>
         </dialog></body>`,
@@ -1818,6 +1822,14 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       });
       expect(iframeSnap.fullText).toContain("Save order");
       expect(iframeSnap.fullText).not.toContain("Cross-Origin Secret Token 9482");
+      const borrowedMarkdown = await getPageMarkdown(iframeAgent);
+      const borrowedHtml = await getCleanHTML(iframeAgent);
+      for (const rendered of [borrowedMarkdown.markdown, borrowedHtml]) {
+        expect(rendered).toContain("Orders");
+        expect(rendered).not.toContain("Violet orchard inventory");
+        expect(rendered).not.toContain("Cross-Origin Secret Token 9482");
+        expect(rendered).not.toContain("Private notes of the owner");
+      }
       const foreignFrames = iframeAgent
         .frames()
         .filter(
@@ -1878,7 +1890,12 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
       const executor = await stack.connect(session);
       try {
         const agent = await executor.ensurePage();
+        const beforeProtected = fixtures.iframeSecretLoads.count;
         await agent.goto(`${fixtures.url}/executor-extract`, { waitUntil: "load" });
+        // localhost is protected in the isolated profile. Require a real request so
+        // an absent frame cannot satisfy the negative content checks by accident.
+        expect(fixtures.iframeSecretLoads.count).toBeGreaterThan(beforeProtected);
+        expect(await agent.locator("#protected").isVisible()).toBe(true);
         const widget = `${fixtures.url.replace("127.0.0.1", "widget.example")}/executor-widget`;
         // Prove that the remote document really has an out-of-process target. The fixture
         // browser is used only for this assertion. Both extractions use the agent page.
@@ -1913,15 +1930,27 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
           expect(output.match(/Visible widget line item/g)).toHaveLength(1);
           expect(output).toContain("Additional dialog instructions");
           expect(output).not.toContain("Hidden widget line item");
+          expect(output).not.toContain("Violet orchard inventory");
+          expect(output).not.toContain("Cross-Origin Secret Token 9482");
+          expect(output).not.toContain("Private notes of the owner");
         }
 
+        const engine = new ExecutorEngine({ session: executor });
+        const creator = await engine.execute({
+          id: "save-diagnostics",
+          code: `
+            state.saved = getLatestLogs({ source: "network", search: "/executor-diagnostic" });
+            return state.saved.length;
+          `,
+        });
+        expect(creator.ok).toBe(true);
+        expect(creator.output).toBe("0");
         await agent.evaluate(async () => {
           for (const path of ["/executor-diagnostic", "/executor-diagnostic?large"]) {
             const response = await fetch(path);
             await response.arrayBuffer();
           }
         });
-        const engine = new ExecutorEngine({ session: executor });
         const result = await engine.execute({
           id: "error-log-compatibility",
           code: `
@@ -1935,6 +1964,17 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
         });
         expect(result.ok).toBe(true);
         expect(JSON.parse(result.output)).toEqual([true, true, true, false]);
+        const consumer = await engine.execute({
+          id: "refresh-diagnostics",
+          code: `
+            const [a, b] = await Promise.all([state.saved, state.saved]);
+            return [state.saved.length, a === b, a.map(log => log.status).sort()];
+          `,
+        });
+        expect(consumer.ok).toBe(true);
+        expect(JSON.parse(consumer.output)).toEqual([0, true, [502, 503]]);
+        expect(consumer.steps.map((step) => step.name)).toEqual(["getLatestLogs"]);
+        expect(creator.steps).toEqual([]);
         const diagnostics = JSON.stringify(getLatestLogs(executor, { source: "network" }));
         expect(diagnostics).toContain("[REDACTED]");
         expect(diagnostics).not.toContain("synthetic-diagnostic-value");

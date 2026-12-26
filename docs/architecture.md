@@ -37,7 +37,10 @@ Minimal MV3 Chromium Extension (`packages/extension`)
 
 In a snippet, `getLatestLogs()` returns an immediate array snapshot. Use
 `await getLatestLogs()` to wait up to 250 ms for pending HTTP error diagnostics and
-receive a refreshed snapshot. The exported `getLatestLogs(session, options)` stays synchronous.
+receive a refreshed snapshot. Saving the array in `state` preserves the original entries
+for synchronous reads. Awaiting it in a later execution uses that execution's step
+recorder and cancellation signal. Repeated awaits in one execution share one refresh.
+The exported `getLatestLogs(session, options)` stays synchronous.
 
 The collector retains status information even when it omits a body. It reads at most four
 error bodies concurrently and requires a known, uncompressed size of at most 64 KiB
@@ -48,6 +51,9 @@ characters. A timed-out Playwright operation keeps its slot until it settles.
 the request or the main output already fills `maxChars`. Otherwise they inspect at most
 32 child candidates and capture up to eight visible frames. Each child has a 500 ms
 deadline and limits of 4,096 traversal steps and 65,536 characters. The shared limits
-are two seconds, 16,384 steps and 262,144 characters. These limits apply to child work.
+are two seconds, 16,384 steps and 262,144 characters. The character budgets cover
+child DOM strings plus the document title and URL and the embedding element's title
+and source. They count string characters returned by the browser callbacks before
+rendering, excluding protocol framing. These limits apply to child work.
 They cannot cancel a browser call already in progress. Truncated output includes a
 marker when space permits.

@@ -71,12 +71,18 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-async function raceWithAbort<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+async function raceWithAbort<T>(
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+  recordAbort?: (error: Error) => void,
+): Promise<T> {
   throwIfAborted(signal);
   let onAbort: (() => void) | undefined;
   const abortPromise = new Promise<never>((_resolve, reject) => {
     onAbort = (): void => {
-      reject(toAbortError(signal.reason));
+      const error = toAbortError(signal.reason);
+      reject(error);
+      recordAbort?.(error);
     };
     if (signal.aborted) {
       onAbort();
@@ -112,45 +118,35 @@ export class ExecutionSteps {
     const offset = Math.round((start - this.epochMs) * 100) / 100;
     const ctx = getExecutionContext();
     const signal = ctx?.abortController.signal;
-    if (signal?.aborted === true) {
-      const abortErr = toAbortError(signal.reason);
-      if (ctx === undefined || !ctx.settled) {
-        this.items.push({
-          name,
-          startedOffsetMs: offset,
-          durationMs: 0,
-          status: "aborted",
-          error: scrubSensitiveText(abortErr.message),
-        });
-      }
-      throw abortErr;
-    }
+    let recorded = false;
+    const record = (status: ExecutionStepStatus, error?: string) => {
+      if (recorded || ctx?.settled) return;
+      recorded = true;
+      this.items.push({
+        name,
+        startedOffsetMs: offset,
+        durationMs: Math.round((performance.now() - start) * 100) / 100,
+        status,
+        ...(error !== undefined ? { error: scrubSensitiveText(error) } : {}),
+      });
+    };
     try {
+      throwIfAborted(signal);
+      // The execution can settle before the rejected step resumes. Record cancellation
+      // in the abort listener so the response includes the step exactly once.
       const value =
-        signal !== undefined ? await raceWithAbort(signal, async () => await fn()) : await fn();
-      if (ctx === undefined || !ctx.settled) {
-        this.items.push({
-          name,
-          startedOffsetMs: offset,
-          durationMs: Math.round((performance.now() - start) * 100) / 100,
-          status: "ok",
-        });
-      }
+        signal === undefined
+          ? await fn()
+          : await raceWithAbort(
+              signal,
+              async () => await fn(),
+              (error) => record("aborted", error.message),
+            );
+      record("ok");
       return value;
     } catch (error) {
-      const isAbort =
-        getExecutionSignal()?.aborted === true ||
-        (error instanceof Error && error.name === "AbortError");
-      const errMsg = error instanceof Error ? error.message : String(error);
-      if (ctx === undefined || !ctx.settled) {
-        this.items.push({
-          name,
-          startedOffsetMs: offset,
-          durationMs: Math.round((performance.now() - start) * 100) / 100,
-          status: isAbort ? "aborted" : "error",
-          error: scrubSensitiveText(errMsg),
-        });
-      }
+      const isAbort = signal?.aborted || (error instanceof Error && error.name === "AbortError");
+      record(isAbort ? "aborted" : "error", error instanceof Error ? error.message : String(error));
       throw error;
     }
   }
@@ -209,6 +205,42 @@ export function addExecutionWarning(message: string): void {
   if (ctx !== undefined && !ctx.settled) {
     ctx.warnings.push(scrubSensitiveText(message));
   }
+}
+
+function createLogSnapshot(
+  logs: ExecutorSession["logs"],
+  opts?: Parameters<typeof getLatestLogs>[1],
+) {
+  const snapshot = getLatestLogs(logs, opts);
+  // A snapshot can outlive its creator in state. Only share a refresh within one execution.
+  const refreshes = new WeakMap<ExecutionContext, Promise<typeof snapshot>>();
+  const refresh = async (signal?: AbortSignal) => {
+    throwIfAborted(signal);
+    await logs.flushPendingBodies(250);
+    throwIfAborted(signal);
+    return getLatestLogs(logs, opts);
+  };
+  const refreshForConsumer = () => {
+    const consumer = getExecutionContext();
+    if (!consumer) return refresh();
+    const signal = consumer.abortController.signal;
+    const cached = refreshes.get(consumer);
+    if (cached) return signal.aborted ? Promise.reject(toAbortError(signal.reason)) : cached;
+    const pending = consumer.steps.step("getLatestLogs", () => refresh(signal));
+    refreshes.set(consumer, pending);
+    return pending;
+  };
+  return new Proxy(snapshot, {
+    get(target, key, receiver) {
+      if (key !== "then" && key !== "catch" && key !== "finally") {
+        return Reflect.get(target, key, receiver);
+      }
+      return (...args: unknown[]) => {
+        const refreshed = refreshForConsumer();
+        return Reflect.apply(refreshed[key], refreshed, args);
+      };
+    },
+  });
 }
 
 /**
@@ -829,26 +861,7 @@ export class ExecutorEngine {
         }),
       getLatestLogs: (opts?: Parameters<typeof getLatestLogs>[1]) => {
         throwIfAborted(ctx.abortController.signal);
-        const { logs } = requireSession();
-        const snapshot = getLatestLogs(logs, opts);
-        // Old snippets consume an array immediately. Delegate the async interface to
-        // one lazy Promise so awaiting the same snapshot twice only flushes once.
-        let refreshed: Promise<typeof snapshot> | undefined;
-        return new Proxy(snapshot, {
-          get(target, key, receiver) {
-            if (key !== "then" && key !== "catch" && key !== "finally") {
-              return Reflect.get(target, key, receiver);
-            }
-            return (...args: unknown[]) => {
-              refreshed ??= ctx.steps.step("getLatestLogs", async () => {
-                await logs.flushPendingBodies(250);
-                throwIfAborted(ctx.abortController.signal);
-                return getLatestLogs(logs, opts);
-              });
-              return Reflect.apply(refreshed[key], refreshed, args);
-            };
-          },
-        });
+        return createLogSnapshot(requireSession().logs, opts);
       },
       getCDPSession: async () =>
         raceWithAbort(ctx.abortController.signal, async () =>
