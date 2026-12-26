@@ -922,6 +922,19 @@ describe("sessions and CDP", () => {
     ]);
   });
 
+  test("uses the verified navigation source, never an unrelated active tab", async () => {
+    const { chrome } = await start();
+    const { tabId } = await openSession(chrome);
+    const unrelated = chrome.openUserTab("https://example.com/other");
+    const child = chrome.openUserTab("about:blank", -1, unrelated);
+    chrome.events.navigationTarget.emit({ sourceTabId: tabId, tabId: child, url: "about:blank" });
+    await settle();
+    expect(chrome.port.ofType("tab_event").at(-1)?.tab).toMatchObject({
+      tab_id: child,
+      opener_target_id: `target-${tabId}`,
+    });
+  });
+
   test("rechecks the live opener after asynchronous target lookup", async () => {
     const { chrome } = await start();
     const { tabId } = await openSession(chrome);

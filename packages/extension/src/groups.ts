@@ -177,6 +177,7 @@ type UngroupOwnedAttempt =
 /** Ephemeral evidence from adoption. Never persist it or use it to claim another tab. */
 export interface PopupSource {
   readonly tabId: number;
+  readonly signal: "navigation" | "tab";
   readonly destination: string;
   childCurrent(): boolean;
   openerCurrent(): boolean;
@@ -684,7 +685,7 @@ export class GroupRegistry {
         }
         return;
       }
-      await this.adoptLocked(session, tabId, sourceTabId, destination);
+      await this.adoptLocked(session, tabId, sourceTabId, destination, "navigation");
     });
   }
 
@@ -749,7 +750,7 @@ export class GroupRegistry {
           return;
         }
       }
-      await this.adoptLocked(session, tabId, openerTabId, tab.pendingUrl || tab.url || "");
+      await this.adoptLocked(session, tabId, openerTabId, tab.pendingUrl || tab.url || "", "tab");
     });
   }
 
@@ -758,6 +759,7 @@ export class GroupRegistry {
     tabId: number,
     sourceTabId: number,
     destination: string,
+    signal: PopupSource["signal"],
   ): Promise<void> {
     const opener = session.tabs.find((owned) => owned.id === sourceTabId);
     if (session.closing) {
@@ -803,6 +805,7 @@ export class GroupRegistry {
       session.tabs.includes(owned);
     this.listener.onAdopted(session.sessionId, refreshed, {
       tabId: sourceTabId,
+      signal,
       destination,
       childCurrent: () => current(entry),
       openerCurrent: () => opener !== undefined && current(opener),

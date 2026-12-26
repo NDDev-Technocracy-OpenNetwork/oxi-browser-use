@@ -2736,7 +2736,9 @@ export class ExtensionController {
       opener !== undefined &&
       source.openerCurrent() &&
       visible(opener) &&
-      (child.openerTabId === undefined || child.openerTabId === source.tabId) &&
+      // webNavigation identifies the initiating page even when a background click gives
+      // the new tab a different tab-strip opener. Never follow that other tab's ID.
+      (source.signal === "navigation" || child.openerTabId === source.tabId) &&
       targetId !== "" &&
       openerId !== "" &&
       openerId !== targetId &&

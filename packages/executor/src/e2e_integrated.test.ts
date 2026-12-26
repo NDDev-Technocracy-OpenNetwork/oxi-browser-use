@@ -1916,13 +1916,14 @@ describe.skipIf(process.env.OXI_E2E !== "1")("integrated stack in a real sandbox
           const ids = await stack.ownedTabs(victim);
           const pages = victimPage.context().pages();
           const links = await Promise.all(
-            pages.map(async (page) => (await page.opener()) === victimPage),
+            pages.map(async (candidate) => (await candidate.opener()) === victimPage),
           );
           const state = await chrome.inExtension(`(async () => {
             const targets = await chrome.debugger.getTargets();
             return (await chrome.tabs.query({})).map(t => ({
               owned: ${JSON.stringify(ids)}.includes(t.id),
               source: t.id === ${victimTabId},
+              hasOpener: t.openerTabId !== undefined,
               fromSource: t.openerTabId === ${victimTabId},
               blank: t.url === "about:blank",
               active: t.active,
