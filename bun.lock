@@ -13,18 +13,18 @@
     },
     "benchmarks": {
       "name": "@oxi-browser-use/benchmarks",
-      "version": "0.1.0",
+      "version": "0.1.15",
     },
     "packages/executor": {
       "name": "@oxi-browser-use/executor",
-      "version": "0.1.0",
+      "version": "0.1.15",
       "dependencies": {
         "playwright-core": "1.66.1",
       },
     },
     "packages/extension": {
       "name": "@oxi-browser-use/extension",
-      "version": "0.1.0",
+      "version": "0.1.15",
     },
   },
   "packages": {
