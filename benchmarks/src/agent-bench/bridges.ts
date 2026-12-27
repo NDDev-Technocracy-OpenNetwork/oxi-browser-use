@@ -1490,7 +1490,7 @@ class StdioMcpClient {
     await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "oxi-agent-bench", version: "0.1.5" },
+      clientInfo: { name: "oxi-agent-bench", version: "0.1.14" },
     });
     this.notify("notifications/initialized", {});
   }
