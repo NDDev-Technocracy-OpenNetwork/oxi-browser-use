@@ -83,6 +83,25 @@ async function openSession(chrome: FakeChrome, id = "s1", mode = "isolated_group
 
 let commandId = 0;
 
+function failNextGroupSave(chrome: FakeChrome): void {
+  const save = chrome.session.set.bind(chrome.session);
+  chrome.session.set = async (items) => {
+    if ("ownedGroups" in items) {
+      chrome.session.set = save;
+      throw new Error("synthetic group storage failure");
+    }
+    await save(items);
+  };
+}
+
+async function fireCleanupRetry(chrome: FakeChrome): Promise<void> {
+  // Chrome consumes a one-shot alarm before dispatching its callback.
+  expect(chrome.alarms.delete(CLEANUP_RETRY_ALARM)).toBe(true);
+  chrome.alarmOptions.delete(CLEANUP_RETRY_ALARM);
+  chrome.events.alarm.emit({ name: CLEANUP_RETRY_ALARM });
+  await settle();
+}
+
 async function cdp(chrome: FakeChrome, command: JsonObject) {
   commandId += 1;
   await host(chrome, { type: "cdp_command", id: commandId, params: {}, ...command });
@@ -2552,6 +2571,77 @@ describe("automatic tab lifecycle and orphan reconciliation", () => {
     expect(chrome.liveTabIds().toSorted()).toEqual(
       [chromeNewTab, aboutNewTab, settingsTab, sameWindowUserTab].toSorted(),
     );
+  });
+
+  test("a failed one-shot cleanup retry re-arms without closing a healthy session", async () => {
+    const { chrome } = await start();
+    const owner = chrome.openUserTab("https://owner.example/");
+    const closing = await openSession(chrome, "closing");
+    const healthy = await openSession(chrome, "healthy");
+    chrome.stuckTabs.add(closing.tabId);
+    const create = chrome.api.alarms.create.bind(chrome.api.alarms);
+    const armed = new Promise<void>((resolve) => {
+      chrome.api.alarms.create = async (name, options) => {
+        await create(name, options);
+        if (name === CLEANUP_RETRY_ALARM) resolve();
+      };
+    });
+    await host(chrome, { type: "session_close", ...closing.proof, reason: "normal" });
+    await armed;
+    chrome.api.alarms.create = create;
+    chrome.stuckTabs.clear();
+    failNextGroupSave(chrome);
+    await fireCleanupRetry(chrome);
+    expect(chrome.liveTabIds()).toContain(closing.tabId);
+    expect(chrome.alarmOptions.get(CLEANUP_RETRY_ALARM)).toEqual({ delayInMinutes: 0.5 });
+    await fireCleanupRetry(chrome);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([owner, healthy.tabId]);
+    const control = await cdp(chrome, {
+      session_id: "healthy",
+      tab_id: healthy.tabId,
+      method: "Page.enable",
+    });
+    expect(control.error).toBeUndefined();
+  });
+
+  test("repeated pause closes both sessions after the first group save fails", async () => {
+    const { chrome, controller } = await start();
+    const owner = chrome.openUserTab("https://owner.example/");
+    const first = await openSession(chrome, "first");
+    const second = await openSession(chrome, "second");
+    failNextGroupSave(chrome);
+    const interrupted = await popup(chrome, "popup.enabled", false);
+    expect(interrupted.error).toBeDefined();
+    expect(controller.enabled).toBe(false);
+    expect(chrome.liveTabIds()).toEqual([owner, first.tabId, second.tabId]);
+    const repeated = await popup(chrome, "popup.enabled", false);
+    expect(repeated.error).toBeUndefined();
+    expect(repeated.state.connection).toBe("paused");
+    expect(chrome.liveTabIds()).toEqual([owner]);
+    expect(repeated.state.sessions).toEqual([]);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+    await popup(chrome, "popup.enabled", false);
+    expect(chrome.log.filter((line) => line.startsWith("remove:"))).toHaveLength(2);
+  });
+
+  test("an interrupted pause queues all owned sessions and respects later owner claims", async () => {
+    const { chrome } = await start();
+    await popup(chrome, "popup.useTabGroups", true);
+    const owner = chrome.openUserTab("https://owner.example/");
+    const claimed = await openSession(chrome, "claimed");
+    const second = await openSession(chrome, "second");
+    failNextGroupSave(chrome);
+    const interrupted = await popup(chrome, "popup.enabled", false);
+    expect(interrupted.error).toBeDefined();
+    const groupId = await chrome.api.tabs.group({ tabIds: [owner, claimed.tabId] });
+    await fireCleanupRetry(chrome);
+    expect(chrome.liveTabIds()).toEqual([owner, claimed.tabId]);
+    expect(chrome.tabs.get(claimed.tabId)?.groupId).toBe(groupId);
+    expect(chrome.log).not.toContain(`remove:${claimed.tabId}`);
+    expect(chrome.log).toContain(`remove:${second.tabId}`);
+    expect(chrome.alarms.has(CLEANUP_RETRY_ALARM)).toBe(false);
+    expect((await popup(chrome, "popup.state")).state.sessions).toEqual([]);
   });
 
   test("schedules one-shot CLEANUP_RETRY_ALARM for survivors while connected, host_disabled, or paused and clears it once empty", async () => {
