@@ -788,7 +788,9 @@ export class ExtensionController {
    * owned agent tabs while keeping `owner_borrowed`, `personal`, and `owner_review` untouched.
    */
   private async stop(state: ConnectionState): Promise<void> {
-    const alreadyStopped = this.state === state && this.port === undefined;
+    // A disconnected port does not prove that the previous pause finished cleanup.
+    const alreadyStopped =
+      this.state === state && this.port === undefined && this.groups.activeCount === 0;
     this.setState(state);
     this.abortAllActiveLogins();
     await this.borrowed.detachAll("kill_switch");
@@ -1082,9 +1084,9 @@ export class ExtensionController {
   }
 
   private async closeAllOwnedTabs(): Promise<void> {
-    const results = await this.groups.closeAllOwned((owned, sessionId) =>
-      this.beforeCloseOwned(owned, sessionId),
-    );
+    const results = await this.groups
+      .closeAllOwned((owned, sessionId) => this.beforeCloseOwned(owned, sessionId))
+      .finally(() => this.syncCleanupRetryAlarm());
     for (const { closedTabs } of results) {
       for (const tabId of closedTabs) {
         this.clearBlindLoginTabState(tabId);
@@ -1094,7 +1096,6 @@ export class ExtensionController {
     if (this.groups.activeCount === 0) {
       await this.clearOrphanSweepAlarm();
     }
-    await this.syncCleanupRetryAlarm();
     if (results.length > 0) {
       this.finishUpdateWhenIdle();
       this.broadcast();
@@ -1102,9 +1103,10 @@ export class ExtensionController {
   }
 
   private async retryPendingCleanup(): Promise<void> {
-    const { closedTabs } = await this.groups.retryPendingCleanup((owned, sessionId) =>
-      this.beforeCloseOwned(owned, sessionId),
-    );
+    // The previous alarm was consumed even if Chrome rejects the storage or tab call.
+    const { closedTabs } = await this.groups
+      .retryPendingCleanup((owned, sessionId) => this.beforeCloseOwned(owned, sessionId))
+      .finally(() => this.syncCleanupRetryAlarm());
     for (const tabId of closedTabs) {
       this.clearBlindLoginTabState(tabId);
       this.forgetTab(tabId);
@@ -1112,7 +1114,6 @@ export class ExtensionController {
     if (this.groups.activeCount === 0) {
       await this.clearOrphanSweepAlarm();
     }
-    await this.syncCleanupRetryAlarm();
     this.finishUpdateWhenIdle();
     this.broadcast();
   }
