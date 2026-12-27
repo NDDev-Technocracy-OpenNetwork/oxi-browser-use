@@ -595,9 +595,14 @@ export class GroupRegistry {
   closeAllOwned(
     beforeClose: (tabIds: number[], sessionId: string) => Promise<void>,
   ): Promise<ClosedSessionResult[]> {
-    return this.exclusive(async () =>
-      this.closeVerifiedSessionsLocked(new Set(this.sessions.keys()), beforeClose),
-    );
+    return this.exclusive(async () => {
+      // Record the full close set before the first fallible save. An interrupted
+      // pause must leave every selected session eligible for the existing retry.
+      for (const session of this.sessions.values()) {
+        session.closing = true;
+      }
+      return this.closeVerifiedSessionsLocked(new Set(this.sessions.keys()), beforeClose);
+    });
   }
 
   /**
