@@ -1559,6 +1559,7 @@ async fn page_engine_actions_password_refusal_inspect_logs_and_batched_screensho
             Ok(json!({}))
         }
         "Input.dispatchKeyEvent" => Ok(json!({})),
+        "Emulation.setFocusEmulationEnabled" => Ok(json!({})),
         "Emulation.setDeviceMetricsOverride" => {
             log.device_metrics_active = true;
             Ok(json!({}))
@@ -2378,6 +2379,17 @@ fn saved_ref_handler(mode: &'static str, entry: &'static str) -> MockHandler {
                     json!({"object":{"objectId":format!("node{}",params["backendNodeId"])}}),
                 );
             }
+            "Emulation.setFocusEmulationEnabled" if mode == "no-emulation" => {
+                return Err((-32601, "Method not found".into()));
+            }
+            "Emulation.setFocusEmulationEnabled" => return Ok(json!({})),
+            "Runtime.evaluate"
+                if params["expression"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("document.querySelector")) =>
+            {
+                return Ok(json!({"result":{"objectId":"node41"}}));
+            }
             "Runtime.callFunctionOn" if reads_history_entry(params) => {
                 let first = params["objectId"] == "node41";
                 return match mode {
@@ -2396,6 +2408,12 @@ fn saved_ref_handler(mode: &'static str, entry: &'static str) -> MockHandler {
                 };
             }
             "Runtime.callFunctionOn" => {
+                if params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("scrollIntoView"))
+                {
+                    return Ok(json!({"result":{"value":{"x":1,"y":1,"tagName":"button"}}}));
+                }
                 return Ok(json!({"result":{"value":{
                     "id":params["objectId"], "tagName":"button","classList":[],"textPreview":"",
                     "boundingBox":{"x":0,"y":0,"width":2,"height":2},"viewportVisible":true,"clippedByAncestors":false,
@@ -2500,6 +2518,96 @@ fn nested_oopif_server(
         }
     });
     MockCdpServer::start(SAMPLE_TOKEN, handler)
+}
+
+fn assert_focus_before_input(
+    server: &MockCdpServer,
+    method: &str,
+    first_event: &str,
+    sessions: &[&str],
+) {
+    let log = server.log.lock().expect("log");
+    assert!(log.calls.iter().all(|c| c.method != "Page.bringToFront"));
+    let mut calls = log
+        .calls
+        .iter()
+        .filter(|c| c.method == "Emulation.setFocusEmulationEnabled" || c.method == method);
+    for &session in sessions {
+        let focus = calls.next().expect("focus before input");
+        assert_eq!(focus.method, "Emulation.setFocusEmulationEnabled");
+        assert_eq!(focus.params, json!({"enabled": true}));
+        assert_eq!(focus.session_id.as_deref(), Some(session));
+    }
+    let first = calls.next().expect("first input event");
+    assert_eq!(first.method, method);
+    assert_eq!(first.params["type"], first_event);
+    assert_eq!(first.session_id.as_deref(), sessions.last().copied());
+    assert!(calls.all(|c| c.method == method));
+}
+
+#[tokio::test]
+async fn click_ref_and_selector_emulate_focus_before_mouse_input() {
+    let server = saved_ref_server("ok", ENTRY_ONE);
+    let engine = saved_ref_engine(&server).await;
+    engine
+        .snapshot(SnapshotOptions::default())
+        .await
+        .expect("snapshot");
+    engine.click_ref("e1").await.expect("click ref");
+    assert_focus_before_input(&server, "Input.dispatchMouseEvent", "mouseMoved", &["main"]);
+
+    server.log.lock().expect("log").calls.clear();
+    engine
+        .click_selector("button")
+        .await
+        .expect("click selector");
+    assert_focus_before_input(&server, "Input.dispatchMouseEvent", "mouseMoved", &["main"]);
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+#[tokio::test]
+async fn press_key_emulates_focus_before_each_key_down() {
+    let server = saved_ref_server("ok", ENTRY_ONE);
+    let engine = saved_ref_engine(&server).await;
+    for (key, down) in [("Tab", "rawKeyDown"), ("Enter", "keyDown")] {
+        engine.press_key(key).await.expect("press key");
+        assert_focus_before_input(&server, "Input.dispatchKeyEvent", down, &["main"]);
+        server.log.lock().expect("log").calls.clear();
+    }
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+#[tokio::test]
+async fn oopif_click_emulates_focus_on_page_and_child_before_mouse_input() {
+    let server = nested_oopif_server("child", Some(NESTED_URL), Some(ENTRY_TWO));
+    let engine = saved_ref_engine(&server).await;
+    engine
+        .snapshot(SnapshotOptions::default())
+        .await
+        .expect("snapshot");
+    engine.click_ref("e3").await.expect("click nested button");
+    assert_focus_before_input(
+        &server,
+        "Input.dispatchMouseEvent",
+        "mouseMoved",
+        &["main", "child"],
+    );
+    engine.close(false, Some("done")).await.expect("close");
+}
+
+#[tokio::test]
+async fn unsupported_focus_emulation_does_not_block_input() {
+    let server = saved_ref_server("no-emulation", ENTRY_ONE);
+    let engine = saved_ref_engine(&server).await;
+    engine
+        .click_selector("button")
+        .await
+        .expect("click selector");
+    assert_focus_before_input(&server, "Input.dispatchMouseEvent", "mouseMoved", &["main"]);
+    server.log.lock().expect("log").calls.clear();
+    engine.press_key("Enter").await.expect("press Enter");
+    assert_focus_before_input(&server, "Input.dispatchKeyEvent", "keyDown", &["main"]);
+    engine.close(false, Some("done")).await.expect("close");
 }
 
 #[tokio::test]
@@ -2849,6 +2957,7 @@ async fn serialized_child_ref_requires_unique_live_frame_and_backend_node() {
             "DOM.resolveNode" if call.params["backendNodeId"] == 42 => {
                 return Ok(json!({"object":{"objectId":"button"}}));
             }
+            "Emulation.setFocusEmulationEnabled" => return Ok(json!({})),
             "Runtime.callFunctionOn" => return Ok(json!({"result":{"value":{"x":5,"y":6}}})),
             "Runtime.evaluate" => return Ok(json!({"result":{"objectId":"lookalike"}})),
             _ => {}
