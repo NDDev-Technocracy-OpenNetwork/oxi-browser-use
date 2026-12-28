@@ -1500,6 +1500,30 @@ impl SnapshotResult {
     }
 }
 
+// Hidden tabs can silently drop trusted input. Emulate focus without activating
+// the tab, and keep dispatching on CDP servers that lack this command.
+async fn ensure_focus_emulation(client: &CdpClient, target_session_id: Option<&str>) {
+    let default_sid = client.default_session_id();
+    let _ = client
+        .send_on_session(
+            default_sid.as_deref(),
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        )
+        .await;
+    if let Some(target_sid) = target_session_id
+        && default_sid.as_deref() != Some(target_sid)
+    {
+        let _ = client
+            .send_on_session(
+                Some(target_sid),
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            )
+            .await;
+    }
+}
+
 async fn click_resolved_object(
     client: &CdpClient,
     resolved: &ResolvedObject,
@@ -1637,6 +1661,7 @@ async fn click_resolved_object(
         PageError::ActionFailed("target element is not visible or has zero bounding box".to_owned())
     })?;
 
+    ensure_focus_emulation(client, sid).await;
     client
         .send_on_session(
             sid,
@@ -2125,6 +2150,7 @@ pub async fn press_key(client: &CdpClient, key: &str) -> Result<(), PageError> {
         down_params["text"] = Value::String(txt.clone());
         down_params["unmodifiedText"] = Value::String(txt.clone());
     }
+    ensure_focus_emulation(client, None).await;
     client.send("Input.dispatchKeyEvent", down_params).await?;
 
     client
